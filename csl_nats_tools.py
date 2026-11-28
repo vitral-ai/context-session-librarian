@@ -161,14 +161,16 @@ def since_timestamp(value):
 
 
 async def history(client, *, partner=None, message_id=None, last=None, since=None):
-    if bool(partner) == bool(message_id):
-        raise BridgeError('History requires exactly one of --with or --id')
+    if (message_id and (partner or since is not None)) or not (partner or message_id or since is not None):
+        raise BridgeError('History requires --with, --id or --since; --id selects one message')
     if last is not None and (type(last) is not int or not 1 <= last <= 10000):
         raise BridgeError('Invalid history limit')
-    request = {'with': agent_name(partner, registration=True)} if partner else {'id': message_selector(message_id)}
+    request = {}
+    if partner:
+        request['with'] = agent_name(partner, registration=True)
+    if message_id:
+        request['id'] = message_selector(message_id)
     if since is not None:
-        if not partner:
-            raise BridgeError('--since requires --with')
         request['since'] = since_timestamp(since)
     if last is not None:
         request['last'] = last
@@ -177,16 +179,19 @@ async def history(client, *, partner=None, message_id=None, last=None, since=Non
         return page
     messages = page['messages']
     retention = page['retention']
-    remaining = (last if last is not None else min(5, retention)) - len(messages)
+    remaining = None if last is None and since is not None and not partner else (
+        (last if last is not None else min(5, retention)) - len(messages))
     seen = set()
-    while remaining > 0 and page.get('next_before'):
+    while (remaining is None or remaining > 0) and page.get('next_before'):
         before = identifier(page['next_before'])
         if not page['messages'] or before != page['messages'][0]['id'] or before in seen:
             raise BridgeError('Invalid NATS history cursor')
         seen.add(before)
-        page = await client.request('ctl.history', {**request, 'last': remaining, 'before': before})
+        size = retention if remaining is None else remaining
+        page = await client.request('ctl.history', {**request, 'last': size, 'before': before})
         messages = page['messages'] + messages
-        remaining -= len(page['messages'])
+        if remaining is not None:
+            remaining -= len(page['messages'])
     return {'messages': messages, 'retention': retention}
 
 
@@ -271,7 +276,8 @@ def command(args):
     source = nats_source(args.source, args.nats_config)
     result = call(args.nats_config, source, operation)
     if args.hub_action == 'latest':
-        for line in latest_lines(result):
+        partner = agent_name(args.name, registration=True) if args.name else None
+        for line in latest_lines(row for row in result if partner is None or row['with'] == partner):
             print(line)
     else:
         print(encode(result))

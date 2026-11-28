@@ -157,9 +157,9 @@ class Connector:
     def start(self):
         if not self.client_only:
             self.spawn(self.runtime_loop)
-        from csl_agents import DEFAULT_CONFIG, config, loop
-        if DEFAULT_CONFIG.exists():
-            settings = config()
+        from csl_agents import config, hub_config_path, loop
+        if (hub_path := hub_config_path()) and hub_path.exists():
+            settings = config(hub_path)
             from pathlib import Path
             if Path(settings['connector_home']).expanduser() == self.store.home:
                 self.spawn(loop, self)
