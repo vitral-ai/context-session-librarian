@@ -119,6 +119,7 @@ def main(argv=None):
                         help='Compatibility option; compact body previews are now always included')
     parser.add_argument('--limit', type=int, default=10)
     parser.add_argument('--session-binding', help='Explicit owner-only harness-session binding override for this profile')
+    parser.add_argument('--nats-hook-session', help='Ignore other sessions in a shared Claude profile')
     parser.add_argument('--nats-tenant', help='Use the registered NATS Claude inbox for this tenant')
     args = parser.parse_args(argv)
     try:
@@ -126,9 +127,13 @@ def main(argv=None):
         if len(raw) > 65536:
             raise BridgeError('Hook input exceeds limit')
         payload = json.loads(raw)
+        if args.nats_hook_session and args.nats_tenant is None:
+            raise BridgeError('A NATS hook session requires --nats-tenant')
         if args.nats_tenant is not None:
             if args.session_binding:
                 raise BridgeError('NATS hook requires the exact registered session')
+            if args.nats_hook_session and isinstance(payload, dict) and payload.get('session_id') != identifier(args.nats_hook_session):
+                return 0
             surface_nats(args.home, args.nats_tenant, args.agent, args.event, payload, args.limit,
                          lambda text: print(text, flush=True))
             return 0

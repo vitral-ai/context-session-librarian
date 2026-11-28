@@ -152,6 +152,7 @@ class Connector:
         thread = threading.Thread(target=function, args=args, daemon=True)
         self.threads.append(thread)
         thread.start()
+        return thread
 
     def start(self):
         if not self.client_only:
@@ -298,6 +299,8 @@ class Connector:
                     if agent is None:
                         continue
                     with self.locks[agent]:
+                        if self.agents.get(agent) != thread:
+                            continue
                         if method == 'turn/started':
                             self.turns[thread] = params['turn']['id']
                             self.flush(agent)
