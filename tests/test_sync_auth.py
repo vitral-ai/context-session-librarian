@@ -76,6 +76,29 @@ class AuthTests(unittest.TestCase):
         private_json(tokens.path,{'access_token':'expired-access','refresh_token':'old-generation','expires_at':0,'refresh_state':'ready'})
         return tokens,http
 
+    def test_rejected_new_consent_does_not_replace_existing_credentials(self):
+        tokens = Tokens(self.state.root, self.config)
+        old = {'access_token': 'old', 'refresh_token': 'old', 'refresh_state': 'ready'}
+        private_json(tokens.path, old)
+        threads = []
+        def browser(url):
+            params = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+            self.expected_challenge = params['code_challenge'][0]
+            def callback():
+                urllib.request.urlopen(params['redirect_uri'][0]+'?'+urllib.parse.urlencode(
+                    {'code': 'fixture-code', 'state': params['state'][0]}), timeout=2).close()
+            thread = threading.Thread(target=callback)
+            threads.append(thread)
+            thread.start()
+            return True
+        def reject(candidate):
+            self.assertEqual(candidate['session_id'], 'fixture-session')
+            raise SyncError('recovery_owner_mismatch')
+        with self.assertRaisesRegex(SyncError, 'recovery_owner_mismatch'):
+            tokens.sign_in(browser=browser, timeout=3, device_id='fixture-device', validate=reject)
+        for thread in threads: thread.join(3)
+        self.assertEqual(read_private_json(tokens.path), old)
+
     def test_lost_refresh_response_replays_only_under_explicit_successor_grace_policy(self):
         tokens,http=self.rotating(30)
         self.assertEqual(tokens.access_token(),'new-access');self.assertEqual(http.calls,2)

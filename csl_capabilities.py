@@ -32,7 +32,10 @@ def coverage():
         commands[name]['antigravity']='experimental'
     commands['providers'] = {provider:'experimental' for provider in ('codex','claude','antigravity')}
     commands['sync']['antigravity'] = 'experimental'
-    return {"schema_version": 1, "installation_attestation": {"cli": "csl sync attest-installation --json",
+    return {"schema_version": 1, "connect_enrollment_recovery": {
+                "cli": "csl sync recover-connect-enrollment --json-stdin", "explicit_consent": "--consent",
+                "network": True, "transcript_upload": False, "credential_output": False},
+            "installation_attestation": {"cli": "csl sync attest-installation --json",
                 "fields": ["account_id", "device_id"], "network": True, "transcript_upload": False}, "same_id_resume": {"status": "experimental", "explicit": True,
                 "providers": ["codex", "claude"], "package_version": 3, "history_bases": False,
                 "managed_source_required": True, "direct_open": False,

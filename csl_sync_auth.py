@@ -92,7 +92,7 @@ class Tokens:
                         continue
                     raise SyncError('refresh_outcome_unknown') from None
 
-    def sign_in(self, *, browser=webbrowser.open, timeout=180, device_id=None, device_label=None, callback_port=0):
+    def sign_in(self, *, browser=webbrowser.open, timeout=180, device_id=None, device_label=None, callback_port=0, validate=None):
         verifier = secrets.token_urlsafe(48)
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
         state = secrets.token_urlsafe(32)
@@ -146,6 +146,8 @@ class Tokens:
                     fields['device_label'] = device_label
                 # An uncertain code exchange is not repeated; start a fresh browser flow.
                 value = token_response(self._exchange(fields))
+                if validate is not None:
+                    validate(value)
                 self._save(value)
                 return self.status()
 
