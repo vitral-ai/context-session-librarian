@@ -8,6 +8,21 @@ The version records below refer to their original published tags, which are unch
 
 ## Version records
 
+### v0.5.11 — protected Connect enrollment recovery release candidate
+
+Add `csl sync --home PROFILE recover-connect-enrollment --json-stdin` with a
+separate explicit `--consent` phase. Fixed trusted issuer/path, closed inputs
+and results, internal personal credentials, exact account/device attestation,
+and durable request-bound retries preserve retained identity and sync state.
+Expiry before consent commit preserves prior credentials; TERM/INT cleans the
+private authorization handoff. Requires compatible Host/Connect recovery support.
+Publish after v0.5.10, independent release review and exact-head hosted/native
+checks. Preserve collector profiles and authentication. For a retained tagged
+checkout, run `git fetch --tags` and `git switch --detach v0.5.11` after publication,
+then re-run `./install.sh` with the original prefix (`./install.sh PREFIX` for a
+custom prefix). With that prefix's `bin` first on `PATH`, verify `csl --version`
+reports 0.5.11 and `csl-resume-action --help` succeeds. README has current steps.
+
 ### v0.5.10 — native session titles release candidate
 
 Use native Codex thread titles and Claude custom/agent titles before the first
