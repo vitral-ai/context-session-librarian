@@ -8,6 +8,19 @@ The version records below refer to their original published tags, which are unch
 
 ## Version records
 
+### v0.5.12 — stable managed pool recording identity release candidate
+
+Accept server-issued stable pool devices independently of rotating credential
+sessions, including launch observation. Preserve exact signed assignment and
+refresh binding. Requires compatible issuer and Registry commit fences before
+pool activation; personal and Connect enrollment semantics stay unchanged.
+Publish after independent review and exact-head hosted/native validation.
+Preserve profiles and authentication. For a retained tagged checkout, run
+`git fetch --tags` and `git switch --detach v0.5.12` after publication, then
+re-run `./install.sh` with the original prefix (`./install.sh PREFIX` for a custom
+prefix). With that prefix's `bin` first on `PATH`, verify `csl --version` reports
+0.5.12 and `csl-resume-action --help` succeeds. README has current install steps.
+
 ### v0.5.11 — protected Connect enrollment recovery release candidate
 
 Add `csl sync --home PROFILE recover-connect-enrollment --json-stdin` with a
