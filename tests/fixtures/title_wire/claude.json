@@ -1,0 +1,18 @@
+{
+  "provenance": "Native Claude ai-title wire keys; title and ID replaced.",
+  "records": [
+    {
+      "type": "user",
+      "sessionId": "00000000-0000-4000-8000-000000000006",
+      "message": {
+        "role": "user",
+        "content": "Hello"
+      }
+    },
+    {
+      "type": "ai-title",
+      "aiTitle": "Respond to greeting",
+      "sessionId": "00000000-0000-4000-8000-000000000006"
+    }
+  ]
+}

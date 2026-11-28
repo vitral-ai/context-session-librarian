@@ -66,6 +66,46 @@ class ProviderTests(unittest.TestCase):
                                          'customTitle': 'My searchable handoff'}])
         self.assertEqual(p.list_sessions('claude', home=self.home)[0]['title'], 'My searchable handoff')
 
+    def test_redacted_native_wire_titles(self):
+        fixtures = Path(__file__).parent / 'fixtures/title_wire'
+        for provider, name in (('codex', 'codex-0.172'), ('claude', 'claude')):
+            with self.subTest(provider=provider):
+                fixture = json.loads((fixtures / (name + '.json')).read_text())
+                sid = '00000000-0000-4000-8000-000000000006'
+                home = self.root / name
+                path = home / ('sessions' if provider == 'codex' else 'projects/fixture') / (sid + '.jsonl')
+                self.write(path, fixture['records'])
+                self.assertEqual(p.list_sessions(provider, home=home)[0]['title'],
+                                 'Respond to greeting')
+                if provider == 'codex':
+                    self.write(home / 'session_index.jsonl', [
+                        {**fixture['index'][0], 'thread_name': 'Latest title'},
+                        {**fixture['index'][0], 'thread_name': 'Older title', 'updated_at': '2020-01-01'},
+                        {**fixture['index'][0], 'id': 'unrelated', 'thread_name': 'Other title'}])
+                    self.assertEqual(p.list_sessions(provider, home=home)[0]['title'], 'Latest title')
+
+    def test_native_title_precedence_and_blank_titles(self):
+        rows = [*self.rows,
+                {'type': 'ai-title', 'sessionId': self.sid, 'aiTitle': 'Generated title'},
+                {'type': 'ai-title', 'sessionId': self.sid, 'aiTitle': 'Latest agent title'},
+                {'type': 'ai-title', 'sessionId': 'different', 'aiTitle': 'Other session'},
+                {'type': 'ai-title', 'sessionId': self.sid, 'aiTitle': '   '}]
+        self.write(self.path, rows)
+        self.assertEqual(p.list_sessions('claude', home=self.home)[0]['title'], 'Latest agent title')
+        rows.insert(0, {'type': 'custom-title', 'sessionId': self.sid, 'customTitle': 'Owner title'})
+        self.write(self.path, rows)
+        self.assertEqual(p.list_sessions('claude', home=self.home)[0]['title'], 'Owner title')
+
+    def test_injected_roles_and_instruction_blocks_are_not_human_input(self):
+        for prefix in ('<environment_context>', '# AGENTS.md instructions', '<INSTRUCTIONS>', '<user_instructions>'):
+            with self.subTest(prefix=prefix):
+                self.write(self.path, [
+                    {**self.rows[0], 'message': {'role': 'developer', 'content': 'Injected role'}},
+                    {**self.rows[0], 'message': {'role': 'user', 'content': [
+                        {'type': 'text', 'text': prefix + ' injected configuration'},
+                        {'type': 'text', 'text': 'Respond to greeting'}]}}])
+                self.assertEqual(p.list_sessions('claude', home=self.home)[0]['title'], 'Respond to greeting')
+
     def test_pagination_append_and_rewrite_reset(self):
         first=p.view_records('claude',self.sid,home=self.home,limit=2)
         self.assertEqual([r['seq'] for r in first['records']],[1,2]);self.assertFalse(first['complete'])

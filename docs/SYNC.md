@@ -252,9 +252,18 @@ or inaccessible process identity (currently including macOS) omits the field.
 Installers must compare it to their actual service PID, not infer service ownership
 from `running`. Status is a point-in-time observation, not a process lease.
 
-Explicit native titles are preserved. Otherwise session titles use the first real
-user text, skipping known native bootstrap, instruction and tool-result records,
-with the native ID as the fallback. Raw transcripts are never changed.
+Titles use the latest nonblank native thread title: Codex's local
+`session_index.jsonl` entry (latest parsed `updated_at` instant, last row on ties), otherwise its
+`thread_name_updated` event; Claude's explicit `custom-title` takes precedence
+over its latest matching `ai-title`. Otherwise use the first real user text,
+skipping injected environment, AGENTS.md/INSTRUCTIONS, user instructions,
+system/developer and tool-result blocks. Genuine text siblings remain eligible;
+the native ID is the final fallback. Titles are limited to 200 characters.
+Corrected Codex/Claude snapshots carry `title_policy_version: 1`. Local index
+changes update metadata without changing raw commitments. The verified cache
+includes the title policy and title, so metadata-only changes publish once,
+including when a listing ran before the collector pass. Raw transcripts are
+never changed.
 
 ## Scope and status
 

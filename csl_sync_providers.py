@@ -138,14 +138,14 @@ def _user_title(record, content):
     if record.get('isMeta') or record.get('isCompactSummary'):
         return None
     bootstrap = ('# AGENTS.md instructions', '<environment_context>',
-                 '<INSTRUCTIONS>', '<system-reminder>', '<local-command-caveat>',
+                 '<INSTRUCTIONS>', '<instructions>', '<user_instructions>', '<system-reminder>', '<local-command-caveat>',
                  '<command-name>', '<local-command-stdout>')
     if isinstance(content, list):
         blocks = [_text(part).strip() for part in content
                   if isinstance(part, dict) and part.get('type') in ('text', 'input_text')]
         text = '\n'.join(block for block in blocks if block and not block.startswith(bootstrap))
     else:
-        text = _text(content).strip()
+        text = content.strip() if isinstance(content, str) else ''
     if not text or text.startswith(bootstrap):
         return None
     return text[:200]
@@ -162,7 +162,7 @@ def _metadata(provider, path, root, active_seconds, files=None, *, evidence=None
                     'state':'active' if datetime.now(timezone.utc).timestamp()-modified<=active_seconds else 'idle'}
         except (csl_antigravity.FormatError,OSError) as error:
             raise ProviderError(str(error) if isinstance(error,csl_antigravity.FormatError) else 'source_unavailable') from None
-    sid = title = first_user_title = cwd = created = updated = model = parent = None
+    sid = title = ai_title = first_user_title = cwd = created = updated = model = parent = None
     if provider=='claude':sid=path.stem
     if provider=='codex':
         ids=csl_codex_history.identity(path)
@@ -186,19 +186,24 @@ def _metadata(provider, path, root, active_seconds, files=None, *, evidence=None
             if record.get('type') == 'turn_context':
                 model = payload.get('model') or model
             if record.get('type') == 'event_msg' and payload.get('type') == 'thread_name_updated':
-                title = payload.get('thread_name') or title
-            if not first_user_title and payload.get('type') == 'message' and payload.get('role') == 'user':
+                value = payload.get('thread_name')
+                if isinstance(value, str) and value.strip(): title = value.strip()
+            if record.get('type') == 'response_item' and not first_user_title and payload.get('type') == 'message' and payload.get('role') == 'user':
                 first_user_title = _user_title(record, payload.get('content'))
             source = record.get('csl_source_session_id') or payload.get('csl_source_session_id')
         else:
             candidate = record.get('sessionId') or record.get('session_id')
             sid = sid or candidate; cwd = record.get('cwd') or cwd
             if record.get('type') == 'custom-title':
-                title = record.get('customTitle') or title
+                value = record.get('customTitle')
+                if isinstance(value, str) and value.strip(): title = value.strip()
+            if record.get('type') == 'ai-title' and record.get('sessionId') == sid:
+                value = record.get('aiTitle')
+                if isinstance(value, str) and value.strip(): ai_title = value.strip()
             message = record.get('message', {})
             if isinstance(message, dict):
                 model = message.get('model') or model
-                if not first_user_title and record.get('type') == 'user':
+                if not first_user_title and record.get('type') == 'user' and message.get('role') == 'user':
                     first_user_title = _user_title(record, message.get('content'))
             source = record.get('csl_source_session_id')
             fork = record.get('forkedFrom')
@@ -215,16 +220,53 @@ def _metadata(provider, path, root, active_seconds, files=None, *, evidence=None
     if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}',sid):raise ProviderError('invalid_native_id')
     if any(v is not None and not isinstance(v,str) for v in (title,cwd,model,parent)):
         raise ProviderError('invalid_metadata_field')
+    if provider == 'codex':
+        title = _thread_titles(root).get(sid, (None, title))[1]
     files = _files(provider, path, root) if files is None else files
     modified = max((Path(f['path']).stat().st_mtime for f in files), default=path.stat().st_mtime)
     state = 'archived' if 'archived_sessions' in path.relative_to(root).parts else (
         'active' if datetime.now(timezone.utc).timestamp() - modified <= active_seconds else 'idle')
-    return {'provider': provider, 'native_id': sid, 'title': (title or first_user_title or sid)[:200], 'cwd': cwd,
+    return {'provider': provider, 'native_id': sid, 'title': (title or ai_title or first_user_title or sid)[:200], 'cwd': cwd,
             'repository': _repository(cwd), 'created_at': created, 'updated_at': updated,
             'model': model, 'record_count': count,
             'byte_count': sum(f['complete_length'] for f in files),
             'parent': {'provider': provider, 'native_id': parent} if isinstance(parent, str) else None,
-            'origin': origin, 'state': state}
+            'origin': origin, 'state': state, 'title_policy_version': 1}
+
+
+def _thread_titles(root):
+    """Latest native Codex index titles; never part of the raw commitment."""
+    path = root / 'session_index.jsonl'
+    if not path.exists(): return {}
+    names = {}
+    try:
+        _safe(path, root)
+        with open_stream(path) as stream:
+            while True:
+                line = stream.readline(1024 * 1024 + 1)
+                if not line: break
+                oversized = len(line) > 1024 * 1024
+                while not line.endswith(b'\n'):
+                    line = stream.readline(1024 * 1024 + 1)
+                    oversized = True
+                    if not line: break
+                if oversized: continue
+                try: row = strict_json(line)
+                except (ValueError, UnicodeError): continue
+                if not isinstance(row, dict): continue
+                sid, title, stamp = row.get('id'), row.get('thread_name'), row.get('updated_at', '')
+                if not isinstance(sid, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', sid): continue
+                if not isinstance(title, str) or not title.strip() or not isinstance(stamp, str) or len(stamp) > 64: continue
+                try: title.encode('utf-8')
+                except UnicodeError: continue
+                normalized = _stamp(stamp)
+                if normalized is None: continue
+                stamp = datetime.fromisoformat(normalized)
+                if sid not in names or stamp >= names[sid][0]: names[sid] = (stamp, title.strip()[:200])
+    except (OSError, ProviderError):
+        # The optional local title index must never prevent transcript upload.
+        return {}
+    return names
 
 
 def _descriptor(path, root, relative, role):
