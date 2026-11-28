@@ -143,10 +143,15 @@ def configure_choice(state, selection=None, *, limit=None, folders=()):
 def command(args, csl):
     state = None
     try:
-        if args.sync_action == 'attest-installation' and not (Path(args.sync_home).expanduser() / 'state.sqlite').is_file():
+        if args.sync_action in ('attest-installation', 'recover-connect-enrollment') and not (Path(args.sync_home).expanduser() / 'state.sqlite').is_file():
             raise SyncError('sign_in_required')
         state = State(args.sync_home)
         action = args.sync_action
+        if action == 'recover-connect-enrollment':
+            from csl_sync_recovery import read_request, recover
+            request = read_request(sys.stdin.buffer)
+            print(json.dumps(recover(state, request, consent=args.consent), separators=(',', ':')))
+            return
         if action == 'attest-installation':
             print(json.dumps(attest_installation(state), separators=(',', ':')))
             return
@@ -281,8 +286,8 @@ def command(args, csl):
             print(json.dumps(result, separators=(',', ':')), flush=True)
             if result['errors']: raise SystemExit(2)
     except SyncError as error:
-        attesting = args.sync_action == 'attest-installation'
-        if state is not None and args.sync_action not in ('status', 'attest-installation'): state.set('last_error', error.code)
+        attesting = args.sync_action in ('attest-installation', 'recover-connect-enrollment')
+        if state is not None and args.sync_action not in ('status', 'attest-installation', 'recover-connect-enrollment'): state.set('last_error', error.code)
         print(json.dumps({'state': 'stopped', 'error': error.code, 'retryable': error.retryable}), file=sys.stderr)
         raise SystemExit((75 if error.retryable or error.code == 'collector_busy' else 1) if attesting else 2) from None
     except KeyboardInterrupt:
@@ -290,7 +295,7 @@ def command(args, csl):
         raise SystemExit(130) from None
     except (OSError, ValueError, KeyError, sqlite3.Error):
         print(json.dumps({'state': 'stopped', 'error': 'sync_failed'}), file=sys.stderr)
-        raise SystemExit(1 if args.sync_action == 'attest-installation' else 2) from None
+        raise SystemExit(1 if args.sync_action in ('attest-installation', 'recover-connect-enrollment') else 2) from None
     finally:
         if state is not None: state.close()
 
@@ -439,6 +444,9 @@ def add_commands(subparsers, csl):
     actions.add_parser('register-device', help='Register this signed-in installation without uploading sessions.')
     attest = actions.add_parser('attest-installation', help='Read server-attested account/device identity; may refresh this installation sign-in. No transcript upload.')
     attest.add_argument('--json', required=True, action='store_true', help='Only account_id and device_id on success; no stdout on failure.')
+    recovery = actions.add_parser('recover-connect-enrollment', help='Submit a fixed Connect recovery proof using this personal installation; never outputs credentials.')
+    recovery.add_argument('--json-stdin', required=True, action='store_true', help='Read one closed recovery request, at most 32 KiB.')
+    recovery.add_argument('--consent', action='store_true', help='Only obtain fresh same-device browser consent, preserving sync checkpoints; do not submit recovery.')
     release = actions.add_parser('release-writer', help='Flush and release a positively ended managed native session. Unmanaged sessions must Fork.')
     release.add_argument('provider', choices=['codex', 'claude'])
     release.add_argument('native_id')

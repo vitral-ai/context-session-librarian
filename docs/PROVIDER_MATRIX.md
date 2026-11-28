@@ -27,6 +27,10 @@ Raw sync uploads transcripts including any secrets they contain. See [sync](SYNC
 and [Antigravity scope and limitations](ANTIGRAVITY.md).
 `sync attest-installation --json` reports this registered local collector's
 server-attested account/device identity without reading or uploading transcripts.
+`sync recover-connect-enrollment --json-stdin` submits a fixed Connect recovery
+proof using the same personal installation. Explicit `--consent` obtains fresh
+browser consent only, preserving sync checkpoints. Neither operation outputs
+credentials or uploads transcripts; see [the recovery contract](SYNC.md#connect-enrollment-recovery).
 Explicit registry same-ID Resume is experimental for raw v3 Codex/Claude bundles
 without history bases, with a managed Linux Connect writer handoff. It refuses
 unmanaged source release and direct `--open`; default import remains a Fork.

@@ -14,6 +14,50 @@ The registry authenticates ownership; client-supplied metadata is not an owner g
 Byte preservation does not prove that every harness/model can resume every opaque
 state. Native package/import compatibility remains the provider's responsibility.
 
+## Connect enrollment recovery
+
+The installed host may invoke `csl sync --home PROFILE recover-connect-enrollment
+--json-stdin` using its existing private guided profile/runtime/source binding.
+The command accepts one UTF-8 JSON object, at most 32 KiB, with exactly
+`schema_version:1`, `enrollment_id`, `environment_id`, `generation`, `host_id`,
+`challenge_id`, `expires_at`, `expected_account_id`, `expected_device_id`,
+`receipt_base64` and `proof`. UUIDs are canonical lowercase; the account is
+24 lowercase hex characters and the host is `host-` plus 16 lowercase hex.
+The generation is a nonnegative integer. Receipt bytes are canonical unpadded
+base64url (at most 8192 characters), and proof is armored SSHSIG (at most 8192
+ASCII characters). The host obtains the exact receipt and signing scope from
+its private keeper/challenge state; the browser cannot supply an endpoint.
+
+An explicit `--consent` invocation obtains fresh browser PKCE authorization on
+the same installation and returns only `{state:consent_ready,enrollment_id,
+challenge_id}`. It never submits recovery. The new token is attested for the
+expected account/device before replacing the old credentials. Existing profile
+settings, registration, selection and sync checkpoints are preserved. Consent
+waits at most 180 seconds, bounded further by challenge expiry. Saved manual
+browser/callback settings are retained: during consent the private
+`PROFILE/connect-recovery-authorization.json` contains only `authorization_url`
+and is removed on exit. Use the existing protected operator handoff to open it;
+authorization URLs are never printed to stdout or stderr.
+
+The second invocation omits `--consent`. It attests this installation and sends
+only `{challenge_id,receipt_base64,proof}` to the fixed trusted token-issuer
+origin's `/vitral-connect/v1/enrollments/{enrollment_id}/recover`. The server
+requires fresh post-challenge personal consent; refresh alone is insufficient.
+Pre-existing uncertain refresh is refused. Network calls each have a two-second
+timeout with no automatic recovery POST retry; the embedding host enforces its
+seven-second total submit budget. Success is exactly `{state:recovered,
+enrollment_id,environment_id,generation,host_id,expires_at}` with all retained
+identities matching the request. No token leaves the process through output.
+
+A private durable journal binds the full request hash. Exact consent retry reuses
+the same consent session, and an exact completed recovery retry returns its saved
+receipt while unexpired after attesting the current installation. Changed input
+refuses. A lost response can be retried explicitly with the same payload; the
+server returns the same accepted expiry while the challenge remains valid.
+Failures have empty stdout, a fixed diagnostic on stderr, exit 75 for transient
+network/issuer or lock contention and exit 1 for permanent refusal (including
+`recovery_sign_in_required`, stale challenge or owner mismatch).
+
 ## Enable explicitly
 
 No service, timer or daemon is installed. Installing CSL, using its other commands
