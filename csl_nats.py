@@ -2,6 +2,7 @@
 import asyncio
 from collections import UserString
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -28,6 +29,8 @@ CI_SOURCE = 'ci-notices'
 RESERVED_AGENTS = {'owner', 'csl-control', 'csl-ci', CI_SOURCE, 'hub-notifier'}
 MAX_BODY = 48 * 1024
 MAX_DIGEST = 512 * 1024
+CLAUDE_PENDING_LIMIT = 32
+CLAUDE_PROGRESS_INTERVAL = 60
 MESSAGE_KINDS = ('message', 'reply', 'ci', 'system', 'reminder')
 STREAM = 'CSL_MSG'
 JS_CONSUMER_NOT_FOUND = 10014
@@ -292,6 +295,14 @@ class ClaudeInbox:
             ids.append(envelope['id'])
         return ids
 
+    def surfaced(self, envelope):
+        members = envelope['items'] if envelope['kind'] == 'digest' else [envelope]
+        rows = self.store.rows('''SELECT count(*) AS surfaced FROM nats_claude_inbox
+            WHERE tenant=? AND agent=? AND session=? AND surfaced=1
+            AND id IN (SELECT value FROM json_each(?))''',
+                               (*self.route, encode([item['id'] for item in members])))
+        return rows[0]['surfaced'] == len(members)
+
     def surface(self, render, emit, limit, *, event=None, wake_prompt=False, session_reopened=False):
         if event == 'UserPromptSubmit':
             with self.store.transaction() as db:
@@ -509,6 +520,11 @@ class Ledger:
             db.execute('''UPDATE nats_delivered SET ack_state=?,ack_subject=?,ack_broker=?
                 WHERE tenant=? AND agent=? AND id=? AND thread=?''',
                        (state, subject, broker, *self.key, message_id, self.thread))
+
+    def broker_confirmed(self, message_id, broker):
+        return bool(self.store.rows('''SELECT 1 FROM nats_delivered
+            WHERE tenant=? AND agent=? AND id=? AND thread=? AND ack_broker IS ?
+            AND ack_state IN ('broker_acked','acked')''', (*self.key, message_id, self.thread, broker)))
 
     def pending(self, broker):
         return self.store.rows('''SELECT id,ack_state,ack_subject,enrollment_test FROM nats_delivered
@@ -729,7 +745,8 @@ async def report_woken(client, ids):
             return
 
 
-async def receive_one(client, ledger, message, deliver, *, retry_delay=60, woken_ids=None, staged=False):
+async def receive_one(client, ledger, message, deliver, *, retry_delay=60, woken_ids=None,
+                      staged=False, hold=None):
     if message.subject != f'{client.root}.agent.{client.agent}.inbox':
         raise BridgeError('Unexpected NATS inbox subject')
     subject = validate_ack_subject(message.reply, client.consumer)
@@ -742,14 +759,18 @@ async def receive_one(client, ledger, message, deliver, *, retry_delay=60, woken
     row = ledger.get(message_id, fingerprint, raw_fingerprint(envelope), members)
     if row is None:
         old_members = ledger.legacy_member_turns(members or [message_id])
+        staged_envelope = envelope
         if members and len(old_members) < len(members):
-            remaining = dict(envelope, items=[item for item in envelope['items'] if item['id'] not in old_members])
-            turn = await asyncio.to_thread(deliver, remaining, fingerprint)
+            staged_envelope = dict(envelope, items=[item for item in envelope['items'] if item['id'] not in old_members])
+            turn = await asyncio.to_thread(deliver, staged_envelope, fingerprint)
         elif old_members:
             turn = next(iter(old_members.values()))
         else:
             turn = await asyncio.to_thread(deliver, envelope, fingerprint)
         if turn is None:
+            if hold:
+                await hold(message, staged_envelope, [*members, message_id])
+                return False
             if staged:
                 for receipt_id in [*members, message_id]:
                     await client.receipt(receipt_id, 'delivered')
@@ -773,6 +794,61 @@ async def receive_one(client, ledger, message, deliver, *, retry_delay=60, woken
     return True
 
 
+@dataclass
+class HeldClaudeMessage:
+    message: object
+    envelope: dict
+    delivery_receipts: list
+    reported_wakes: set = field(default_factory=set)
+
+
+class ClaudePending:
+    def __init__(self, inbox):
+        self.inbox = inbox
+        self.messages = {}
+
+    async def hold(self, message, envelope, receipt_ids):
+        self.messages[envelope['id']] = HeldClaudeMessage(message, envelope, receipt_ids)
+        await message.in_progress()
+
+    async def refresh(self, expected_errors):
+        async def progress(message):
+            try:
+                await message.in_progress()
+            except expected_errors:
+                LOG.debug('Could not refresh staged Claude delivery')
+
+        # This shares the pull connection and exits when its receiver disconnects.
+        # A slow control RPC must not keep another held delivery from progressing.
+        while True:
+            await asyncio.sleep(CLAUDE_PROGRESS_INTERVAL)
+            await asyncio.gather(*(progress(entry.message) for entry in self.messages.values()))
+
+    async def settle(self, client, ledger, deliver, expected_errors):
+        for message_id, entry in list(self.messages.items()):
+            try:
+                if ledger.broker_confirmed(message_id, client.broker):
+                    continue
+                while entry.delivery_receipts:
+                    await client.receipt(entry.delivery_receipts[0], 'delivered')
+                    entry.delivery_receipts.pop(0)
+                if self.inbox.surfaced(entry.envelope):
+                    await receive_one(client, ledger, entry.message, deliver, woken_ids=self.inbox.woken_ids,
+                                      staged=True, hold=self.hold)
+                    continue
+                woken = [value for value in self.inbox.woken_ids(entry.envelope)
+                         if value not in entry.reported_wakes]
+                await report_woken(client, woken)
+                entry.reported_wakes.update(woken)
+            except expected_errors:
+                LOG.debug('Staged Claude message %s still pending', message_id)
+            finally:
+                if ledger.broker_confirmed(message_id, client.broker):
+                    # The SDK message cannot be ACKed twice. The durable ledger,
+                    # rather than the held object, owns later control-ACK retries.
+                    self.messages.pop(message_id, None)
+
+
 async def receive_loop(connector, settings, agent, thread, config_path, claude=None):
     from functools import partial
     from nats.errors import Error, TimeoutError as NatsTimeout
@@ -784,15 +860,19 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
     delivery = claude.stage if claude else partial(deliver_codex, connector, thread)
     deliver = partial(delivery, config_path=config_path)
     woken_ids = claude.woken_ids if claude else partial(codex_woken_ids, connector.store, thread)
-    batch_size, retry_delay = (16, 5) if claude else (1, 60)
+    batch_size = 16 if claude else 1
     credentials = settings['agents'][agent]['credentials']
     next_renewal = 0
     prepare_outbox(connector.store)
     while not connector.stop.is_set():
         client = None
+        progress = None
         try:
             client = await Client.connect_active(settings, agent)
             inbox = await client.pull()
+            pending = ClaudePending(claude) if claude else None
+            if pending:
+                progress = asyncio.create_task(pending.refresh(errors))
             next_recovery = next_wake = 0
             while not connector.stop.is_set() and not client.connection.is_closed:
                 if time.monotonic() >= next_renewal:
@@ -806,14 +886,22 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
                     await recover_acks(client, ledger, errors)
                     await replay_outbox(client, ledger, errors)
                     next_recovery = time.monotonic() + 15
-                try:
-                    messages = await inbox.fetch(batch_size, timeout=2)
-                except NatsTimeout:
+                fetch_size = batch_size
+                if pending:
+                    await pending.settle(client, ledger, deliver, errors)
+                    fetch_size = min(fetch_size, CLAUDE_PENDING_LIMIT - len(pending.messages))
+                if fetch_size:
+                    try:
+                        messages = await inbox.fetch(fetch_size, timeout=2)
+                    except NatsTimeout:
+                        messages = []
+                else:
+                    await asyncio.to_thread(connector.stop.wait, 2)
                     messages = []
                 for message in messages:
                     try:
-                        await receive_one(client, ledger, message, deliver, retry_delay=retry_delay, woken_ids=woken_ids,
-                                          staged=claude is not None)
+                        await receive_one(client, ledger, message, deliver, woken_ids=woken_ids,
+                                          staged=claude is not None, hold=pending.hold if pending else None)
                     except errors as error:
                         LOG.warning('NATS inbox %s left unacknowledged (%s)', agent, type(error).__name__)
                 if claude and time.monotonic() >= next_wake:
@@ -825,8 +913,11 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
         except errors as error:
             LOG.warning('NATS adapter %s will reconnect (%s)', agent, type(error).__name__)
         finally:
+            if progress:
+                progress.cancel()
+                await asyncio.gather(progress, return_exceptions=True)
             if client:
-                await client.connection.close()
+                await close_best_effort(client.connection)
         await asyncio.to_thread(connector.stop.wait, 5)
 
 

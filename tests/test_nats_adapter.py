@@ -1,4 +1,5 @@
 from functools import partial
+import asyncio
 import io
 import json
 import logging
@@ -20,7 +21,7 @@ from csl_bridge_hooks import surface_nats
 from csl_bridge_store import BridgeError, Store, encode, neutralize_headers
 from csl_ci_notice import notice_request
 from codex_sessions import build_parser, main
-from csl_nats import (MAX_DIGEST, NATIVE_PEER, ClaudeInbox, Client, ControlRejected, Ledger, agent_name, body_text, deliver_codex,
+from csl_nats import (MAX_DIGEST, NATIVE_PEER, ClaudeInbox, ClaudePending, Client, ControlRejected, Ledger, agent_name, body_text, deliver_codex,
                       close_best_effort, codex_woken_ids, delivery_fingerprint, delivery_parts, post_saved, print_unread, raw_fingerprint, receive_one, recover_acks, remember_send,
                       replay_outbox)
 
@@ -242,6 +243,108 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.rows()[0]['turn'], self.thread)
         self.assertEqual(self.calls, ['delivered', 'delivered', 'woken',
                                       'delivered', 'woken', 'broker ACK', 'acked'])
+
+    async def test_claude_long_tool_wait_extends_ack_without_consuming_deliveries(self):
+        with self.store.transaction() as db:
+            db.execute('INSERT INTO agents VALUES (?,?)', ('alice', self.thread))
+        inbox = ClaudeInbox(self.store, 'vi', 'alice', self.thread)
+        pending = ClaudePending(inbox)
+        deliver = partial(inbox.stage, config_path=self.config_path)
+        self.message.in_progress = AsyncMock()
+        self.assertFalse(await receive_one(self.client, self.ledger, self.message, deliver,
+                                           woken_ids=inbox.woken_ids, staged=True, hold=pending.hold))
+        await pending.settle(self.client, self.ledger, deliver, (OSError,))
+        with patch('csl_nats.CLAUDE_PROGRESS_INTERVAL', .01):
+            progress = asyncio.create_task(pending.refresh((OSError,)))
+            try:
+                await asyncio.sleep(.045)
+                self.message.nak.assert_not_awaited()
+                self.message.ack_sync.assert_not_awaited()
+                self.assertGreaterEqual(self.message.in_progress.await_count, 3)
+                self.assertEqual(self.calls, ['delivered'])
+                event = 'PostToolUse'
+                output = Mock()
+                surface_nats(self.home, 'vi', 'alice', event,
+                             {'session_id': self.thread, 'hook_event_name': event}, 10, output)
+                output.assert_called_once()
+                await pending.settle(self.client, self.ledger, deliver, (OSError,))
+                self.assertEqual(pending.messages, {})
+            finally:
+                progress.cancel()
+                await asyncio.gather(progress, return_exceptions=True)
+        self.assertEqual(self.calls, ['delivered', 'delivered', 'broker ACK', 'acked'])
+        self.message.ack_sync.assert_awaited_once()
+
+    async def test_claude_releases_held_message_before_control_ack_recovers(self):
+        with self.store.transaction() as db:
+            db.execute('INSERT INTO agents VALUES (?,?)', ('alice', self.thread))
+        inbox = ClaudeInbox(self.store, 'vi', 'alice', self.thread)
+        pending = ClaudePending(inbox)
+        deliver = partial(inbox.stage, config_path=self.config_path)
+        self.message.in_progress = AsyncMock()
+        self.client.receipt = AsyncMock(side_effect=['delivered', 'delivered', TimeoutError, 'acked'])
+        await receive_one(self.client, self.ledger, self.message, deliver, staged=True,
+                          woken_ids=inbox.woken_ids, hold=pending.hold)
+        inbox.surface(str, Mock(), 10)
+        await pending.settle(self.client, self.ledger, deliver, (TimeoutError,))
+        self.assertEqual(pending.messages, {})
+        self.assertEqual(self.rows()[0]['ack_state'], 'broker_acked')
+        await recover_acks(self.client, self.ledger, (TimeoutError,))
+        self.assertEqual(self.rows()[0]['ack_state'], 'acked')
+        self.message.ack_sync.assert_awaited_once()
+
+    async def test_claude_progress_is_independent_of_slow_control_receipt(self):
+        with self.store.transaction() as db:
+            db.execute('INSERT INTO agents VALUES (?,?)', ('alice', self.thread))
+        inbox = ClaudeInbox(self.store, 'vi', 'alice', self.thread)
+        pending = ClaudePending(inbox)
+        deliver = partial(inbox.stage, config_path=self.config_path)
+        self.message.in_progress = AsyncMock()
+        await receive_one(self.client, self.ledger, self.message, deliver, staged=True,
+                          woken_ids=inbox.woken_ids, hold=pending.hold)
+        with patch('csl_bridge_claude_notify.wake', return_value='1:100'):
+            inbox.wake_waiting('/fixture')
+        waiting = asyncio.Event()
+
+        async def slow_receipt(*args):
+            waiting.set()
+            await asyncio.Event().wait()
+
+        self.client.receipt = slow_receipt
+        with patch('csl_nats.CLAUDE_PROGRESS_INTERVAL', .01):
+            progress = asyncio.create_task(pending.refresh((OSError,)))
+            settle = asyncio.create_task(pending.settle(self.client, self.ledger, deliver, (OSError,)))
+            try:
+                await asyncio.wait_for(waiting.wait(), timeout=1)
+                await asyncio.sleep(.035)
+                self.assertGreaterEqual(self.message.in_progress.await_count, 3)
+                self.assertFalse(settle.done())
+            finally:
+                progress.cancel()
+                settle.cancel()
+                await asyncio.gather(progress, settle, return_exceptions=True)
+
+    async def test_claude_hold_survives_initial_delivery_receipt_failure(self):
+        with self.store.transaction() as db:
+            db.execute('INSERT INTO agents VALUES (?,?)', ('alice', self.thread))
+        inbox = ClaudeInbox(self.store, 'vi', 'alice', self.thread)
+        pending = ClaudePending(inbox)
+        deliver = partial(inbox.stage, config_path=self.config_path)
+        self.message.in_progress = AsyncMock()
+        self.client.receipt = AsyncMock(side_effect=[TimeoutError, 'delivered', 'woken'])
+        await receive_one(self.client, self.ledger, self.message, deliver, staged=True,
+                          woken_ids=inbox.woken_ids, hold=pending.hold)
+        with patch('csl_bridge_claude_notify.wake', return_value='1:100'):
+            inbox.wake_waiting('/fixture')
+        await pending.settle(self.client, self.ledger, deliver, (TimeoutError,))
+        self.assertIn(self.id, pending.messages)
+        self.client.receipt.assert_awaited_once_with(self.id, 'delivered')
+        self.message.in_progress.assert_awaited_once()
+        await pending.settle(self.client, self.ledger, deliver, (TimeoutError,))
+        self.assertEqual([call.args[1] for call in self.client.receipt.await_args_list],
+                         ['delivered', 'delivered', 'woken'])
+        self.message.nak.assert_not_awaited()
+        self.message.ack_sync.assert_not_awaited()
 
     async def test_lost_ack_confirmation_recovers_without_second_handoff(self):
         self.message.ack_sync.side_effect = TimeoutError
