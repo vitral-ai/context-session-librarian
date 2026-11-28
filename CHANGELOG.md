@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.10
+
+Show native Codex thread names and Claude agent titles, with explicit Claude
+custom titles preserved. Otherwise use the first human message after filtering
+injected instructions and environment blocks. Refresh title-only Codex index
+changes without changing transcript bytes, and mark authoritative publisher
+titles so Registry backfill preserves them.
+
 ## 0.5.9
 
 Keep healthy managed Codex recordings uploading when retained recordings use a
