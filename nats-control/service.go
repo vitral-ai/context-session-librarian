@@ -249,6 +249,8 @@ func (s *Service) control(ctx context.Context, caller, verb string, body []byte)
 			return nil, forbidden("status requires the orchestrator role")
 		}
 		return s.fleet(ctx, verb, body)
+	case "set-reviewer":
+		return s.setReviewer(ctx, caller, agent, body)
 	case "settings":
 		var request struct {
 			Delivery string `json:"delivery"`

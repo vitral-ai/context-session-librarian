@@ -445,6 +445,14 @@ func (s *Service) finishPublication(ctx context.Context, record messageRecord, r
 	if err := s.markNewWork(ctx, record.Envelope); err != nil {
 		return err
 	}
+	if err := s.copyReviewSummary(ctx, record.Envelope); err != nil {
+		return err
+	}
+	for _, item := range record.Envelope.Items {
+		if err := s.copyReviewSummary(ctx, item); err != nil {
+			return err
+		}
+	}
 	record.Sequence = sequence
 	record.HeldUntil = time.Time{}
 	if _, err := s.writeExpiring(ctx, "message."+record.Envelope.ID, record, revision, messageAge); err != nil {
