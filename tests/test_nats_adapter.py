@@ -413,18 +413,22 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         inbox = ClaudeInbox(self.store, 'vi', 'alice', self.thread)
         envelope = dict(json.loads(self.message.data), body='Original mail')
         inbox.stage(envelope, 'initial', config_path=self.config_path)
-        with (patch('csl_nats.time.time') as clock,
+        with (patch('csl_nats.claude_wake_clock') as clock,
               patch('csl_bridge_claude_notify.wake', return_value='1:100') as wake,
               patch('csl_bridge_claude_notify.wake_incarnation', return_value='1:100')):
-            clock.return_value = 100
+            clock.return_value = ('boot-1', 100)
             inbox.wake_waiting('/fixture')
             reopened = ClaudeInbox(self.store, 'vi', 'alice', self.thread)
             extra = dict(envelope, id=str(uuid.uuid4()), body='Later mail')
             reopened.stage(extra, 'later', config_path=self.config_path)
-            clock.return_value = 159
+            clock.return_value = ('boot-1', 159)
             reopened.wake_waiting('/fixture')
             wake.assert_called_once()
-            clock.return_value = 160
+            for wall_time in (90, 99_999):
+                with patch('csl_nats.time.time', return_value=wall_time):
+                    reopened.wake_waiting('/fixture')
+            wake.assert_called_once()
+            clock.return_value = ('boot-1', 160)
             reopened.wake_waiting('/fixture')
             reopened.wake_waiting('/fixture')
             self.assertEqual(wake.call_count, 2)
@@ -439,7 +443,7 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(outputs), 1)
             self.assertIn('Original mail', outputs[0])
             self.assertIn('Later mail', outputs[0])
-            clock.return_value = 220
+            clock.return_value = ('boot-1', 220)
             reopened.wake_waiting('/fixture')
             self.assertEqual(wake.call_count, 2)
 
@@ -452,21 +456,35 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
                 wake_incarnation TEXT, PRIMARY KEY (tenant,agent,session))''')
             db.execute('INSERT INTO nats_claude_turns VALUES (?,?,?,?,?,?)',
                        ('vi', 'alice', self.thread, 0, 1, '1:100'))
-        with (patch('csl_nats.time.time') as clock,
+        with (patch('csl_nats.claude_wake_clock') as clock,
               patch('csl_bridge_claude_notify.wake', return_value='1:100') as wake,
               patch('csl_bridge_claude_notify.wake_incarnation', return_value='1:100')):
-            clock.return_value = 100
+            clock.return_value = ('boot-1', 100)
             inbox = ClaudeInbox(self.store, 'vi', 'alice', self.thread)
             inbox.stage(json.loads(self.message.data), 'fixture', config_path=self.config_path)
-            clock.return_value = 159
+            clock.return_value = ('boot-1', 159)
             inbox.wake_waiting('/fixture')
             wake.assert_not_called()
-            clock.return_value = 160
+            clock.return_value = ('boot-1', 160)
             with patch('csl_bridge_claude_notify.wake', side_effect=OSError):
                 with self.assertRaises(OSError):
                     inbox.wake_waiting('/fixture')
             inbox.wake_waiting('/fixture')
             wake.assert_called_once()
+
+    def test_reboot_does_not_keep_cooldown_for_reused_native_process_id(self):
+        with self.store.transaction() as db:
+            db.execute('INSERT INTO agents VALUES (?,?)', ('alice', self.thread))
+        inbox = ClaudeInbox(self.store, 'vi', 'alice', self.thread)
+        inbox.stage(json.loads(self.message.data), 'fixture', config_path=self.config_path)
+        with (patch('csl_nats.claude_wake_clock') as clock,
+              patch('csl_bridge_claude_notify.wake', return_value='1:100') as wake,
+              patch('csl_bridge_claude_notify.wake_incarnation', return_value='1:100')):
+            clock.return_value = ('old-boot', 100)
+            inbox.wake_waiting('/fixture')
+            clock.return_value = ('new-boot', 101)
+            inbox.wake_waiting('/fixture')
+            self.assertEqual(wake.call_count, 2)
 
     def test_new_native_incarnation_replaces_unconsumed_wake(self):
         with self.store.transaction() as db:
