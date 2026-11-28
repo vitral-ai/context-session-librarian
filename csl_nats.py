@@ -507,6 +507,11 @@ class Ledger:
                 WHERE tenant=? AND agent=? AND id=? AND thread=?''',
                        (state, subject, broker, *self.key, message_id, self.thread))
 
+    def broker_confirmed(self, message_id, broker):
+        return bool(self.store.rows('''SELECT 1 FROM nats_delivered
+            WHERE tenant=? AND agent=? AND id=? AND thread=? AND ack_broker IS ?
+            AND ack_state IN ('broker_acked','acked')''', (*self.key, message_id, self.thread, broker)))
+
     def pending(self, broker):
         return self.store.rows('''SELECT id,ack_state,ack_subject FROM nats_delivered
             WHERE tenant=? AND agent=? AND thread=? AND ack_state IN ('ack_intent','broker_acked')
@@ -777,24 +782,40 @@ class ClaudePending:
 
     async def hold(self, message, envelope):
         await message.in_progress()
-        self.messages[envelope['id']] = (message, envelope, time.monotonic() + CLAUDE_PROGRESS_INTERVAL, set())
+        self.messages[envelope['id']] = (message, envelope, set())
+
+    async def refresh(self, expected_errors):
+        async def progress(message):
+            try:
+                await message.in_progress()
+            except expected_errors:
+                LOG.debug('Could not refresh staged Claude delivery')
+
+        # This shares the pull connection and exits when its receiver disconnects.
+        # A slow control RPC must not keep another held delivery from progressing.
+        while True:
+            await asyncio.sleep(CLAUDE_PROGRESS_INTERVAL)
+            await asyncio.gather(*(progress(message) for message, _, _ in self.messages.values()))
 
     async def settle(self, client, ledger, deliver, expected_errors):
-        for message_id, (message, envelope, refresh_at, reported) in list(self.messages.items()):
+        for message_id, (message, envelope, reported) in list(self.messages.items()):
             try:
+                if ledger.broker_confirmed(message_id, client.broker):
+                    continue
                 if self.inbox.surfaced(envelope):
-                    if await receive_one(client, ledger, message, deliver, woken_ids=self.inbox.woken_ids,
-                                         staged=True, hold=self.hold):
-                        self.messages.pop(message_id, None)
+                    await receive_one(client, ledger, message, deliver, woken_ids=self.inbox.woken_ids,
+                                      staged=True, hold=self.hold)
                     continue
                 woken = [value for value in self.inbox.woken_ids(envelope) if value not in reported]
                 await report_woken(client, woken)
                 reported.update(woken)
-                if time.monotonic() >= refresh_at:
-                    await message.in_progress()
-                    self.messages[message_id] = (message, envelope, time.monotonic() + CLAUDE_PROGRESS_INTERVAL, reported)
             except expected_errors:
                 LOG.debug('Staged Claude message %s still pending', message_id)
+            finally:
+                if ledger.broker_confirmed(message_id, client.broker):
+                    # The SDK message cannot be ACKed twice. The durable ledger,
+                    # rather than the held object, owns later control-ACK retries.
+                    self.messages.pop(message_id, None)
 
 
 async def receive_loop(connector, settings, agent, thread, config_path, claude=None):
@@ -814,10 +835,13 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
     prepare_outbox(connector.store)
     while not connector.stop.is_set():
         client = None
+        progress = None
         try:
             client = await Client.connect_active(settings, agent)
             inbox = await client.pull()
             pending = ClaudePending(claude) if claude else None
+            if pending:
+                progress = asyncio.create_task(pending.refresh(errors))
             next_recovery = next_wake = 0
             while not connector.stop.is_set() and not client.connection.is_closed:
                 if time.monotonic() >= next_renewal:
@@ -858,8 +882,11 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
         except errors as error:
             LOG.warning('NATS adapter %s will reconnect (%s)', agent, type(error).__name__)
         finally:
+            if progress:
+                progress.cancel()
+                await asyncio.gather(progress, return_exceptions=True)
             if client:
-                await client.connection.close()
+                await close_best_effort(client.connection)
         await asyncio.to_thread(connector.stop.wait, 5)
 
 
