@@ -861,7 +861,7 @@ def prepare_outbox(store):
                    'WHERE saved_at IS NULL', (int(time.time()),))
 
 
-def remember_send(store, tenant, envelope, thread=None):
+def remember_send(store, tenant, envelope, thread=None, *, guard_duplicate=False):
     """Preserve creation time and build identity when an uncertain send is retried."""
     prepare_outbox(store)
     now = int(time.time())
@@ -877,6 +877,14 @@ def remember_send(store, tenant, envelope, thread=None):
             if row['thread'] is None and thread is not None:
                 db.execute('UPDATE nats_outbox SET thread=? WHERE tenant=? AND agent=? AND id=?', (thread, *key))
             return old
+        if guard_duplicate:
+            duplicate = db.execute('''SELECT id FROM nats_outbox WHERE tenant=? AND agent=?
+                AND saved_at>? AND json_extract(envelope,'$.to')=? AND json_extract(envelope,'$.body')=?
+                ORDER BY saved_at DESC,id LIMIT 1''',
+                                   (tenant, envelope['from'], now - 60, envelope['to'], envelope['body'])).fetchone()
+            if duplicate:
+                raise BridgeError(f"Same body was sent or saved for this recipient in the last 60 seconds. "
+                                  f"Use --again to send a new message or --id {duplicate['id']} with the original retry options.")
         db.execute('INSERT INTO nats_outbox (tenant,agent,id,envelope,thread,saved_at,retry_after) VALUES (?,?,?,?,?,?,?)',
                    (*key, encode(envelope), thread, now, now + 30))
         return envelope
@@ -976,25 +984,33 @@ def send_command(args):
     urgent, reason = getattr(args, 'urgent', False), getattr(args, 'reason', None)
     if urgent != bool(reason):
         raise BridgeError('Use --urgent and --reason together')
+    now = getattr(args, 'now', False)
+    again = getattr(args, 'again', False)
+    if again and args.id:
+        raise BridgeError('Use either --again or --id')
+    urgency = 'urgent' if urgent else 'now' if now else 'normal'
     message_id = identifier(args.id) if args.id else str(uuid.uuid4())
     envelope = {'v': 1, 'id': message_id, 'from': source, 'to': target, 'kind': 'reply' if reply_to else 'message',
-                'reply_to': reply_to, 'urgency': 'urgent' if urgent else 'normal',
+                'reply_to': reply_to, 'urgency': urgency,
                 'created_at': datetime.now(timezone.utc).isoformat(), 'body': text,
                 'client_version': build_version(), 'attachments': [], 'items': []}
     if reason:
         envelope['reason'] = reason
     from csl_nats_tools import attachment, file_id
     file_ids = list(dict.fromkeys(file_id(value) for value in getattr(args, 'attach', [])))
-    print('message_id=' + message_id, file=sys.stderr)
-    print('retry_from=' + shlex.join(('--from', source)), file=sys.stderr)
-    if reply_to:
-        print('retry_reply=' + shlex.join((reply_to, '--to', target)), file=sys.stderr)
     thread = settings['agents'][source]['session']
     store = Store(settings['connector_home'])
 
-    async def send():
-        # Save messages without attachments even when no broker is reachable.
-        remembered = None if file_ids else remember_send(store, settings['tenant'], envelope, thread)
+    def save():
+        remembered = remember_send(store, settings['tenant'], envelope, thread,
+                                   guard_duplicate=not args.id and not again)
+        print('message_id=' + message_id, file=sys.stderr)
+        print('retry_from=' + shlex.join(('--from', source)), file=sys.stderr)
+        if reply_to:
+            print('retry_reply=' + shlex.join((reply_to, '--to', target)), file=sys.stderr)
+        return remembered
+
+    async def send(remembered):
         client = await Client.connect_active(settings, source)
         try:
             for value in file_ids:
@@ -1004,14 +1020,16 @@ def send_command(args):
                     raise BridgeError('NATS file metadata changed')
                 envelope['attachments'].append(info)
             if remembered is None:
-                remembered = remember_send(store, settings['tenant'], envelope, thread)
+                remembered = save()
             await print_unread(client, target)
             return await post_saved(client, store, (settings['tenant'], source), thread, remembered)
         finally:
             await close_best_effort(client.connection)
 
     try:
-        result = run_cli(send())
+        # Persist and print a retry ID only once the send can be retried.
+        remembered = None if file_ids else save()
+        result = run_cli(send(remembered))
     except BridgeError:
         raise
     except Exception as error:
@@ -1023,6 +1041,8 @@ def send_command(args):
             print(f'held: pair {source} -> {target} awaiting approval', file=sys.stderr)
         except (OSError, ValueError):
             pass
+    if now:
+        result = dict(result, urgency='now')
     print(encode(result))
 
 

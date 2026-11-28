@@ -196,7 +196,7 @@ class PrefixTests(HistoryTests):
 
 class ReplyCLITests(HistoryCLITests):
     def test_positional_prefix_infers_target_without_touching_body(self):
-        args = self.parse('reply', '12345678', '--from', 'client', '--text', 'quoted reply')
+        args = self.parse('reply', '12345678', '--hub-config', '/private/hub.json', '--from', 'client', '--text', 'quoted reply')
         full = '12345678-1111-4111-8111-111111111111'
         with patch('csl_agents.config', return_value={}), \
              patch('csl_agents.call', side_effect=[{'messages': [{'id': full, 'source': 'claude', 'target': 'client'}]}, {'state': 'queued'}]) as call, \
@@ -207,7 +207,7 @@ class ReplyCLITests(HistoryCLITests):
         self.assertEqual((sent['source'], sent['target'], sent['in_reply_to'], sent['text']), ('client', 'claude', full, 'quoted reply'))
 
     def test_explicit_prefix_and_file_remain_supported(self):
-        args = self.parse('reply', '--from', 'client', '--to', 'claude', '--in-reply-to', '12345678')
+        args = self.parse('reply', '--hub-config', '/private/hub.json', '--from', 'client', '--to', 'claude', '--in-reply-to', '12345678')
         with patch('csl_agents.config', return_value={}), patch('csl_bridge.reviewed_text', return_value='file reply'), \
              patch('csl_agents.call', return_value={'state': 'queued'}) as call, \
              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -217,10 +217,14 @@ class ReplyCLITests(HistoryCLITests):
 
 
 class SenderRoutingTests(unittest.TestCase):
+    HUB_PATH = "/private/legacy-hub.json"
     parse = HistoryCLITests.parse
     parent = '12345678-1111-4111-8111-111111111111'
 
     def setUp(self):
+        environment = patch.dict(os.environ, {'CSL_HUB_CONFIG': self.HUB_PATH})
+        environment.start()
+        self.addCleanup(environment.stop)
         self.routes = {'senders': {'client': '/private/vi.json'}, 'nats_recipients': ['worker']}
         for target, key in [('csl_bridge_claude_notify.owned_json', 'read_routes'),
                             ('csl_agents.config', 'config'), ('csl_agents.call', 'hub'),
@@ -399,7 +403,7 @@ class SenderRoutingTests(unittest.TestCase):
         settings = {'agents': {'client': {'session': self.parent}}}
         self.config.return_value = {'agent': 'legacy'}
         argv = ('send', '--to', 'worker', '--text', 'test body')
-        with (patch.dict(os.environ, {'CODEX_THREAD_ID': str(uuid.uuid4())}, clear=True),
+        with (patch.dict(os.environ, {'CODEX_THREAD_ID': str(uuid.uuid4()), 'CSL_HUB_CONFIG': self.HUB_PATH}, clear=True),
               patch('csl_nats.config', return_value=settings),
               contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
             csl_agents._execute(self.parse(*argv))
@@ -432,6 +436,7 @@ class SenderRoutingTests(unittest.TestCase):
 
         with patch('csl_nats.config', return_value=settings), patch('csl_nats.Store'), \
                 patch('csl_nats.uuid.uuid4', return_value=uuid.UUID(message_id)), \
+                patch('csl_nats.remember_send'), \
                 patch('csl_nats.run_cli', side_effect=interrupted), \
                 contextlib.redirect_stderr(io.StringIO()) as stderr, \
                 self.assertRaisesRegex(BridgeError, 'NATS send unconfirmed.*printed config pin'):
@@ -457,10 +462,10 @@ class SenderRoutingTests(unittest.TestCase):
 
     def test_hub_retry_stays_on_hub_after_enrollment(self):
         output = self.execute('send', '--to', 'legacy')
-        self.assertIn('retry_pin=--hub-config ' + str(csl_agents.DEFAULT_CONFIG), output)
+        self.assertIn('retry_pin=--hub-config ' + self.HUB_PATH, output)
         message_id = self.hub.call_args.args[1]['id']
         self.routes['nats_recipients'].append('legacy')
-        self.execute('send', '--to', 'legacy', '--hub-config', str(csl_agents.DEFAULT_CONFIG), '--id', message_id)
+        self.execute('send', '--to', 'legacy', '--hub-config', self.HUB_PATH, '--id', message_id)
         self.assertEqual(self.hub.call_args.args[1]['id'], message_id)
         self.nats_send.assert_not_called()
 
@@ -468,7 +473,7 @@ class SenderRoutingTests(unittest.TestCase):
         self.config.return_value = {'agent': 'legacy'}
         settings = {'agents': {'client': {'session': self.parent}}}
         argv = ('send', '--to', 'legacy-recipient', '--text', 'test body')
-        with (patch.dict(os.environ, {'CODEX_THREAD_ID': self.parent}, clear=True),
+        with (patch.dict(os.environ, {'CODEX_THREAD_ID': self.parent, 'CSL_HUB_CONFIG': self.HUB_PATH}, clear=True),
               patch('csl_nats.config', return_value=settings),
               contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as stderr):
             csl_agents._execute(self.parse(*argv))
@@ -495,10 +500,10 @@ class SenderRoutingTests(unittest.TestCase):
         client.connection.close = AsyncMock()
         with patch('csl_nats.config', return_value=settings), patch('csl_nats.Store'), \
                 patch('csl_nats.uuid.uuid4', return_value=uuid.UUID(message_id)), \
-                patch('csl_nats.remember_send', side_effect=lambda store, tenant, envelope, thread: envelope), \
+                patch('csl_nats.remember_send', side_effect=lambda store, tenant, envelope, thread, **kwargs: envelope), \
                 patch('csl_nats.Client.connect_active', new=AsyncMock(return_value=client)), \
                 patch('csl_nats.post_saved', side_effect=[TimeoutError, {'id': message_id, 'state': 'queued'}]) as post:
-            with patch.dict(os.environ, {'CODEX_THREAD_ID': self.parent}, clear=True), \
+            with patch.dict(os.environ, {'CODEX_THREAD_ID': self.parent, 'CSL_HUB_CONFIG': self.HUB_PATH}, clear=True), \
                     contextlib.redirect_stderr(io.StringIO()) as stderr, \
                     self.assertRaisesRegex(BridgeError, 'NATS send unconfirmed'):
                 csl_agents._execute(parsed)
@@ -533,6 +538,14 @@ class SenderRoutingTests(unittest.TestCase):
         args = self.nats_send.call_args.args[0]
         self.assertEqual((args.to, args.message_id), ('worker', self.parent))
         self.hub.assert_called_once()
+
+    def test_outgoing_nats_parent_and_override_use_canonical_id(self):
+        self.nats_history.return_value = {'messages': [{'id': self.parent, 'from': 'client', 'to': 'worker'}]}
+        self.execute('reply', self.parent[:8], '--nats-config', '/private/vi.json')
+        self.assertEqual(self.nats_send.call_args.args[0].to, 'worker')
+        self.execute('reply', self.parent[:8], '--to', 'other', '--urgent', '--reason', 'blocked')
+        sent = self.nats_send.call_args.args[0]
+        self.assertEqual((sent.to, sent.message_id, sent.urgent, sent.reason), ('other', self.parent, True, 'blocked'))
 
     def test_short_hub_reply_with_missing_nats_parent(self):
         self.hub.side_effect = [{'messages': [{'id': self.parent, 'source': 'legacy', 'target': 'client'}]},

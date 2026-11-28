@@ -42,8 +42,20 @@ class NatsToolsTests(unittest.IsolatedAsyncioTestCase):
             clock.now.assert_called_once_with(timezone.utc)
         for call in request.await_args_list:
             self.assertEqual(call.args[1]['since'], '2026-11-27T11:30:00+00:00')
-        with self.assertRaisesRegex(BridgeError, 'requires --with'):
+        with self.assertRaisesRegex(BridgeError, '--id selects one message'):
             await history(SimpleNamespace(request=request), message_id=cursor, since='30m')
+
+    async def test_since_only_pages_across_all_pairs(self):
+        newer, older = str(uuid.uuid4()), str(uuid.uuid4())
+        since = '2026-11-27T11:30:00Z'
+        request = AsyncMock(side_effect=[
+            {'messages': [{'id': newer}], 'retention': 200, 'next_before': newer},
+            {'messages': [{'id': older}], 'retention': 200},
+        ])
+        result = await history(SimpleNamespace(request=request), since=since)
+        self.assertEqual(result['messages'], [{'id': older}, {'id': newer}])
+        self.assertEqual(request.await_args_list[0].args, ('ctl.history', {'since': since}))
+        request.assert_awaited_with('ctl.history', {'since': since, 'before': newer, 'last': 200})
 
     async def test_only_latest_accepts_a_bare_array_and_preserves_control_errors(self):
         request = AsyncMock(side_effect=[SimpleNamespace(data=body) for body in
@@ -99,6 +111,21 @@ class NatsToolsTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(first_line.endswith(second[:8]))
         self.assertTrue(second_line.endswith(first[:8]))
         self.assertNotIn('x' * 120, first_line)
+
+    def test_latest_named_and_list_alias(self):
+        row = {'id': str(uuid.uuid4()), 'with': 'bob', 'at': '2026-11-27T10:00:00Z',
+               'from': 'bob', 'preview': 'filtered'}
+        client = SimpleNamespace(request=AsyncMock(side_effect=[[row, dict(row, **{'with': 'carol'})], {}]),
+                                 connection=SimpleNamespace(close=AsyncMock()))
+        flags = ['--nats-config', '/private/config', '--from', 'alice']
+        with (patch('csl_nats_tools.config', return_value={}),
+              patch.object(Client, 'connect_active', new=AsyncMock(return_value=client)),
+              redirect_stdout(io.StringIO()) as stdout):
+            self.assertEqual(main(['agents', 'latest', 'bob', *flags]), 0)
+            self.assertEqual(main(['agents', 'list', *flags]), 0)
+        self.assertTrue(stdout.getvalue().splitlines()[0].startswith('bob '))
+        self.assertNotIn('carol', stdout.getvalue())
+        client.request.assert_awaited_with('ctl.status', {})
 
     def test_watch_tls_cleanup_preserves_the_control_outcome(self):
         watch_id = str(uuid.uuid4())

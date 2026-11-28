@@ -587,6 +587,36 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.rows('SELECT state,broker FROM nats_outbox WHERE id=?', (self.id,)),
                          [{'state': 'pending_pair', 'broker': 'primary'}])
 
+    def test_send_now_duplicate_and_again_through_cli(self):
+        settings = {'tenant': 'vi', 'connector_home': self.home, 'agents': {'alice': {'session': self.thread}}}
+
+        async def confirm(envelope, **kwargs):
+            self.assertEqual(envelope['urgency'], 'now')
+            self.assertNotIn('reason', envelope)
+            return {'id': envelope['id'], 'state': 'queued'}
+
+        self.client.send = AsyncMock(side_effect=confirm)
+        self.client.request = AsyncMock(return_value={'ids': [], 'count': 0})
+        self.connection.close = AsyncMock()
+        argv = ['send', '--from', 'alice', '--to', 'bob', '--text', 'same body',
+                '--nats-config', str(self.config_path), '--now']
+        with (patch('csl_nats.config', return_value=settings),
+              patch.object(Client, 'connect_active', new=AsyncMock(return_value=self.client)),
+              patch('sys.stdout', new_callable=io.StringIO) as stdout,
+              patch('sys.stderr', new_callable=io.StringIO) as stderr):
+            self.assertEqual(main(argv), 0)
+            receipt = json.loads(stdout.getvalue())
+            self.assertEqual(receipt['urgency'], 'now')
+            stderr.seek(0)
+            stderr.truncate()
+            with self.assertRaisesRegex(SystemExit, f"--again.*--id {receipt['id']}"):
+                main(argv)
+            self.assertNotIn('message_id=', stderr.getvalue())
+            self.client.send.assert_awaited_once()
+            self.assertEqual(main([*argv, '--again']), 0)
+            self.assertEqual(main([*argv, '--id', receipt['id']]), 0)
+        self.assertEqual(self.client.send.await_count, 3)
+        self.assertEqual(len(self.store.rows('SELECT id FROM nats_outbox')), 2)
     async def test_replied_replay_preserves_sender_times_and_settles_outbox(self):
         envelope = {'id': self.id, 'from': 'alice', 'to': 'bob', 'created_at': '2026-01-01T00:00:00Z',
                     'client_version': '0.5.5'}
