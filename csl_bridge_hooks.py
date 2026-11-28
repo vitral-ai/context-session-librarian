@@ -11,7 +11,7 @@ from csl_bridge_store import BridgeError, Store, compact_message, decode, encode
 EVENTS = ('SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop')
 
 
-def hook_session(event, payload, limit):
+def hook_session(event, payload, limit, *, ignore_reentrant_stop=True):
     if event not in EVENTS or not isinstance(payload, dict):
         raise BridgeError('Unsupported hook event or input')
     session = payload.get('session_id')
@@ -21,7 +21,7 @@ def hook_session(event, payload, limit):
         raise BridgeError('Hook event mismatch')
     if type(limit) is not int or not 1 <= limit <= 20:
         raise BridgeError('Hook limit must be 1..20')
-    if event == 'Stop' and payload.get('stop_hook_active') is True:
+    if ignore_reentrant_stop and event == 'Stop' and payload.get('stop_hook_active') is True:
         return None
     return session
 
@@ -94,18 +94,16 @@ def surface(home, agent, event, payload, include_body=False, limit=10, session_b
 
 def surface_nats(home, tenant, agent, event, payload, limit, emit):
     from csl_nats import ClaudeInbox, agent_name, tenant_name
-    session = hook_session(event, payload, limit)
-    if session is None:
-        return
+    session = hook_session(event, payload, limit, ignore_reentrant_stop=False)
     store = Store(home)
     try:
         inbox = ClaudeInbox(store, tenant_name(tenant), agent_name(agent, registration=True), identifier(session))
-        surfaced = inbox.surface(lambda text: hook_output(event, text), emit, limit)
         prompt = payload.get('prompt')
-        if (not surfaced and event == 'UserPromptSubmit' and isinstance(prompt, str)
-                and (prompt == WAKE_TEXT or prompt.startswith(
-                    f'Another Claude session sent a message:\n{WAKE_TEXT}\n\n'))):
-            emit('CSL: messages already shown above')
+        wake_prompt = isinstance(prompt, str) and (prompt == WAKE_TEXT or prompt.startswith(
+            f'Another Claude session sent a message:\n{WAKE_TEXT}\n\n'))
+        inbox.surface(lambda text: hook_output(event, text), emit, limit,
+                      event=event, wake_prompt=wake_prompt,
+                      session_reopened=event == 'SessionStart' and payload.get('source') in ('startup', 'resume'))
     finally:
         store.close()
 

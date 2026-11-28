@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from csl_bridge_store import BridgeError
-from csl_nats_renewal import JWT_START, SEED_START, current_claims, enrollment_ack_proof, renew_if_due
+from csl_nats_renewal import JWT_START, SEED_START, credential_callbacks, current_claims, renew_if_due
 
 try:
     import nkeys
@@ -61,7 +61,11 @@ class RenewalTests(unittest.IsolatedAsyncioTestCase):
         proof_id = str(uuid.uuid4())
         credentials = self.replacement()
         self.path.write_text(f"{JWT_START}\n{credentials['jwt']}\n{SEED_START}\n{credentials['seed']}\n")
-        proof = base64.b64decode(enrollment_ack_proof(self.path, proof_id), validate=True)
+        credential, sign = credential_callbacks(self.path)
+        # Rotation replaces the file, not the credentials used by this connection.
+        self.path.write_text('not the connected credentials')
+        self.assertIn(credentials['jwt'], credential)
+        proof = base64.b64decode(sign(f'csl-onboard:{proof_id}'), validate=True)
         key = nkeys.from_seed(credentials['seed'].encode('ascii'))
         try:
             self.assertTrue(key.verify(f'csl-onboard:{proof_id}'.encode('ascii'), proof))

@@ -360,6 +360,7 @@ class Connector:
             db.execute("UPDATE operations SET state='invoking',result=? WHERE id=?", (encode({'state': 'uncertain', 'request_id': request_id}), request_id))
         params = {'threadId': self.agents[agent], 'clientUserMessageId': request_id,
                   'input': [{'type': 'text', 'text': self.frame(peer, request) if native_text is None else native_text}]}
+        woken = False
         try:
             if state['status'] == 'active':
                 result = self.ready().call('turn/steer', {**params, 'expectedTurnId': state['turn_id']})
@@ -367,11 +368,13 @@ class Connector:
             else:
                 result = self.ready().call('turn/start', params)
                 tid = result['turn']['id']
+                woken = True
         except RuntimeRejected:
             # Only a confirmed rejection can safely cross the active->idle race.
             if request['op'] == 'followup' and self.current(agent)['status'] == 'idle':
                 try:
                     tid = self.ready().call('turn/start', params)['turn']['id']
+                    woken = True
                 except (RuntimeRejected, RuntimeUnavailable):
                     receipt = {'state': 'uncertain', 'request_id': request_id}
                     self.store.operation(request_id, 'uncertain', receipt)
@@ -386,6 +389,8 @@ class Connector:
             return result
         self.turns[self.agents[agent]] = tid
         receipt = {'state': 'delivered', 'request_id': request_id, 'turn_id': tid, 'thread_id': self.agents[agent]}
+        if peer == '_nats' and woken:
+            receipt['woken'] = True
         self.store.operation(request_id, 'delivered', receipt)
         if request['op'] == 'followup':
             with self.store.transaction() as db:
