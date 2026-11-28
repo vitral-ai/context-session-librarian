@@ -500,7 +500,7 @@ func TestOperatorMode(t *testing.T) {
 	limited.ID = randomID()
 	call(sender, "send.sender", limited, "")
 	service.mu.Lock()
-	future := time.Now().Add(16 * time.Minute)
+	future := time.Now().Add(21 * time.Minute)
 	service.clock = func() time.Time { return future }
 	service.mu.Unlock()
 	if err := service.Tick(ctx); err != nil {
@@ -526,7 +526,7 @@ func TestOperatorMode(t *testing.T) {
 	}
 
 	reminder, packet := receive("reminder")
-	if !strings.Contains(reminder.Body, "Open sessions: sender.") {
+	if !strings.Contains(reminder.Body, "Unanswered message from sender.") {
 		t.Fatal("eligible worker did not receive its reminder")
 	}
 	if err := packet.DoubleAck(ctx); err != nil {
@@ -536,8 +536,18 @@ func TestOperatorMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	if pending, err := consumer.Info(ctx); err != nil || pending.NumPending != 0 {
-		t.Fatalf("reminder repeated in one slot: %v", err)
+		t.Fatalf("reminder repeated for the same message: %v", err)
 	}
+	service.mu.Lock()
+	future = future.Add(unansweredDelay)
+	service.mu.Unlock()
+	if err := service.deliveryTick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := consumer.Info(ctx); err != nil || pending.NumPending != 0 {
+		t.Fatalf("reminder repeated after the old interval: %v", err)
+	}
+
 	recovered, _, err := readState[messageRecord](ctx, service.state, "message."+first.ID)
 	if err != nil || recovered.Sequence == 0 {
 		t.Fatal("digest item bookkeeping did not recover")

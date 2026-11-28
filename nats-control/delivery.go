@@ -653,7 +653,7 @@ func digestParts(items []Envelope) ([][]Envelope, error) {
 }
 
 // Tick recovers accepted sends, flushes due grouped messages, and sends one
-// reminder per worker per 20-minute interval.
+// reminder per unanswered counterpart message.
 func (s *Service) Tick(ctx context.Context) error {
 	return errors.Join(s.monitorMirrors(ctx), s.deliveryTick(ctx), s.ApplyRevocations(ctx))
 }
@@ -897,55 +897,53 @@ func (s *Service) sendReminders(ctx context.Context, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	open := map[string][]reminderSession{}
-	inactive := map[string]bool{}
+	workers := make(map[string]bool)
+	active := make(map[string]bool)
 	for _, key := range keys {
 		session, _, err := readState[PairSession](ctx, s.state, key)
 		if err != nil {
 			return err
 		}
-		if !session.isOpen(now) {
+		names := strings.Split(key, ".")
+		if len(names) != 3 || (session.LastFrom != names[1] && session.LastFrom != names[2]) {
 			continue
 		}
-		names := strings.Split(key, ".")[1:]
-		for i, name := range names {
-			if _, checked := inactive[name]; !checked {
-				enabled, err := s.deliveryAgent(ctx, name)
-				if err != nil {
-					return err
-				}
-				inactive[name] = !enabled
+		peer, name := session.LastFrom, names[1]
+		if peer == name {
+			name = names[2]
+		}
+		if !session.needsReminder(peer, now) {
+			continue
+		}
+		for _, endpoint := range names[1:] {
+			if _, checked := active[endpoint]; checked {
+				continue
 			}
-			peer := names[1-i]
-			last, _, err := readState[time.Time](ctx, s.state, "lastsent."+name+"."+peer)
+			enabled, err := s.deliveryAgent(ctx, endpoint)
+			if err != nil {
+				return err
+			}
+			active[endpoint] = enabled
+		}
+		if !active[name] || !active[peer] {
+			continue
+		}
+		if _, checked := workers[name]; !checked {
+			agent, _, err := readState[Agent](ctx, s.state, "agent."+name)
 			if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
 				return err
 			}
-			open[name] = append(open[name], reminderSession{peer, session, last})
+			workers[name] = agent.Role == "worker"
 		}
-	}
-	for name, sessions := range open {
-		if inactive[name] {
-			continue
-		}
-		sessions = slices.DeleteFunc(sessions, func(entry reminderSession) bool {
-			return inactive[entry.peer]
-		})
-		agent, _, err := readState[Agent](ctx, s.state, "agent."+name)
-		if errors.Is(err, jetstream.ErrKeyNotFound) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		body := reminderBody(agent, sessions, now)
-		if body == "" {
-			continue
-		}
-		slot := now.Truncate(reminderInterval)
-		id := stableID("reminder." + name + "." + slot.Format(time.RFC3339))
-		if err := s.recordServiceMessage(ctx, serviceEnvelope(id, name, "reminder", body, now)); err != nil {
-			return err
+		if workers[name] {
+			// The accepted timestamp is the pair's activity watermark. It
+			// identifies the same unanswered write across ticks and restarts,
+			// including sessions saved before this rule was introduced.
+			id := stableID("unanswered." + name + "." + peer + "." + session.LastMsgAt.UTC().Format(time.RFC3339Nano))
+			body := "Unanswered message from " + peer + ". If you owe an update, send it now. Do not reply to this reminder."
+			if err := s.recordServiceMessage(ctx, serviceEnvelope(id, name, "reminder", body, now)); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

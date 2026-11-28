@@ -407,17 +407,7 @@ func (s *Service) mentionPair(ctx context.Context, record messageRecord) error {
 			return err
 		}
 	}
-	key = "lastsent." + env.From + "." + env.To
-	lastSent, revision, err := readState[time.Time](ctx, s.state, key)
-	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
-		return err
-	}
-	if record.AcceptedAt.After(lastSent) {
-		_, err = s.writeExpiring(ctx, key, record.AcceptedAt, revision, pairIdleLimit)
-	} else {
-		err = nil
-	}
-	return err
+	return nil
 }
 
 func (s *Service) publish(ctx context.Context, envelope Envelope) (uint64, error) {

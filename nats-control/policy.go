@@ -3,16 +3,14 @@ package control
 import (
 	"errors"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
 )
 
 const (
-	pairIdleLimit    = 3 * time.Hour
-	reminderInterval = 20 * time.Minute
-	recentWrite      = 10 * time.Minute
+	pairIdleLimit   = 3 * time.Hour
+	unansweredDelay = 20 * time.Minute
 )
 
 var agentName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,62}$`)
@@ -87,28 +85,8 @@ func (s PairSession) mention(sender string, at time.Time) PairSession {
 	return s
 }
 
-type reminderSession struct {
-	peer       string
-	session    PairSession
-	lastSentAt time.Time
-}
-
-func reminderBody(agent Agent, sessions []reminderSession, now time.Time) string {
-	if agent.Role != "worker" {
-		return ""
-	}
-	var peers []string
-	for _, entry := range sessions {
-		if entry.session.isOpen(now) && !entry.lastSentAt.After(now.Add(-recentWrite)) {
-			peers = append(peers, entry.peer)
-		}
-	}
-	if len(peers) == 0 {
-		return ""
-	}
-	slices.Sort(peers)
-	return "Open sessions: " + strings.Join(peers, ", ") +
-		". If you owe an update, send it now. Do not reply to this reminder."
+func (s PairSession) needsReminder(peer string, now time.Time) bool {
+	return s.isOpen(now) && s.LastFrom == peer && !now.Before(s.LastMsgAt.Add(unansweredDelay))
 }
 
 // VersionPolicy is the record stored at policy.versions in CSL_STATE.
