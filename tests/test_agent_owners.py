@@ -1,3 +1,4 @@
+from pathlib import Path
 """Coordinator metadata cannot alter delivery bindings or leak refusal channels."""
 import argparse
 import unittest
@@ -94,6 +95,12 @@ class OwnerTests(unittest.TestCase):
                  patch.object(csl_agents, 'call', return_value={}) as call:
                 csl_agents._execute(args)
             self.assertEqual(call.call_args.args[1]['owner'], 'claude')
+        args = parser.parse_args(['agents', '--hub-config', '/private/hub.json', 'list'])
+        with patch.object(csl_agents, 'config', return_value={}) as config, \
+             patch.object(csl_agents, 'call', return_value={}) as call:
+            csl_agents._execute(args)
+        config.assert_called_once_with(Path('/private/hub.json'))
+        self.assertEqual(call.call_args.args[1], {'action': 'status'})
         args = parser.parse_args(['agents', 'status'])
         with patch.object(csl_agents, 'sender_routes', return_value=None), \
              patch('csl_nats_tools.command', return_value={}) as command:

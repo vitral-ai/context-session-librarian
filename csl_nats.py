@@ -910,21 +910,19 @@ def send_command(args):
         envelope['reason'] = reason
     from csl_nats_tools import attachment, file_id
     file_ids = list(dict.fromkeys(file_id(value) for value in getattr(args, 'attach', [])))
-    print('message_id=' + message_id, file=sys.stderr)
-    print('retry_from=' + shlex.join(('--from', source)), file=sys.stderr)
-    if reply_to:
-        print('retry_reply=' + shlex.join((reply_to, '--to', target)), file=sys.stderr)
     thread = settings['agents'][source]['session']
     store = Store(settings['connector_home'])
 
     def save():
         remembered = remember_send(store, settings['tenant'], envelope, thread,
                                    guard_duplicate=not args.id and not again)
+        print('message_id=' + message_id, file=sys.stderr)
+        print('retry_from=' + shlex.join(('--from', source)), file=sys.stderr)
+        if reply_to:
+            print('retry_reply=' + shlex.join((reply_to, '--to', target)), file=sys.stderr)
         return remembered
 
-    async def send():
-        # Save messages without attachments even when no broker is reachable.
-        remembered = None if file_ids else save()
+    async def send(remembered):
         client = await Client.connect_active(settings, source)
         try:
             for value in file_ids:
@@ -941,7 +939,9 @@ def send_command(args):
             await close_best_effort(client.connection)
 
     try:
-        result = run_cli(send())
+        # Persist and print a retry ID only once the send can be retried.
+        remembered = None if file_ids else save()
+        result = run_cli(send(remembered))
     except BridgeError:
         raise
     except Exception as error:

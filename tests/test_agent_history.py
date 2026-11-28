@@ -436,6 +436,7 @@ class SenderRoutingTests(unittest.TestCase):
 
         with patch('csl_nats.config', return_value=settings), patch('csl_nats.Store'), \
                 patch('csl_nats.uuid.uuid4', return_value=uuid.UUID(message_id)), \
+                patch('csl_nats.remember_send'), \
                 patch('csl_nats.run_cli', side_effect=interrupted), \
                 contextlib.redirect_stderr(io.StringIO()) as stderr, \
                 self.assertRaisesRegex(BridgeError, 'NATS send unconfirmed.*printed config pin'):

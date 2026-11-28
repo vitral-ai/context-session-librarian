@@ -512,12 +512,15 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         with (patch('csl_nats.config', return_value=settings),
               patch.object(Client, 'connect_active', new=AsyncMock(return_value=self.client)),
               patch('sys.stdout', new_callable=io.StringIO) as stdout,
-              patch('sys.stderr', new_callable=io.StringIO)):
+              patch('sys.stderr', new_callable=io.StringIO) as stderr):
             self.assertEqual(main(argv), 0)
             receipt = json.loads(stdout.getvalue())
             self.assertEqual(receipt['urgency'], 'now')
+            stderr.seek(0)
+            stderr.truncate()
             with self.assertRaisesRegex(SystemExit, f"--again.*--id {receipt['id']}"):
                 main(argv)
+            self.assertNotIn('message_id=', stderr.getvalue())
             self.client.send.assert_awaited_once()
             self.assertEqual(main([*argv, '--again']), 0)
             self.assertEqual(main([*argv, '--id', receipt['id']]), 0)

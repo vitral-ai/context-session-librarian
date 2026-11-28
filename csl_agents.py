@@ -398,13 +398,13 @@ def _execute(args):
     hub_config = getattr(args, 'hub_config', None)
     if args.hub_action == 'list':
         args.hub_action = 'status'
-    nats_tool = ((args.hub_action == 'status' and getattr(args, 'owner', None) is None)
+    nats_tool = ((args.hub_action == 'status' and hub_config is None and getattr(args, 'owner', None) is None)
                  or args.hub_action in ('versions', 'close', 'complete', 'put', 'fetch', 'pairs', 'latest', 'watch'))
     dual_tool = args.hub_action in ('history', 'allow', 'deny')
-    if nats_tool or dual_tool:
+    if nats_tool or dual_tool or args.hub_action == 'status':
         if args.nats_config is not None and hub_config is not None:
             raise BridgeError('Choose either --nats-config or --hub-config')
-        if args.nats_config is None and hub_config is None:
+        if (nats_tool or dual_tool) and args.nats_config is None and hub_config is None:
             routes = sender_routes()
             if enrollment := local_enrollment(args.source, routes):
                 args.source, args.nats_config, _ = enrollment
