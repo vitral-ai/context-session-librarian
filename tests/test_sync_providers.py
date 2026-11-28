@@ -66,6 +66,24 @@ class ProviderTests(unittest.TestCase):
                                          'customTitle': 'My searchable handoff'}])
         self.assertEqual(p.list_sessions('claude', home=self.home)[0]['title'], 'My searchable handoff')
 
+    def test_claude_titles_are_scoped_to_native_session(self):
+        sibling = str(uuid.uuid4())
+        foreign = [
+            {'type': 'custom-title', 'sessionId': sibling, 'customTitle': 'Sibling custom'},
+            {'type': 'ai-title', 'sessionId': sibling, 'aiTitle': 'Sibling agent'},
+            {'type': 'custom-title', 'customTitle': 'Unbound custom'},
+            {'type': 'ai-title', 'aiTitle': 'Unbound agent'}]
+        self.write(self.path.with_name(sibling + '.jsonl'), [
+            {**self.rows[0], 'sessionId': sibling}, *foreign[:2]])
+        for own, expected in (([], 'Decide A'),
+                ([{'type': 'ai-title', 'sessionId': self.sid, 'aiTitle': 'Own agent'}], 'Own agent'),
+                ([{'type': 'custom-title', 'sessionId': self.sid, 'customTitle': 'Own custom'}], 'Own custom')):
+            with self.subTest(expected=expected):
+                self.write(self.path, [*self.rows, *own, *foreign])
+                rows = {row['native_id']: row for row in p.list_sessions('claude', home=self.home)}
+                self.assertEqual(rows[self.sid]['title'], expected)
+                self.assertEqual(rows[sibling]['title'], 'Sibling custom')
+
     def test_redacted_native_wire_titles(self):
         fixtures = Path(__file__).parent / 'fixtures/title_wire'
         for provider, name in (('codex', 'codex-0.172'), ('claude', 'claude')):
