@@ -1,6 +1,7 @@
 """Opt-in CSL NATS transport. The core CLI does not import nats-py at startup."""
 import asyncio
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -751,14 +752,14 @@ async def receive_one(client, ledger, message, deliver, *, retry_delay=60, woken
         else:
             turn = await asyncio.to_thread(deliver, envelope, fingerprint)
         if turn is None:
+            if hold:
+                await hold(message, staged_envelope, [*members, message_id])
+                return False
             if staged:
                 for receipt_id in [*members, message_id]:
                     await client.receipt(receipt_id, 'delivered')
                 await report_woken(client, woken_ids(envelope))
-            if hold:
-                await hold(message, staged_envelope)
-            else:
-                await message.nak(delay=retry_delay)
+            await message.nak(delay=retry_delay)
             return False
         ledger.delivered(message_id, fingerprint, turn, members)
     if row is None or row['ack_state'] != 'acked' or row['ack_broker'] != client.broker or client.broker is None:
@@ -775,14 +776,22 @@ async def receive_one(client, ledger, message, deliver, *, retry_delay=60, woken
     return True
 
 
+@dataclass
+class HeldClaudeMessage:
+    message: object
+    envelope: dict
+    delivery_receipts: list
+    reported_wakes: set = field(default_factory=set)
+
+
 class ClaudePending:
     def __init__(self, inbox):
         self.inbox = inbox
         self.messages = {}
 
-    async def hold(self, message, envelope):
+    async def hold(self, message, envelope, receipt_ids):
+        self.messages[envelope['id']] = HeldClaudeMessage(message, envelope, receipt_ids)
         await message.in_progress()
-        self.messages[envelope['id']] = (message, envelope, set())
 
     async def refresh(self, expected_errors):
         async def progress(message):
@@ -795,20 +804,24 @@ class ClaudePending:
         # A slow control RPC must not keep another held delivery from progressing.
         while True:
             await asyncio.sleep(CLAUDE_PROGRESS_INTERVAL)
-            await asyncio.gather(*(progress(message) for message, _, _ in self.messages.values()))
+            await asyncio.gather(*(progress(entry.message) for entry in self.messages.values()))
 
     async def settle(self, client, ledger, deliver, expected_errors):
-        for message_id, (message, envelope, reported) in list(self.messages.items()):
+        for message_id, entry in list(self.messages.items()):
             try:
                 if ledger.broker_confirmed(message_id, client.broker):
                     continue
-                if self.inbox.surfaced(envelope):
-                    await receive_one(client, ledger, message, deliver, woken_ids=self.inbox.woken_ids,
+                while entry.delivery_receipts:
+                    await client.receipt(entry.delivery_receipts[0], 'delivered')
+                    entry.delivery_receipts.pop(0)
+                if self.inbox.surfaced(entry.envelope):
+                    await receive_one(client, ledger, entry.message, deliver, woken_ids=self.inbox.woken_ids,
                                       staged=True, hold=self.hold)
                     continue
-                woken = [value for value in self.inbox.woken_ids(envelope) if value not in reported]
+                woken = [value for value in self.inbox.woken_ids(entry.envelope)
+                         if value not in entry.reported_wakes]
                 await report_woken(client, woken)
-                reported.update(woken)
+                entry.reported_wakes.update(woken)
             except expected_errors:
                 LOG.debug('Staged Claude message %s still pending', message_id)
             finally:

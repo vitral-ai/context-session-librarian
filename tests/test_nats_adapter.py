@@ -253,6 +253,7 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.message.in_progress = AsyncMock()
         self.assertFalse(await receive_one(self.client, self.ledger, self.message, deliver,
                                            woken_ids=inbox.woken_ids, staged=True, hold=pending.hold))
+        await pending.settle(self.client, self.ledger, deliver, (OSError,))
         with patch('csl_nats.CLAUDE_PROGRESS_INTERVAL', .01):
             progress = asyncio.create_task(pending.refresh((OSError,)))
             try:
@@ -322,6 +323,28 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
                 progress.cancel()
                 settle.cancel()
                 await asyncio.gather(progress, settle, return_exceptions=True)
+
+    async def test_claude_hold_survives_initial_delivery_receipt_failure(self):
+        with self.store.transaction() as db:
+            db.execute('INSERT INTO agents VALUES (?,?)', ('alice', self.thread))
+        inbox = ClaudeInbox(self.store, 'vi', 'alice', self.thread)
+        pending = ClaudePending(inbox)
+        deliver = partial(inbox.stage, config_path=self.config_path)
+        self.message.in_progress = AsyncMock()
+        self.client.receipt = AsyncMock(side_effect=[TimeoutError, 'delivered', 'woken'])
+        await receive_one(self.client, self.ledger, self.message, deliver, staged=True,
+                          woken_ids=inbox.woken_ids, hold=pending.hold)
+        with patch('csl_bridge_claude_notify.wake', return_value='1:100'):
+            inbox.wake_waiting('/fixture')
+        await pending.settle(self.client, self.ledger, deliver, (TimeoutError,))
+        self.assertIn(self.id, pending.messages)
+        self.client.receipt.assert_awaited_once_with(self.id, 'delivered')
+        self.message.in_progress.assert_awaited_once()
+        await pending.settle(self.client, self.ledger, deliver, (TimeoutError,))
+        self.assertEqual([call.args[1] for call in self.client.receipt.await_args_list],
+                         ['delivered', 'delivered', 'woken'])
+        self.message.nak.assert_not_awaited()
+        self.message.ack_sync.assert_not_awaited()
 
     async def test_lost_ack_confirmation_recovers_without_second_handoff(self):
         self.message.ack_sync.side_effect = TimeoutError
