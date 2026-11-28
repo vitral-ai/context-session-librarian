@@ -194,7 +194,7 @@ def _metadata(provider, path, root, active_seconds, files=None, *, evidence=None
         else:
             candidate = record.get('sessionId') or record.get('session_id')
             sid = sid or candidate; cwd = record.get('cwd') or cwd
-            if record.get('type') == 'custom-title':
+            if record.get('type') == 'custom-title' and record.get('sessionId') == sid:
                 value = record.get('customTitle')
                 if isinstance(value, str) and value.strip(): title = value.strip()
             if record.get('type') == 'ai-title' and record.get('sessionId') == sid:
