@@ -65,7 +65,7 @@ No sleep is performed inside `poll`; the future supervisor owns scheduling.
 ## Token Contract And Refresh
 
 The authenticated issuer's HTTPS response supplies the credentials and account.
-The client checks response scope, session/device equality, and JWT claim
+The client checks response scope, session/device consistency, and JWT claim
 consistency: RS256 envelope, issuer, fixed client, only the registry audience,
 scope, subject, session/device, key thumbprint, native-access use and expiry.
 This is NOT independent JWT signature verification or authorization. The
@@ -73,6 +73,17 @@ registry must verify signature and current native authority on every operation.
 No self-minted token, unverified discovery destination or opaque auth fallback
 is accepted in place of the issuer exchange. The tests' token signatures are
 synthetic placeholders, not a claim of real server admission.
+
+Managed pool exchanges may return a server-issued `pooldev_` device (64 lowercase
+hex digits after the prefix) independent of the rotating `ses_` credential session.
+This exception requires the pool issuer binding and a signed `managed_assignment`
+whose environment and canonical decimal generation match the local assignment.
+The response session must match JWT `sid`; the response device must match JWT
+`device_id`. Refresh preserves both independently. Connect and person-approved
+workloads continue requiring device/session equality. A new pool assignment uses
+fresh private state and credentials; CSL does not migrate an old journal, choose
+a stable ID or adopt older Registry rows. Registry verifies live authority and
+fences publication against the issuer's acknowledged assignment transition.
 
 Cached tokens need both boot-clock and wall-clock validity, with a 30-second
 margin. Suspend cannot extend their life. A reboot requires a fresh proof-based
