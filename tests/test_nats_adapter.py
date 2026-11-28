@@ -7,6 +7,7 @@ import shlex
 import ssl
 import subprocess
 import sys
+import time
 from tempfile import TemporaryDirectory
 from threading import Event, RLock
 from types import SimpleNamespace
@@ -20,7 +21,7 @@ from csl_bridge_hooks import surface_nats
 from csl_bridge_store import BridgeError, Store, encode, neutralize_headers
 from csl_ci_notice import notice_request
 from codex_sessions import build_parser, main
-from csl_nats import (MAX_DIGEST, NATIVE_PEER, ClaudeInbox, Client, ControlRejected, Ledger, agent_name, body_text, deliver_codex,
+from csl_nats import (MAX_DIGEST, NATIVE_PEER, ClaudeInbox, ClaudePending, Client, ControlRejected, Ledger, agent_name, body_text, deliver_codex,
                       close_best_effort, codex_woken_ids, delivery_fingerprint, delivery_parts, post_saved, print_unread, raw_fingerprint, receive_one, recover_acks, remember_send,
                       replay_outbox)
 
@@ -242,6 +243,34 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.rows()[0]['turn'], self.thread)
         self.assertEqual(self.calls, ['delivered', 'delivered', 'woken',
                                       'delivered', 'woken', 'broker ACK', 'acked'])
+
+    async def test_claude_long_tool_wait_extends_ack_without_consuming_deliveries(self):
+        with self.store.transaction() as db:
+            db.execute('INSERT INTO agents VALUES (?,?)', ('alice', self.thread))
+        inbox = ClaudeInbox(self.store, 'vi', 'alice', self.thread)
+        pending = ClaudePending(inbox)
+        deliver = partial(inbox.stage, config_path=self.config_path)
+        self.message.in_progress = AsyncMock()
+        with patch('csl_nats.time', wraps=time) as clock:
+            clock.monotonic.return_value = 0
+            self.assertFalse(await receive_one(self.client, self.ledger, self.message, deliver,
+                                               woken_ids=inbox.woken_ids, staged=True, hold=pending.hold))
+            for moment in range(2, 250, 2):
+                clock.monotonic.return_value = moment
+                await pending.settle(self.client, self.ledger, deliver, (OSError,))
+            self.message.nak.assert_not_awaited()
+            self.message.ack_sync.assert_not_awaited()
+            self.assertEqual(self.message.in_progress.await_count, 5)
+            self.assertEqual(self.calls, ['delivered'])
+            event = 'PostToolUse'
+            output = Mock()
+            surface_nats(self.home, 'vi', 'alice', event,
+                         {'session_id': self.thread, 'hook_event_name': event}, 10, output)
+            output.assert_called_once()
+            await pending.settle(self.client, self.ledger, deliver, (OSError,))
+            self.assertEqual(pending.messages, {})
+        self.assertEqual(self.calls, ['delivered', 'delivered', 'broker ACK', 'acked'])
+        self.message.ack_sync.assert_awaited_once()
 
     async def test_lost_ack_confirmation_recovers_without_second_handoff(self):
         self.message.ack_sync.side_effect = TimeoutError
