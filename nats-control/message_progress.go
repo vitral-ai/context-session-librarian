@@ -1,0 +1,153 @@
+package control
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/nats-io/nats.go/jetstream"
+)
+
+func progressRank(stage string) int {
+	switch stage {
+	case "queued":
+		return 1
+	case "delivered":
+		return 2
+	case "woken":
+		return 3
+	case "acked":
+		return 4
+	case "replied":
+		return 5
+	}
+	return 0
+}
+
+func (state messageState) timestamps(acceptedAt time.Time) map[string]time.Time {
+	times := make(map[string]time.Time, len(state.Times)+2)
+	for stage, at := range state.Times {
+		times[stage] = at
+	}
+	if progressRank(state.State) > 0 {
+		if times["queued"].IsZero() && !acceptedAt.IsZero() {
+			times["queued"] = acceptedAt
+		}
+		if times[state.State].IsZero() && !state.At.IsZero() {
+			times[state.State] = state.At
+		}
+	}
+	return times
+}
+
+type deliveryReceipt struct {
+	sendResult
+	Times map[string]time.Time `json:"times,omitempty"`
+}
+
+func (s *Service) recordMessageProgress(ctx context.Context, entry messageRecord, stage string, now time.Time) (deliveryReceipt, error) {
+	id := entry.Envelope.ID
+	key := "msg." + id
+	state, revision, err := readState[messageState](ctx, s.state, key)
+	if err != nil {
+		return deliveryReceipt{}, err
+	}
+	times := state.timestamps(entry.AcceptedAt)
+	if progressRank(state.State) > 0 && times[stage].IsZero() {
+		if progressRank(stage) > progressRank(state.State) {
+			if !now.After(state.At) {
+				now = state.At.Add(time.Nanosecond)
+			}
+			state.State, state.At = stage, now
+		}
+		times[stage] = now
+		state.Times = times
+		ttl := max(time.Second, entry.AcceptedAt.Add(messageAge).Sub(now))
+		if _, err := s.writeExpiring(ctx, key, state, revision, ttl); err != nil {
+			return deliveryReceipt{}, err
+		}
+	}
+	return deliveryReceipt{sendResult{id, state.State}, times}, nil
+}
+
+func (s *Service) markReplyReceived(ctx context.Context, reply Envelope) error {
+	if reply.Kind != "reply" || reply.ReplyTo == nil {
+		return nil
+	}
+	parent, _, err := readState[messageRecord](ctx, s.state, "message."+*reply.ReplyTo)
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		return nil // Retained archive parents have no mutable receipt record.
+	}
+	if err != nil {
+		return err
+	}
+	if parent.Envelope.To != reply.From || parent.Envelope.From != reply.To || !parent.HeldUntil.IsZero() {
+		return nil
+	}
+	_, err = s.recordMessageProgress(ctx, parent, "replied", s.clock().UTC())
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		return nil // The parent receipt can age out before its envelope.
+	}
+	return err
+}
+
+func (s *Service) noticeQueued(ctx context.Context, entries []messageEntry, now time.Time) error {
+	const delay = 10 * time.Minute
+	candidates := make(map[string]Envelope)
+	existing := make(map[string]bool)
+	for _, entry := range entries {
+		env := entry.record.Envelope
+		if env.Kind == "system" && entry.record.Sequence != 0 {
+			existing[env.ID] = true
+		}
+		if (env.Kind == "message" || env.Kind == "reply") && entry.record.HeldUntil.IsZero() &&
+			!now.Before(entry.record.AcceptedAt.Add(delay)) {
+			candidates[env.ID] = env
+		}
+	}
+	for id := range candidates {
+		if existing[stableID("queued-notice."+id)] {
+			delete(candidates, id)
+		}
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	// Read the receipts in one finite snapshot to avoid a broker RPC per
+	// retained message under the scheduling lock.
+	enabled := make(map[string]bool)
+	return s.visitSnapshot(ctx, "msg.*", func(entry jetstream.KeyValueEntry) error {
+		id := strings.TrimPrefix(entry.Key(), "msg.")
+		env, found := candidates[id]
+		if !found {
+			return nil
+		}
+		var state messageState
+		if err := json.Unmarshal(entry.Value(), &state); err != nil {
+			return err
+		}
+		if state.State != "queued" || now.Before(state.At.Add(delay)) {
+			return nil
+		}
+		for _, agent := range []string{env.From, env.To} {
+			active, checked := enabled[agent]
+			if !checked {
+				var err error
+				active, err = s.deliveryAgent(ctx, agent)
+				if err != nil {
+					return err
+				}
+				enabled[agent] = active
+			}
+			if !active {
+				return nil
+			}
+		}
+		body := fmt.Sprintf("Message %s not delivered to %s for 10 min; its adapter may be down.", id, env.To)
+		notice := serviceEnvelope(stableID("queued-notice."+id), env.From, "system", body, now)
+		return s.recordServiceMessage(ctx, notice)
+	})
+}

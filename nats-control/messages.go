@@ -63,8 +63,9 @@ type messageRecord struct {
 }
 
 type messageState struct {
-	State string    `json:"state"`
-	At    time.Time `json:"at"`
+	State string               `json:"state"`
+	At    time.Time            `json:"at"`
+	Times map[string]time.Time `json:"times,omitempty"`
 }
 
 type sendResult struct {
@@ -104,22 +105,22 @@ func (s *Service) handleSend(msg *nats.Msg) {
 	s.respond(msg, "send", response, err)
 }
 
-func (s *Service) send(ctx context.Context, caller string, body []byte) (sendResult, error) {
+func (s *Service) send(ctx context.Context, caller string, body []byte) (deliveryReceipt, error) {
 	var envelope Envelope
 	if !utf8.Valid(body) {
-		return sendResult{}, invalid("message must be UTF-8")
+		return deliveryReceipt{}, invalid("message must be UTF-8")
 	}
 	if err := decode(body, &envelope); err != nil {
-		return sendResult{}, err
+		return deliveryReceipt{}, err
 	}
 	if err := s.activeAgent(ctx, caller); err != nil {
-		return sendResult{}, err
+		return deliveryReceipt{}, err
 	}
 	if envelope.From != "" && envelope.From != caller {
-		return sendResult{}, forbidden("sender does not match the authenticated subject")
+		return deliveryReceipt{}, forbidden("sender does not match the authenticated subject")
 	}
 	if err := validateSend(caller, envelope); err != nil {
-		return sendResult{}, err
+		return deliveryReceipt{}, err
 	}
 	envelope.From = caller
 	envelope.SessionID = ""
@@ -130,38 +131,38 @@ func (s *Service) send(ctx context.Context, caller string, body []byte) (sendRes
 	envelope.Items = []Envelope{}
 	raw, err := json.Marshal(envelope)
 	if err != nil {
-		return sendResult{}, err
+		return deliveryReceipt{}, err
 	}
 	fingerprint := fmt.Sprintf("%x", sha256.Sum256(raw))
 	warn, err := s.checkVersion(ctx, caller, envelope.To, envelope.ClientVersion)
 	if err != nil {
-		return sendResult{}, err
+		return deliveryReceipt{}, err
 	}
 	agent, rev, err := readState[Agent](ctx, s.state, "agent."+caller)
 	if errors.Is(err, jetstream.ErrKeyNotFound) {
-		return sendResult{}, missing("unknown sender")
+		return deliveryReceipt{}, missing("unknown sender")
 	}
 	if err != nil {
-		return sendResult{}, err
+		return deliveryReceipt{}, err
 	}
 	if err := s.activeAgent(ctx, envelope.To); err != nil {
-		return sendResult{}, err
+		return deliveryReceipt{}, err
 	}
 	recipient, _, err := readState[Agent](ctx, s.state, "agent."+envelope.To)
 	if errors.Is(err, jetstream.ErrKeyNotFound) {
 		s.notice(ctx, "Unknown target", caller, envelope.To)
-		return sendResult{}, missing("unknown recipient")
+		return deliveryReceipt{}, missing("unknown recipient")
 	}
 	if err != nil {
-		return sendResult{}, err
+		return deliveryReceipt{}, err
 	}
 	allowed, _, _, err := s.pairAllowed(ctx, caller, envelope.To)
 	if err != nil {
-		return sendResult{}, err
+		return deliveryReceipt{}, err
 	}
 	if !allowed && s.config.VerifyPairs == nil {
 		s.notice(ctx, "Unapproved pair", caller, envelope.To)
-		return sendResult{}, forbidden(fmt.Sprintf(
+		return deliveryReceipt{}, forbidden(fmt.Sprintf(
 			"pair permission is required for %s -> %s. Ask the owner via nats-control to approve this direction.",
 			caller, envelope.To,
 		))
@@ -169,47 +170,47 @@ func (s *Service) send(ctx context.Context, caller string, body []byte) (sendRes
 	if envelope.ReplyTo != nil {
 		matches, err := s.historyRecords(ctx, caller, "", *envelope.ReplyTo)
 		if err != nil {
-			return sendResult{}, err
+			return deliveryReceipt{}, err
 		}
 		if len(matches) != 1 {
-			return sendResult{}, missing("reply target is unavailable")
+			return deliveryReceipt{}, missing("reply target is unavailable")
 		}
 	}
 	if err := s.authorizeAttachments(ctx, envelope); err != nil {
-		return sendResult{}, err
+		return deliveryReceipt{}, err
 	}
 	key := "message." + envelope.ID
 	record, revision, err := readState[messageRecord](ctx, s.state, key)
 	if err == nil {
 		if record.Fingerprint != fingerprint {
-			return sendResult{}, invalid("message ID was already used")
+			return deliveryReceipt{}, invalid("message ID was already used")
 		}
 	} else if errors.Is(err, jetstream.ErrKeyNotFound) {
 		if err := s.checkArchiveID(ctx, envelope.ID); err != nil {
-			return sendResult{}, err
+			return deliveryReceipt{}, err
 		}
 		now := s.acceptanceTime()
 		interval, err := deliveryInterval(recipient.Delivery)
 		if err != nil {
-			return sendResult{}, err
+			return deliveryReceipt{}, err
 		}
 		pair, _ := pairKey(caller, envelope.To)
 		session, _, err := readState[PairSession](ctx, s.state, pair)
 		if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
-			return sendResult{}, err
+			return deliveryReceipt{}, err
 		}
 		session = session.mention(caller, now)
 		envelope.SessionID = stableID(pair + "." + session.OpenedAt.Format(time.RFC3339Nano))
 		if _, err := digestItemSize(envelope); err != nil {
-			return sendResult{}, err
+			return deliveryReceipt{}, err
 		}
 		if envelope.Urgency == "urgent" {
 			if err := s.admitUrgent(ctx, &envelope, now); err != nil {
-				return sendResult{}, err
+				return deliveryReceipt{}, err
 			}
 		}
 		if err := s.admitRate(ctx, now); err != nil {
-			return sendResult{}, err
+			return deliveryReceipt{}, err
 		}
 		record = messageRecord{Envelope: envelope, Fingerprint: fingerprint, AcceptedAt: now, ReadyAt: now}
 		if !allowed {
@@ -220,54 +221,54 @@ func (s *Service) send(ctx context.Context, caller string, body []byte) (sendRes
 		}
 		revision, err = s.writeExpiring(ctx, key, record, 0, messageAge)
 		if err != nil {
-			return sendResult{}, err
+			return deliveryReceipt{}, err
 		}
 	} else {
-		return sendResult{}, err
+		return deliveryReceipt{}, err
 	}
 	if err := s.ensureMessageState(ctx, record); err != nil {
-		return sendResult{}, err
+		return deliveryReceipt{}, err
 	}
 	if !record.HeldUntil.IsZero() {
 		state, _, err := readState[messageState](ctx, s.state, "msg."+record.Envelope.ID)
 		if err != nil || state.State == "dropped" {
-			return sendResult{record.Envelope.ID, state.State}, err
+			return deliveryReceipt{sendResult{record.Envelope.ID, state.State}, state.timestamps(record.AcceptedAt)}, err
 		}
 		if err := s.requestPairApproval(ctx, record, s.clock().UTC()); err != nil {
-			return sendResult{}, err
+			return deliveryReceipt{}, err
 		}
 	} else if record.Sequence == 0 && allowed {
 		delivery, _, err := readState[messageState](ctx, s.state, "msg."+record.Envelope.ID)
 		if err != nil {
-			return sendResult{}, err
+			return deliveryReceipt{}, err
 		}
 		if delivery.State == "dropped" {
-			return sendResult{record.Envelope.ID, "dropped"}, nil
+			return deliveryReceipt{sendResult{record.Envelope.ID, "dropped"}, delivery.timestamps(record.AcceptedAt)}, nil
 		}
 		if err := s.mentionPair(ctx, record); err != nil {
-			return sendResult{}, err
+			return deliveryReceipt{}, err
 		}
 		if record.ReadyAt.Equal(record.AcceptedAt) {
 			if err := s.publishRecord(ctx, record, revision); err != nil {
-				return sendResult{}, err
+				return deliveryReceipt{}, err
 			}
 		}
 	}
 	now := s.clock().UTC()
 	agent.ClientVersion, agent.LastSeen = envelope.ClientVersion, now
 	if err := writeState(ctx, s.state, "agent."+caller, agent, rev); err != nil {
-		return sendResult{}, err
+		return deliveryReceipt{}, err
 	}
 	if warn {
 		if err := s.warnClient(ctx, caller, now); err != nil {
-			return sendResult{}, err
+			return deliveryReceipt{}, err
 		}
 	}
 	delivery, _, err := readState[messageState](ctx, s.state, "msg."+record.Envelope.ID)
 	if err == nil && !record.HeldUntil.IsZero() && delivery.State != "dropped" {
 		delivery.State = "pending_pair"
 	}
-	return sendResult{record.Envelope.ID, delivery.State}, err
+	return deliveryReceipt{sendResult{record.Envelope.ID, delivery.State}, delivery.timestamps(record.AcceptedAt)}, err
 }
 
 func validateSend(caller string, envelope Envelope) error {
@@ -388,7 +389,7 @@ func (s *Service) ensureMessageState(ctx context.Context, record messageRecord) 
 		if !record.HeldUntil.IsZero() {
 			state, ttl = "pending_pair", max(time.Second, record.HeldUntil.Sub(s.clock()))
 		}
-		_, err = s.writeExpiring(ctx, key, messageState{state, record.AcceptedAt}, 0, ttl)
+		_, err = s.writeExpiring(ctx, key, messageState{State: state, At: record.AcceptedAt}, 0, ttl)
 	}
 	return err
 }
@@ -446,10 +447,14 @@ func (s *Service) finishPublication(ctx context.Context, record messageRecord, r
 	if err := s.markNewWork(ctx, record.Envelope); err != nil {
 		return err
 	}
-	if err := s.copyReviewSummary(ctx, record.Envelope); err != nil {
-		return err
+	items := record.Envelope.Items
+	if record.Envelope.Kind == "message" || record.Envelope.Kind == "reply" {
+		items = []Envelope{record.Envelope}
 	}
-	for _, item := range record.Envelope.Items {
+	for _, item := range items {
+		if err := s.markReplyReceived(ctx, item); err != nil {
+			return err
+		}
 		if err := s.copyReviewSummary(ctx, item); err != nil {
 			return err
 		}

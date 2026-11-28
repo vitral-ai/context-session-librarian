@@ -19,12 +19,12 @@ type messageEntry struct {
 	revision uint64
 }
 
-func (s *Service) messages(ctx context.Context) ([]messageEntry, error) {
+func (s *Service) visitSnapshot(ctx context.Context, filter string, visit func(jetstream.KeyValueEntry) error) error {
 	// The initial snapshot carries both values and revisions in one ordered
 	// delivery. Stop at its completion marker without subscribing to changes.
-	snapshot, err := s.state.WatchFiltered(ctx, []string{"message.*"}, jetstream.IgnoreDeletes())
+	snapshot, err := s.state.WatchFiltered(ctx, []string{filter}, jetstream.IgnoreDeletes())
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer func() {
 		_ = snapshot.Stop()
@@ -43,28 +43,39 @@ func (s *Service) messages(ctx context.Context) ([]messageEntry, error) {
 			}
 		}
 	}()
-	var entries []messageEntry
-collect:
 	for {
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return ctx.Err()
 		case entry, ok := <-snapshot.Updates():
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return err
 			}
 			if !ok {
-				return nil, errors.New("message state snapshot closed before completion")
+				return errors.New("state snapshot closed before completion")
 			}
 			if entry == nil {
-				break collect
+				return nil
 			}
-			var record messageRecord
-			if err := json.Unmarshal(entry.Value(), &record); err != nil {
-				return nil, fmt.Errorf("decode message state %s: %w", entry.Key(), err)
+			if err := visit(entry); err != nil {
+				return err
 			}
-			entries = append(entries, messageEntry{record, entry.Revision()})
 		}
+	}
+}
+
+func (s *Service) messages(ctx context.Context) ([]messageEntry, error) {
+	var entries []messageEntry
+	err := s.visitSnapshot(ctx, "message.*", func(entry jetstream.KeyValueEntry) error {
+		var record messageRecord
+		if err := json.Unmarshal(entry.Value(), &record); err != nil {
+			return fmt.Errorf("decode message state %s: %w", entry.Key(), err)
+		}
+		entries = append(entries, messageEntry{record, entry.Revision()})
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	slices.SortFunc(entries, func(a, b messageEntry) int {
 		if order := a.record.AcceptedAt.Compare(b.record.AcceptedAt); order != 0 {
@@ -93,7 +104,7 @@ func (s *Service) pendingUrgent(ctx context.Context) (map[string]int, error) {
 		if err != nil {
 			return nil, err
 		}
-		if state.State == "queued" || state.State == "delivered" {
+		if state.State == "queued" || state.State == "delivered" || state.State == "woken" {
 			pending[envelope.To]++
 		}
 	}
@@ -119,7 +130,8 @@ func validMessagePrefix(id string) bool {
 
 type historyEntry struct {
 	Envelope
-	State string `json:"state"`
+	State string               `json:"state"`
+	Times map[string]time.Time `json:"times,omitempty"`
 }
 
 type historyRecord struct {
@@ -186,7 +198,7 @@ func (s *Service) unread(ctx context.Context, caller string, body []byte) (any, 
 		if err != nil {
 			return nil, err
 		}
-		if state.State == "queued" || state.State == "delivered" {
+		if state.State == "queued" || state.State == "delivered" || state.State == "woken" {
 			unread = append(unread, historyRecord{historyEntry: historyEntry{Envelope: envelope}, acceptedAt: entry.record.AcceptedAt})
 		}
 	}
@@ -297,7 +309,7 @@ func (s *Service) history(ctx context.Context, caller string, body []byte) (any,
 			if err != nil {
 				return nil, err
 			}
-			item.State = current.State
+			item.State, item.Times = current.State, current.timestamps(matches[i].acceptedAt)
 		}
 		raw, err := json.Marshal(item)
 		if err != nil {
@@ -508,7 +520,7 @@ func (s *Service) receipt(ctx context.Context, caller string, body []byte) (any,
 	if err := decode(body, &request); err != nil {
 		return nil, err
 	}
-	if !messageID.MatchString(request.ID) || (request.State != "delivered" && request.State != "acked") {
+	if !messageID.MatchString(request.ID) || (request.State != "delivered" && request.State != "woken" && request.State != "acked") {
 		return nil, invalid("invalid receipt")
 	}
 	entry, _, err := readState[messageRecord](ctx, s.state, "message."+request.ID)
@@ -534,17 +546,7 @@ func (s *Service) receipt(ctx context.Context, caller string, body []byte) (any,
 	if entry.OnboardKey != "" && request.State == "acked" && !verifyEnrollmentACK(entry, request.Proof) {
 		return nil, forbidden("onboarding ACK requires proof from the installed credential")
 	}
-	state, revision, err := readState[messageState](ctx, s.state, "msg."+request.ID)
-	if err != nil {
-		return nil, err
-	}
-	if state.State == "acked" || state.State == request.State || state.State == "dropped" {
-		return sendResult{request.ID, state.State}, nil
-	}
-	now := s.clock().UTC()
-	ttl := max(time.Second, entry.AcceptedAt.Add(messageAge).Sub(now))
-	_, err = s.writeExpiring(ctx, "msg."+request.ID, messageState{request.State, now}, revision, ttl)
-	return request.sendResult, err
+	return s.recordMessageProgress(ctx, entry, request.State, s.clock().UTC())
 }
 
 type tenantPolicy struct {
@@ -794,7 +796,7 @@ func (s *Service) deliveryTick(ctx context.Context) error {
 	if err := s.sendReminders(ctx, now); err != nil {
 		return err
 	}
-	return errors.Join(heldErr, s.advanceWatches(ctx, entries, now), s.pruneFiles(ctx, entries))
+	return errors.Join(heldErr, s.advanceWatches(ctx, entries, now), s.pruneFiles(ctx, entries), s.noticeQueued(ctx, entries, now))
 }
 
 // The publish intent records the earliest possible stream sequence. A
@@ -853,7 +855,7 @@ func (s *Service) markDropped(ctx context.Context, id string, now time.Time) err
 	if err != nil {
 		return err
 	}
-	_, err = s.writeExpiring(ctx, key, messageState{"dropped", now}, revision, messageAge)
+	_, err = s.writeExpiring(ctx, key, messageState{State: "dropped", At: now}, revision, messageAge)
 	return err
 }
 

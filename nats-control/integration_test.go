@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -794,6 +795,9 @@ func TestOperatorMode(t *testing.T) {
 		if env.To != "sender" || env.Kind != "system" {
 			continue
 		}
+		if strings.HasPrefix(env.Body, "Message ") && strings.HasSuffix(env.Body, "for 10 min; its adapter may be down.") {
+			continue
+		}
 		seen, expected := wantNotices[env.Body]
 		if seen || !expected || entry.record.Sequence == 0 {
 			t.Fatalf("unexpected or repeated sanitized system notice: %q", env.Body)
@@ -1124,6 +1128,104 @@ func TestOperatorMode(t *testing.T) {
 			if err != nil || entry.Sequence == 0 || entry.Envelope.Kind != "system" || entry.Envelope.Body != want {
 				t.Fatalf("review summary mismatch: %v", err)
 			}
+		}
+	})
+
+	t.Run("DeliveryProgress", func(t *testing.T) {
+		admin(map[string]any{"action": "quotas", "retention": 5, "urgent_cap": 1})
+		a := register("progress-a", "worker")
+		b := register("progress-b", "worker")
+		admin(map[string]any{"action": "pairs", "pair_action": "allow", "a": "progress-a", "b": "progress-b"})
+		service.mu.Lock()
+		clock := service.clock
+		now := clock().Add(time.Minute)
+		if !now.After(service.lastAccepted) {
+			now = service.lastAccepted.Add(time.Minute)
+		}
+		service.clock = func() time.Time { return now }
+		service.mu.Unlock()
+		t.Cleanup(func() {
+			service.mu.Lock()
+			service.clock = clock
+			service.mu.Unlock()
+		})
+		advance := func(by time.Duration) {
+			service.mu.Lock()
+			now = now.Add(by)
+			service.mu.Unlock()
+		}
+		message := Envelope{V: 1, ID: randomID(), To: "progress-b", Kind: "message",
+			CreatedAt: time.Now(), Urgency: "normal", Body: "progress", ClientVersion: "1.3.0+abc"}
+		call(a, "send.progress-a", message, "")
+		call(a, "ctl.receipt.progress-a", sendResult{message.ID, "woken"}, "not_found")
+		for _, stage := range []string{"delivered", "woken", "acked"} {
+			advance(time.Second)
+			call(b, "ctl.receipt.progress-b", sendResult{message.ID, stage}, "")
+		}
+		call(b, "ctl.receipt.progress-b", sendResult{message.ID, "delivered"}, "")
+		advance(time.Second)
+		reply := message
+		reply.ID, reply.To, reply.Kind, reply.ReplyTo = randomID(), "progress-a", "reply", &message.ID
+		call(b, "send.progress-b", reply, "")
+		var history struct{ Messages []historyEntry }
+		raw := call(a, "ctl.history.progress-a", map[string]string{"id": message.ID}, "")
+		if err := json.Unmarshal(raw, &history); err != nil || len(history.Messages) != 1 ||
+			history.Messages[0].State != "replied" {
+			t.Fatalf("history missing replied state: %s", raw)
+		}
+		var replay deliveryReceipt
+		replayed := call(a, "send.progress-a", message, "")
+		if err := json.Unmarshal(replayed, &replay); err != nil || replay.State != "replied" || replay.ID != message.ID ||
+			!maps.Equal(replay.Times, history.Messages[0].Times) {
+			t.Fatalf("sender replay did not return stage timestamps: %s", replayed)
+		}
+		var prior time.Time
+		for _, stage := range []string{"queued", "delivered", "woken", "acked", "replied"} {
+			at := history.Messages[0].Times[stage]
+			if !at.After(prior) {
+				t.Fatalf("history missing ordered %s timestamp: %s", stage, raw)
+			}
+			prior = at
+		}
+		call(a, "ctl.receipt.progress-a", sendResult{reply.ID, "acked"}, "")
+		undelivered := message
+		undelivered.ID = randomID()
+		call(a, "send.progress-a", undelivered, "")
+		testNotice := func(expected bool) uint64 {
+			t.Helper()
+			service.mu.Lock()
+			entries, err := service.messages(ctx)
+			if err == nil {
+				err = service.noticeQueued(ctx, entries, now)
+			}
+			service.mu.Unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+			record, _, err := readState[messageRecord](ctx, service.state, "message."+stableID("queued-notice."+undelivered.ID))
+			if !expected && !errors.Is(err, jetstream.ErrKeyNotFound) {
+				t.Fatalf("notice before ten minutes: %v", err)
+			}
+			if expected && (err != nil || record.Sequence == 0 || record.Envelope.To != "progress-a") {
+				t.Fatalf("missing queued notice: %v", err)
+			}
+			return record.Sequence
+		}
+		testNotice(false)
+		advance(10*time.Minute + time.Second)
+		first := testNotice(true)
+		advance(time.Minute)
+		if testNotice(true) != first {
+			t.Fatal("queued notice repeated")
+		}
+		revokedTarget := undelivered
+		revokedTarget.ID = randomID()
+		call(a, "send.progress-a", revokedTarget, "")
+		admin(map[string]any{"action": "revoke", "name": "progress-b"})
+		advance(10*time.Minute + time.Second)
+		testNotice(true)
+		if _, _, err := readState[messageRecord](ctx, service.state, "message."+stableID("queued-notice."+revokedTarget.ID)); !errors.Is(err, jetstream.ErrKeyNotFound) {
+			t.Fatalf("queued notice for a revoked recipient: %v", err)
 		}
 	})
 
