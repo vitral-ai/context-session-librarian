@@ -1,0 +1,239 @@
+package control
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/nats-io/nats.go/jetstream"
+)
+
+var provisionMachineName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
+
+type enrollmentRequest struct {
+	Action      string   `json:"action,omitempty"`
+	Name        string   `json:"name"`
+	CLI         string   `json:"cli,omitempty"`
+	Machine     string   `json:"machine,omitempty"`
+	Thread      string   `json:"thread,omitempty"`
+	Coordinator string   `json:"coordinator,omitempty"`
+	Pairs       []string `json:"pairs,omitempty"`
+}
+
+type enrollmentResult struct {
+	State        string `json:"state"`
+	Step         string `json:"step"`
+	ApprovalLine string `json:"approval_line,omitempty"`
+}
+
+type provisionRequest struct {
+	Action string `json:"action"`
+	Name   string `json:"name"`
+	CLI    string `json:"cli,omitempty"`
+	Thread string `json:"thread,omitempty"`
+	JWT    string `json:"jwt,omitempty"`
+	Seed   string `json:"seed,omitempty"`
+}
+
+func (s *Service) validateEnrollment(ctx context.Context, request enrollmentRequest) error {
+	if !isRegisteredName(request.Name) || !messageID.MatchString(request.Thread) ||
+		!provisionMachineName.MatchString(request.Machine) ||
+		(request.CLI != "codex" && request.CLI != "claude") {
+		return invalid("onboard requires a worker name, supported CLI, machine label and session UUID")
+	}
+	if err := s.validateCoordinators(ctx, request.Name, []string{request.Coordinator}); err != nil {
+		return err
+	}
+	for _, name := range request.Pairs {
+		if !isRegisteredName(name) || name == request.Name {
+			return invalid("onboard pairs require distinct agent names")
+		}
+		active, err := s.deliveryAgent(ctx, name)
+		if err != nil {
+			return err
+		}
+		if !active {
+			return missing("onboard pair endpoint is unavailable")
+		}
+	}
+	return nil
+}
+
+func (s *Service) requestEnrollment(ctx context.Context, caller string, agent Agent, body []byte) (any, error) {
+	var request enrollmentRequest
+	if err := decode(body, &request); err != nil {
+		return nil, err
+	}
+	if agent.Role != "orchestrator" || caller != request.Coordinator {
+		return nil, forbidden("coordinators may request onboarding only for their own team")
+	}
+	if request.Action != "" && request.Action != "onboard" {
+		return nil, invalid("invalid coordinator onboarding action")
+	}
+	if err := s.validateEnrollment(ctx, request); err != nil {
+		return nil, err
+	}
+	record, _, err := readState[Agent](ctx, s.state, "agent."+request.Name)
+	if err == nil && (record.Role != "worker" || !slices.Contains(record.Coordinators, caller)) {
+		return nil, forbidden("the worker is outside the caller's coordinator scope")
+	}
+	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+		return nil, err
+	}
+	line := fmt.Sprintf("csl agents onboard %s --cli %s --machine %s --thread %s --coordinator %s",
+		request.Name, request.CLI, request.Machine, request.Thread, caller)
+	pairs := slices.Clone(request.Pairs)
+	slices.Sort(pairs)
+	pairs = slices.Compact(pairs)
+	if len(pairs) > 0 {
+		line += " --pairs " + strings.Join(pairs, ",")
+	}
+	ok, err := s.sendOwnerNotice(ctx, "onboard."+line, line, s.clock().UTC())
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return enrollmentResult{State: "failed", Step: "owner_approval"}, nil
+	}
+	return enrollmentResult{State: "pending_approval", Step: "owner_approval", ApprovalLine: line}, nil
+}
+
+func (s *Service) provision(ctx context.Context, machine string, request provisionRequest) bool {
+	if s.config.ProvisionConn == nil || !provisionMachineName.MatchString(machine) {
+		return false
+	}
+	call, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	body, err := json.Marshal(request)
+	if err != nil {
+		return false
+	}
+	defer clear(body)
+	response, err := s.config.ProvisionConn.RequestWithContext(call, s.subject("adapter."+machine+".provision"), body)
+	if err != nil {
+		return false
+	}
+	var result struct{ State string }
+	return json.Unmarshal(response.Data, &result) == nil && result.State == "ready"
+}
+
+func (s *Service) enrollment(ctx context.Context, body []byte) (enrollmentResult, error) {
+	request := enrollmentRequest{}
+	if err := decode(body, &request); err != nil {
+		return enrollmentResult{}, err
+	}
+	failed := func(step string) enrollmentResult { return enrollmentResult{State: "failed", Step: step} }
+	if s.config.ProvisionConn == nil {
+		return failed("machine_adapter"), nil
+	}
+	if !s.enrollmentMu.TryLock() {
+		return failed("enrollment_in_progress"), nil
+	}
+	defer s.enrollmentMu.Unlock()
+	if request.Action == "offboard" {
+		if !isRegisteredName(request.Name) {
+			return failed("validate"), nil
+		}
+		s.mu.Lock()
+		agent, _, err := readState[Agent](ctx, s.state, "agent."+request.Name)
+		if err == nil {
+			_, err = s.revoke(ctx, request.Name)
+		}
+		s.mu.Unlock()
+		if err != nil {
+			return failed("revoke"), nil
+		}
+		if !s.provision(ctx, agent.Machine, provisionRequest{Action: "offboard", Name: request.Name, CLI: agent.CLI}) {
+			return failed("remove_mapping"), nil
+		}
+		if !awaitEnrollment(ctx, func() (bool, error) {
+			record, _, err := readState[revocation](ctx, s.state, "revoked."+request.Name)
+			return record.Done, err
+		}) {
+			return failed("broker_revocation"), nil
+		}
+		return enrollmentResult{State: "offboarded", Step: "complete"}, nil
+	}
+	cred, step := s.registerEnrollment(ctx, request)
+	if step != "" {
+		return failed(step), nil
+	}
+	if !s.provision(ctx, request.Machine, provisionRequest{
+		Action: "onboard", Name: request.Name, CLI: request.CLI, Thread: request.Thread, JWT: cred.JWT, Seed: cred.Seed,
+	}) {
+		return failed("install_mapping"), nil
+	}
+	id := stableID("onboard." + request.Name + "." + request.Thread)
+	s.mu.Lock()
+	err := s.activeAgent(ctx, request.Name)
+	if err == nil {
+		env := serviceEnvelope(id, request.Name, "system", "CSL onboarding delivery test.", s.clock().UTC())
+		err = s.recordServiceMessage(ctx, env)
+	}
+	s.mu.Unlock()
+	if err != nil {
+		return failed("delivery_test"), nil
+	}
+	if !awaitEnrollment(ctx, func() (bool, error) {
+		state, _, err := readState[messageState](ctx, s.state, "msg."+id)
+		return state.State == "acked", err
+	}) {
+		return failed("delivery_ack"), nil
+	}
+	return enrollmentResult{State: "onboarded", Step: "complete"}, nil
+}
+
+func awaitEnrollment(ctx context.Context, check func() (bool, error)) bool {
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		ready, err := check()
+		if err != nil || ctx.Err() != nil {
+			return false
+		}
+		if ready {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-ticker.C:
+		}
+	}
+}
+
+func (s *Service) registerEnrollment(ctx context.Context, request enrollmentRequest) (credentials, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.validateEnrollment(ctx, request); err != nil {
+		return credentials{}, "validate"
+	}
+	peers := slices.Clone(request.Pairs)
+	slices.Sort(peers)
+	peers = slices.Compact(peers)
+	if len(peers) > 0 && (s.config.VerifyPairs == nil || s.config.VerifyPairs(ctx, nil) != nil) {
+		return credentials{}, "pair_readback"
+	}
+	coordinators := []string{request.Coordinator}
+	result, err := s.register(ctx, adminRequest{
+		Name: request.Name, CLI: request.CLI, Machine: request.Machine, Role: "worker", Coordinators: &coordinators,
+	})
+	if err != nil {
+		return credentials{}, "register"
+	}
+	for _, peer := range peers {
+		if _, err := s.pairs(ctx, "owner", "", pairRequest{Action: "allow", A: request.Name, B: peer}); err != nil {
+			return credentials{}, "pair_readback"
+		}
+	}
+	cred, ok := result.(credentials)
+	if !ok {
+		return credentials{}, "register"
+	}
+	return cred, ""
+}
