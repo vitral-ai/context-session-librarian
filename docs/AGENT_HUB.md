@@ -11,7 +11,7 @@ owner machine. Native login files, SSH private keys and Claude peer tokens stay
 local. HTTPS validates the configured CA and hostname; a private self-signed
 certificate must be pinned through a separately authenticated provisioning path.
 
-Each machine has an owned `~/.config/csl/agents.json`:
+For legacy Hub installations, set `CSL_HUB_CONFIG` to an owned private config file. The CLI also accepts an explicit `--hub-config PATH`. Example config:
 
 ```json
 {
@@ -187,12 +187,14 @@ local enrollment to identify the caller when `--from` and `CSL_AGENT` are unset.
 An enrolled sender uses NATS for all recipients on NATS-only installations.
 When a Hub is also configured, its default caller applies if no NATS session
 matches, and the local recipient list selects the enrolled caller's transport.
-`csl reply ID_OR_PREFIX` resolves the incoming parent and uses its original
+`csl reply ID_OR_PREFIX` resolves a NATS parent you sent or received and uses its original
 transport when the parent is still retained there. Prefixes must match exactly
 one message, starting with at least eight characters of its UUID. The CLI prints
 the selected transport. A retry using `--id` requires the printed config pin
 and `retry_from` option on either transport.
-For a pinned NATS retry, use the printed full parent ID and `--to`.
+For a pinned NATS retry, use the printed full parent ID and `--to`. An ordinary NATS reply can use `--to` to target another approved peer.
+
+Use `--now` on send or reply to bypass grouping, or `--urgent --reason REASON` for an urgent message. A repeated body to the same recipient within 60 seconds requires `--again` for a new message or the original `--id` and retry options.
 
 Before a NATS send or reply, the CLI reports unread messages from the recipient
 and lists their IDs on stderr. The send still proceeds if the unread lookup
@@ -229,8 +231,9 @@ Pass `--nats-config PATH` to select a specific NATS configuration, or
 csl history --with coordinator --last 10 --from alice
 csl history --id MESSAGE_ID --from alice
 csl agents status
-csl agents history --with coordinator --since 2h
-csl agents latest
+csl agents history --since 2h
+csl agents latest [NAME]
+csl agents list # alias of status
 csl agents allow alice bob
 csl agents deny alice bob
 csl agents pairs --pending
