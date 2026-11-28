@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.11
+
+Recover a retained Connect enrollment through a fixed same-installation personal
+consent and recovery command. Keep credentials inside CSL, preserve collector
+checkpoints, validate the exact account/device before credential replacement,
+and bind retries to the original challenge and receipt. Expired consent preserves
+prior credentials; TERM/INT cancellation removes the private authorization file.
+
 ## 0.5.10
 
 Show native Codex thread names and Claude agent titles, with explicit Claude
