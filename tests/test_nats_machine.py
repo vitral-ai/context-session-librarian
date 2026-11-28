@@ -1,3 +1,4 @@
+import asyncio
 from pathlib import Path
 import os
 import json
@@ -8,11 +9,11 @@ import tempfile
 from types import SimpleNamespace
 from threading import Condition, Event
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 import uuid
 
 from csl_bridge_store import Store, encode
-from csl_nats import start
+from csl_nats import ClaudeInbox, Client, receive_loop, start
 from csl_nats_machine import Machine, read_private, write_private
 
 
@@ -114,6 +115,31 @@ class MachineTests(unittest.TestCase):
         self.assertEqual(self.receivers.start.call_args.args[1], 'entrant')
         self.assertEqual(set(self.receivers.start.call_args.args[0]['agents']), {'entrant'})
         self.assertEqual(self.store.rows('SELECT name FROM nats_provisioning'), [{'name': 'worker'}])
+
+    def test_machine_stop_cancels_pending_progress_without_stopping_siblings(self):
+        self.connector.stop = Event()
+        stop, ready = Event(), Event()
+        with self.store.transaction() as db:
+            db.execute('INSERT INTO agents VALUES (?,?)', ('worker', self.thread))
+        inbox = ClaudeInbox(self.store, 'vi', 'worker', self.thread)
+
+        async def fetch(*args, **kwargs):
+            stop.set()
+            return []
+
+        connection = SimpleNamespace(close=AsyncMock(), is_closed=False)
+        client = SimpleNamespace(connection=connection, broker='fixture',
+                                 pull=AsyncMock(return_value=SimpleNamespace(fetch=fetch)))
+        settings = {'tenant': 'vi', 'agents': {'worker': {'credentials': Path('/fixture/creds')}}}
+        with (patch.dict(sys.modules, {'nats.errors': SimpleNamespace(Error=ConnectionError, TimeoutError=TimeoutError)}),
+              patch.object(Client, 'connect_active', AsyncMock(return_value=client)),
+              patch('csl_nats_renewal.renew_if_due', AsyncMock(return_value=False))):
+            asyncio.run(asyncio.wait_for(
+                receive_loop(self.connector, settings, 'worker', self.thread, self.config, inbox,
+                             stop=stop, ready=ready), timeout=1))
+        self.assertTrue(ready.is_set())
+        self.assertFalse(self.connector.stop.is_set())
+        connection.close.assert_awaited_once()
 
     def test_claude_hooks_are_session_scoped_and_offboard_preserves_other_hooks(self):
         settings = self.profile / 'settings.json'
