@@ -1,6 +1,7 @@
 from contextlib import redirect_stdout
 import io
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -39,7 +40,8 @@ class EnrollmentTests(unittest.TestCase):
         argv = ['agents', 'rebind', 'worker', '--from-machine', 'laptop', '--machine', 'threadripper',
                 '--thread', self.thread, '--id', operation_id, '--nats-config', str(self.path),
                 '--owner-creds', str(self.credential)]
-        with (patch('csl_nats_enrollment.config', return_value={'agents': {}, 'servers': ['first', 'second']}),
+        with (patch.dict(sys.modules, {'nats.errors': SimpleNamespace(Error=ConnectionError)}),
+              patch('csl_nats_enrollment.config', return_value={'agents': {}, 'servers': ['first', 'second']}),
               patch('csl_nats_enrollment.private_file', return_value=self.credential),
               patch.object(Client, 'connect', new=AsyncMock(return_value=client)) as connect,
               redirect_stdout(io.StringIO()) as stdout):
