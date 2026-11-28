@@ -281,8 +281,6 @@ func TestOperatorMode(t *testing.T) {
 		duplicate := Envelope{V: 1, ID: row.ID, To: "worker-b", Kind: "message",
 			Urgency: "normal", CreatedAt: stamp, Body: row.Body, ClientVersion: "1.3.0+abc"}
 		call(peer, "send.worker-a", duplicate, "invalid")
-		duplicate.ID, duplicate.Kind, duplicate.ReplyTo = randomID(), "reply", &row.ID
-		call(peer, "send.worker-a", duplicate, "not_found")
 
 		reply := Envelope{V: 1, ID: "f0000000-0000-4000-8000-000000000002", To: "worker-a", Kind: "reply",
 			Urgency: "normal", CreatedAt: stamp, Body: "reply to imported Hub message",
@@ -309,8 +307,6 @@ func TestOperatorMode(t *testing.T) {
 		refused := row
 		refused.ID, refused.State = "10000000-0000-4000-8000-000000000001", "refused"
 		admin(map[string]any{"action": "import-hub-history", "history": &refused})
-		reply.ReplyTo = &refused.ID
-		call(third, "send.worker-b", reply, "not_found")
 		reply.ReplyTo = &row.ID
 		call(third, "send.worker-b", reply, "")
 		saved, _, err := readState[messageRecord](ctx, service.state, "message."+reply.ID)
@@ -1034,6 +1030,62 @@ func TestOperatorMode(t *testing.T) {
 		}
 		if saved, _, err := readState[messageRecord](ctx, service.state, "message."+queued.ID); err != nil || saved.Sequence == 0 {
 			t.Fatalf("queued message did not publish after confirmation: %+v, %v", saved, err)
+		}
+	})
+
+	t.Run("VisibleReplyAndGlobalHistory", func(t *testing.T) {
+		a := register("visible-a", "worker")
+		b := register("visible-b", "worker")
+		c := register("visible-c", "worker")
+		for _, direction := range [][2]string{
+			{"visible-a", "visible-b"}, {"visible-a", "visible-c"}, {"visible-b", "visible-c"},
+		} {
+			admin(map[string]any{"action": "pairs", "pair_action": "allow", "a": direction[0], "b": direction[1]})
+		}
+		stamp := time.Now().UTC()
+		parent := Envelope{V: 1, ID: randomID(), To: "visible-b", Kind: "message",
+			CreatedAt: stamp, Urgency: "normal", Body: "visible parent", ClientVersion: "1.3.0+abc"}
+		call(a, "send.visible-a", parent, "")
+		reply := Envelope{V: 1, ID: randomID(), To: "visible-c", Kind: "reply", ReplyTo: &parent.ID,
+			CreatedAt: stamp.Add(time.Second), Urgency: "urgent", Reason: "blocked",
+			Body: "reply across pairs", ClientVersion: "1.3.0+abc"}
+		call(a, "send.visible-a", reply, "")
+		call(c, "ctl.settings.visible-c", map[string]string{"delivery": "grouped:15"}, "")
+		reply.ID, reply.CreatedAt = randomID(), stamp.Add(2*time.Second)
+		reply.Urgency, reply.Reason = "now", ""
+		call(b, "send.visible-b", reply, "")
+		record, _, err := readState[messageRecord](ctx, service.state, "message."+reply.ID)
+		if err != nil || record.Sequence == 0 || record.Envelope.Urgency != "now" {
+			t.Fatalf("now reply did not bypass grouping: sequence=%d err=%v", record.Sequence, err)
+		}
+		unrelated := reply.ID
+		reply.ID, reply.ReplyTo = randomID(), &unrelated
+		call(a, "send.visible-a", reply, "not_found")
+		reply.ReplyTo, reply.Reason = &parent.ID, "blocked"
+		call(a, "send.visible-a", reply, "invalid")
+
+		var page struct {
+			Messages   []historyEntry
+			NextBefore string `json:"next_before"`
+		}
+		request := map[string]any{"since": stamp.Add(-time.Second), "last": 1}
+		got := call(a, "ctl.history.visible-a", request, "")
+		if err := json.Unmarshal(got, &page); err != nil || len(page.Messages) != 1 ||
+			page.Messages[0].To != "visible-c" || page.Messages[0].Urgency != "urgent" ||
+			page.NextBefore != page.Messages[0].ID {
+			t.Fatalf("newest page: %s", got)
+		}
+		request["before"] = page.NextBefore
+		page.NextBefore = ""
+		got = call(a, "ctl.history.visible-a", request, "")
+		if err := json.Unmarshal(got, &page); err != nil || len(page.Messages) != 1 ||
+			page.Messages[0].ID != parent.ID || page.NextBefore != "" {
+			t.Fatalf("previous page: %s", got)
+		}
+		request["since"] = stamp
+		got = call(a, "ctl.history.visible-a", request, "")
+		if err := json.Unmarshal(got, &page); err != nil || len(page.Messages) != 0 {
+			t.Fatalf("strict lower bound: %s", got)
 		}
 	})
 
