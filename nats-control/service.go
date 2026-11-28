@@ -250,7 +250,7 @@ func (s *Service) control(ctx context.Context, caller, verb string, body []byte)
 		}
 		return s.fleet(ctx, verb, body)
 	case "set-reviewer":
-		return s.setReviewer(ctx, agent, body)
+		return s.setReviewer(ctx, caller, agent, body)
 	case "settings":
 		var request struct {
 			Delivery string `json:"delivery"`

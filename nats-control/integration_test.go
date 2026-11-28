@@ -1043,6 +1043,14 @@ func TestOperatorMode(t *testing.T) {
 		}
 		mark := map[string]string{"name": "review-agent"}
 		call(worker, "ctl.set-reviewer.review-worker", mark, "forbidden")
+		other := register("review-other", "orchestrator")
+		call(other, "ctl.set-reviewer.review-other", mark, "")
+		earlier := Envelope{V: 1, ID: randomID(), To: "review-agent", Kind: "message",
+			CreatedAt: time.Now(), Urgency: "normal", Body: "READY before own coordinator marks reviewer", ClientVersion: "1.3.0+abc"}
+		call(worker, "send.review-worker", earlier, "")
+		if _, _, err := readState[messageRecord](ctx, service.state, "message."+stableID("review-summary."+earlier.ID+".sender")); !errors.Is(err, jetstream.ErrKeyNotFound) {
+			t.Fatalf("other coordinator activated summaries for this team: %v", err)
+		}
 		call(sender, "ctl.set-reviewer.sender", mark, "")
 		record, _, err := readState[Agent](ctx, service.state, "agent.review-agent")
 		if err != nil || !record.Reviewer {

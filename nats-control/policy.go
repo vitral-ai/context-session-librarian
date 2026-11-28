@@ -21,6 +21,7 @@ var buildVersion = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-
 // Agent is the record stored at agent.<name> in CSL_STATE.
 type Agent struct {
 	Reviewer      bool      `json:"reviewer,omitempty"`
+	ReviewerBy    []string  `json:"reviewer_by,omitempty"`
 	Coordinators  []string  `json:"coordinators,omitempty"`
 	Role          string    `json:"role"`
 	CLI           string    `json:"cli"`

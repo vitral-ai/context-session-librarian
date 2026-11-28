@@ -4,13 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/nats-io/nats.go/jetstream"
 )
 
-func (s *Service) setReviewer(ctx context.Context, caller Agent, body []byte) (any, error) {
+func (s *Service) setReviewer(ctx context.Context, name string, caller Agent, body []byte) (any, error) {
 	if caller.Role != "orchestrator" {
 		return nil, forbidden("set-reviewer requires an orchestrator")
 	}
@@ -29,8 +30,9 @@ func (s *Service) setReviewer(ctx context.Context, caller Agent, body []byte) (a
 	if err != nil {
 		return nil, err
 	}
-	if !reviewer.Reviewer {
+	if !slices.Contains(reviewer.ReviewerBy, name) {
 		reviewer.Reviewer = true
+		reviewer.ReviewerBy = append(reviewer.ReviewerBy, name)
 		if err := writeState(ctx, s.state, key, reviewer, revision); err != nil {
 			return nil, err
 		}
@@ -72,7 +74,9 @@ func (s *Service) copyReviewSummary(ctx context.Context, env Envelope) error {
 		worker, reviewer := pair[0], pair[1]
 		if worker.Role == "worker" && reviewer.Reviewer {
 			for _, coordinator := range worker.Coordinators {
-				recipients[coordinator] = true
+				if slices.Contains(reviewer.ReviewerBy, coordinator) {
+					recipients[coordinator] = true
+				}
 			}
 		}
 	}
