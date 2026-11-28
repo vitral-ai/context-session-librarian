@@ -1218,6 +1218,15 @@ func TestOperatorMode(t *testing.T) {
 		if testNotice(true) != first {
 			t.Fatal("queued notice repeated")
 		}
+		revokedTarget := undelivered
+		revokedTarget.ID = randomID()
+		call(a, "send.progress-a", revokedTarget, "")
+		admin(map[string]any{"action": "revoke", "name": "progress-b"})
+		advance(10*time.Minute + time.Second)
+		testNotice(true)
+		if _, _, err := readState[messageRecord](ctx, service.state, "message."+stableID("queued-notice."+revokedTarget.ID)); !errors.Is(err, jetstream.ErrKeyNotFound) {
+			t.Fatalf("queued notice for a revoked recipient: %v", err)
+		}
 	})
 
 	t.Run("VisibleReplyAndGlobalHistory", func(t *testing.T) {

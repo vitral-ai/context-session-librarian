@@ -118,6 +118,7 @@ func (s *Service) noticeQueued(ctx context.Context, entries []messageEntry, now 
 	}
 	// Read the receipts in one finite snapshot to avoid a broker RPC per
 	// retained message under the scheduling lock.
+	enabled := make(map[string]bool)
 	return s.visitSnapshot(ctx, "msg.*", func(entry jetstream.KeyValueEntry) error {
 		id := strings.TrimPrefix(entry.Key(), "msg.")
 		env, found := candidates[id]
@@ -131,9 +132,19 @@ func (s *Service) noticeQueued(ctx context.Context, entries []messageEntry, now 
 		if state.State != "queued" || now.Before(state.At.Add(delay)) {
 			return nil
 		}
-		active, err := s.deliveryAgent(ctx, env.From)
-		if err != nil || !active {
-			return err
+		for _, agent := range []string{env.From, env.To} {
+			active, checked := enabled[agent]
+			if !checked {
+				var err error
+				active, err = s.deliveryAgent(ctx, agent)
+				if err != nil {
+					return err
+				}
+				enabled[agent] = active
+			}
+			if !active {
+				return nil
+			}
 		}
 		body := fmt.Sprintf("Message %s not delivered to %s for 10 min; its adapter may be down.", id, env.To)
 		notice := serviceEnvelope(stableID("queued-notice."+id), env.From, "system", body, now)
