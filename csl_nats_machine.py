@@ -305,7 +305,7 @@ class Machine:
             if not attached:
                 return {'state': 'failed', 'step': self.step}
         self.step = 'receiver_ready'
-        settings = config(self.receivers.path)
+        settings = config(self.receivers.path, excluded_agents=set(raw['agents']) - {name})
         ready = self.receivers.start(settings, name, settings['agents'][name])
         if not ready.wait(PROVISION_WAIT):
             return {'state': 'failed', 'step': 'receiver_ready'}

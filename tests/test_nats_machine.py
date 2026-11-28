@@ -51,10 +51,10 @@ class MachineTests(unittest.TestCase):
         signing.start()
         self.addCleanup(signing.stop)
 
-    def apply(self, action, cli):
-        request = {'action': action, 'name': 'worker', 'cli': cli}
+    def apply(self, action, cli, *, name='worker', thread=None):
+        request = {'action': action, 'name': name, 'cli': cli}
         if action == 'onboard':
-            request.update(thread=self.thread, jwt='fixture', seed='fixture')
+            request.update(thread=thread or self.thread, jwt='fixture', seed='fixture')
         return self.machine.apply(encode(request).encode())
 
     def test_codex_mapping_and_offboard_are_repeatable(self):
@@ -103,6 +103,16 @@ class MachineTests(unittest.TestCase):
             start(self.connector, self.config)
         self.assertEqual([call.args[1] for call in receiver.call_args_list], ['healthy'])
         self.assertEqual(self.connector.agents, {'healthy': healthy_thread})
+        self.assertEqual(self.store.rows('SELECT name FROM nats_provisioning'), [{'name': 'worker'}])
+        entrant_thread = str(uuid.uuid4())
+        self.connector.attached_threads.add(entrant_thread)
+        self.connector.ready.return_value.call.return_value = {
+            'thread': {'id': entrant_thread, 'status': {'type': 'idle'}},
+        }
+        self.assertEqual(self.apply('onboard', 'codex', name='entrant', thread=entrant_thread),
+                         {'state': 'ready', 'step': 'onboarded'})
+        self.assertEqual(self.receivers.start.call_args.args[1], 'entrant')
+        self.assertEqual(set(self.receivers.start.call_args.args[0]['agents']), {'entrant'})
         self.assertEqual(self.store.rows('SELECT name FROM nats_provisioning'), [{'name': 'worker'}])
 
     def test_claude_hooks_are_session_scoped_and_offboard_preserves_other_hooks(self):
