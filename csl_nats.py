@@ -1,5 +1,6 @@
 """Opt-in CSL NATS transport. The core CLI does not import nats-py at startup."""
 import asyncio
+from collections import UserString
 from contextvars import ContextVar
 from datetime import datetime, timezone
 import hashlib
@@ -21,6 +22,7 @@ from csl_bridge_rpc import RuntimeRejected, RuntimeUnavailable
 from csl_bridge_store import BridgeError, Store, contains_findings, encode, frame_message, identifier
 from csl_version import build_version
 
+ENROLLMENT_TEST_BODY = 'CSL onboarding delivery test.'
 NATIVE_PEER = '_nats'  # Outside the public bridge peer namespace.
 CI_SOURCE = 'ci-notices'
 RESERVED_AGENTS = {'owner', 'csl-control', 'csl-ci', CI_SOURCE, 'hub-notifier'}
@@ -342,13 +344,14 @@ class ClaudeInbox:
 
 
 class Client:
-    def __init__(self, connection, tenant, agent, broker=None):
+    def __init__(self, connection, tenant, agent, broker=None, *, sign=None):
         self.connection = connection
         self.root = f'csl.{tenant}'
         self.agent = agent
         self.inbox = f'_INBOX.csl.{tenant}.{agent}'
         self.consumer = f'agent-{agent}'
         self.broker = broker
+        self.sign = sign
 
     @classmethod
     async def connect(cls, settings, agent, *, server=None):
@@ -361,14 +364,16 @@ class Client:
             raise BridgeError('Sender is not configured for NATS')
         tls = ssl.create_default_context(cafile=str(Path(settings['cafile']).expanduser()))
         inbox = f"_INBOX.csl.{settings['tenant']}.{agent}"
+        from csl_nats_renewal import credential_callbacks
+        credential, sign = credential_callbacks(endpoint['credentials'])
         connection = await nats.connect(
-            servers=[server] if server else settings['servers'], tls=tls, user_credentials=str(endpoint['credentials']),
+            servers=[server] if server else settings['servers'], tls=tls, user_credentials=UserString(credential),
             inbox_prefix=inbox, connect_timeout=3, max_reconnect_attempts=2, allow_reconnect=server is None,
             error_cb=report_nats_error,
         )
         server_id = getattr(connection, '_server_info', {}).get('server_id')
         broker = f'{server} {server_id}' if server and server_id else None
-        return cls(connection, settings['tenant'], agent, broker)
+        return cls(connection, settings['tenant'], agent, broker, sign=sign)
 
     @classmethod
     async def connect_active(cls, settings, agent):
@@ -423,9 +428,15 @@ class Client:
             consumer=self.consumer, stream=STREAM, inbox_prefix=(self.inbox + '.').encode(),
         )
 
-    async def receipt(self, message_id, state):
-        result = await self.request('ctl.receipt', {'id': message_id, 'state': state})
-        if result.get('id') != message_id or result.get('state') not in (state, 'woken', 'acked', 'replied', 'dropped'):
+    async def receipt(self, message_id, state, *, enrollment_test=False):
+        body = {'id': message_id, 'state': state}
+        if enrollment_test:
+            if state != 'acked' or not self.sign:
+                raise BridgeError('Enrollment ACK requires the authenticated connection signer')
+            body['proof'] = self.sign('csl-onboard:' + identifier(message_id)).decode('ascii')
+        result = await self.request('ctl.receipt', body)
+        valid_states = ('acked', 'replied') if enrollment_test else (state, 'woken', 'acked', 'replied', 'dropped')
+        if result.get('id') != message_id or result.get('state') not in valid_states:
             raise BridgeError('Unexpected NATS delivery receipt')
         return result['state']
 
@@ -452,6 +463,8 @@ class Ledger:
                 db.execute('ALTER TABLE nats_delivered ADD COLUMN ack_broker TEXT')
             if 'member_schema' not in columns:
                 db.execute('ALTER TABLE nats_delivered ADD COLUMN member_schema INTEGER NOT NULL DEFAULT 0')
+            if 'enrollment_test' not in columns:
+                db.execute('ALTER TABLE nats_delivered ADD COLUMN enrollment_test INTEGER NOT NULL DEFAULT 0')
 
     def get(self, message_id, fingerprint, legacy=None, members=()):
         rows = self.store.rows('SELECT * FROM nats_delivered WHERE tenant=? AND agent=? AND id=?',
@@ -478,11 +491,11 @@ class Ledger:
                                (*self.key, self.thread, encode(members)))
         return {row['member_id']: row['turn'] for row in rows}
 
-    def delivered(self, message_id, fingerprint, turn, members=()):
+    def delivered(self, message_id, fingerprint, turn, members=(), *, enrollment_test=False):
         with self.store.transaction() as db:
             db.execute('''INSERT INTO nats_delivered
-                (tenant,agent,id,thread,fingerprint,turn,delivered_at,member_schema) VALUES (?,?,?,?,?,?,?,1)''',
-                       (*self.key, message_id, self.thread, fingerprint, identifier(turn), int(time.time())))
+                (tenant,agent,id,thread,fingerprint,turn,delivered_at,member_schema,enrollment_test) VALUES (?,?,?,?,?,?,?,1,?)''',
+                       (*self.key, message_id, self.thread, fingerprint, identifier(turn), int(time.time()), enrollment_test))
             db.executemany('INSERT INTO nats_digest_members VALUES (?,?,?,?)',
                            ((*self.key, message_id, member) for member in members))
 
@@ -498,7 +511,7 @@ class Ledger:
                        (state, subject, broker, *self.key, message_id, self.thread))
 
     def pending(self, broker):
-        return self.store.rows('''SELECT id,ack_state,ack_subject FROM nats_delivered
+        return self.store.rows('''SELECT id,ack_state,ack_subject,enrollment_test FROM nats_delivered
             WHERE tenant=? AND agent=? AND thread=? AND ack_state IN ('ack_intent','broker_acked')
             AND ack_broker=? ORDER BY delivered_at LIMIT 32''', (*self.key, self.thread, broker))
 
@@ -670,9 +683,10 @@ def validate_ack_subject(subject, consumer):
     return subject
 
 
-async def confirm_acked(client, ledger, message_id):
-    for receipt_id in ledger.receipt_ids(message_id):
-        await client.receipt(receipt_id, 'acked')
+async def confirm_acked(client, ledger, message_id, *, enrollment_test=False):
+    if not enrollment_test:
+        for receipt_id in ledger.receipt_ids(message_id):
+            await client.receipt(receipt_id, 'acked')
     ledger.mark(message_id, 'acked', client.broker)
 
 
@@ -683,7 +697,7 @@ async def recover_acks(client, ledger, expected_errors):
                 subject = validate_ack_subject(row['ack_subject'], client.consumer)
                 await client.connection.request(subject, b'+ACK', timeout=1)
                 ledger.mark(row['id'], 'broker_acked', client.broker)
-            await confirm_acked(client, ledger, row['id'])
+            await confirm_acked(client, ledger, row['id'], enrollment_test=bool(row['enrollment_test']))
         except expected_errors:
             LOG.debug('NATS acknowledgment still pending for %s', row['id'])
 
@@ -722,6 +736,8 @@ async def receive_one(client, ledger, message, deliver, *, retry_delay=60, woken
     envelope = json.loads(message.data)
     members = delivery_members(envelope, client.agent, len(message.data))
     message_id = envelope['id']
+    enrollment_test = (envelope['kind'] == 'system' and envelope['from'] == 'csl-control'
+                       and envelope['body'] == ENROLLMENT_TEST_BODY)
     fingerprint = delivery_fingerprint(envelope)
     row = ledger.get(message_id, fingerprint, raw_fingerprint(envelope), members)
     if row is None:
@@ -740,16 +756,18 @@ async def receive_one(client, ledger, message, deliver, *, retry_delay=60, woken
                 await report_woken(client, woken_ids(envelope))
             await message.nak(delay=retry_delay)
             return False
-        ledger.delivered(message_id, fingerprint, turn, members)
+        ledger.delivered(message_id, fingerprint, turn, members, enrollment_test=enrollment_test)
     if row is None or row['ack_state'] != 'acked' or row['ack_broker'] != client.broker or client.broker is None:
         for receipt_id in ledger.receipt_ids(message_id):
             await client.receipt(receipt_id, 'delivered')
         if woken_ids:
             await report_woken(client, woken_ids(envelope))
+        if enrollment_test:
+            await client.receipt(message_id, 'acked', enrollment_test=True)
         ledger.mark(message_id, 'ack_intent', client.broker, subject)
         await message.ack_sync(timeout=3)
         ledger.mark(message_id, 'broker_acked', client.broker)
-        await confirm_acked(client, ledger, message_id)
+        await confirm_acked(client, ledger, message_id, enrollment_test=enrollment_test)
     else:
         await message.ack_sync(timeout=3)
     return True

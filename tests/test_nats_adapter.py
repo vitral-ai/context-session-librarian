@@ -255,6 +255,28 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.rows()[0]['ack_state'], 'acked')
         self.deliver.assert_called_once()
 
+    async def test_enrollment_proof_gates_broker_ack_and_retries_without_second_handoff(self):
+        envelope = dict(json.loads(self.message.data), kind='system', body='CSL onboarding delivery test.')
+        self.message.data = encode(dict(envelope, **{'from': 'csl-control'})).encode()
+        wrong_key = ControlRejected('forbidden', 'onboarding ACK requires proof from the installed credential')
+        self.client.receipt = AsyncMock(side_effect=['delivered', wrong_key, 'delivered', 'acked'])
+        with self.assertRaises(ControlRejected):
+            await receive_one(self.client, self.ledger, self.message, self.deliver)
+        self.message.ack_sync.assert_not_awaited()
+        self.assertEqual(self.rows()[0]['ack_state'], 'delivered')
+        reopened = Store(self.home)
+        self.addCleanup(reopened.close)
+        ledger = Ledger(reopened, 'vi', 'alice', self.thread)
+        self.assertTrue(await receive_one(self.client, ledger, self.message, self.deliver))
+        self.client.receipt.assert_awaited_with(self.id, 'acked', enrollment_test=True)
+        self.assertEqual(self.rows()[0]['ack_state'], 'acked')
+        self.deliver.assert_called_once()
+
+    async def test_receipt_accepts_replied_redelivery(self):
+        self.client.request = AsyncMock(return_value={'id': self.id, 'state': 'replied'})
+        response = await Client.receipt(self.client, self.id, 'delivered')
+        self.assertEqual(response, 'replied')
+
     async def test_failover_needs_a_fresh_broker_delivery_for_ack(self):
         self.message.ack_sync.side_effect = TimeoutError
         with self.assertRaises(TimeoutError):
@@ -1023,6 +1045,7 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
 
                 with (patch.object(nats, 'connect', side_effect=connect),
                       patch('csl_nats.ssl.create_default_context'),
+                      patch('csl_nats_renewal.credential_callbacks', return_value=('fixture', Mock())),
                       patch('nats.aio.client._logger.error') as reported):
                     client = await Client.connect(settings, 'alice')
                     await close_best_effort(client.connection)
