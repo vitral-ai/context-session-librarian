@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1113,13 +1114,35 @@ func TestOperatorMode(t *testing.T) {
 					t.Fatal("owner response included credentials")
 				}
 			}
+			testReceipt := func(installed provisionRequest, id string) map[string]string {
+				t.Helper()
+				key, err := nkeys.FromSeed([]byte(installed.Seed))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer key.Wipe()
+				signature, err := key.Sign([]byte("csl-onboard:" + id))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return map[string]string{"id": id, "state": "acked", "proof": base64.StdEncoding.EncodeToString(signature)}
+			}
+			witnessID := func(installed provisionRequest) string {
+				t.Helper()
+				claims, err := jwt.DecodeUserClaims(installed.JWT)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return enrollmentTestID(name, input.Thread, claims.Subject)
+			}
 			onboard := sendOwner(input)
 			payload := expectProvision("onboard")
 			if payload.JWT == "" || payload.Seed == "" || payload.Thread != input.Thread || payload.CLI != input.CLI {
 				t.Fatal("machine RPC missing mapper fields")
 			}
 			worker := fixtureConnect(t, url, name, credentials{JWT: payload.JWT, Seed: payload.Seed})
-			testID := stableID("onboard." + name + "." + input.Thread + "." + payload.JWT)
+			testID := witnessID(payload)
+			oldPayload := payload
 			if !awaitEnrollment(ctx, func() (bool, error) {
 				record, _, err := readState[messageRecord](ctx, service.state, "message."+testID)
 				if errors.Is(err, jetstream.ErrKeyNotFound) {
@@ -1134,11 +1157,11 @@ func TestOperatorMode(t *testing.T) {
 				t.Fatal("owner received success before the delivery ACK")
 			default:
 			}
-			call(worker, "ctl.receipt."+name, sendResult{testID, "acked"}, "")
+			call(worker, "ctl.receipt."+name, testReceipt(payload, testID), "")
 			expectResult(onboard, "onboarded")
 			retry := sendOwner(input)
 			payload = expectProvision("onboard")
-			retryID := stableID("onboard." + name + "." + input.Thread + "." + payload.JWT)
+			retryID := witnessID(payload)
 			if retryID == testID {
 				t.Fatal("re-enrollment reused a previous delivery witness")
 			}
@@ -1157,7 +1180,9 @@ func TestOperatorMode(t *testing.T) {
 			default:
 			}
 			reloaded := fixtureConnect(t, url, name, credentials{JWT: payload.JWT, Seed: payload.Seed})
-			call(reloaded, "ctl.receipt."+name, sendResult{retryID, "acked"}, "")
+			call(worker, "ctl.receipt."+name, sendResult{retryID, "acked"}, "forbidden")
+			call(worker, "ctl.receipt."+name, testReceipt(oldPayload, retryID), "forbidden")
+			call(reloaded, "ctl.receipt."+name, testReceipt(payload, retryID), "")
 			expectResult(retry, "onboarded")
 			offboard := sendOwner(enrollmentRequest{Action: "offboard", Name: name})
 			payload = expectProvision("offboard")

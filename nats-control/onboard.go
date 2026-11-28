@@ -2,6 +2,7 @@ package control
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,7 +11,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nats-io/jwt/v2"
 	"github.com/nats-io/nats.go/jetstream"
+	"github.com/nats-io/nkeys"
 )
 
 var provisionMachineName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
@@ -170,12 +173,15 @@ func (s *Service) enrollment(ctx context.Context, body []byte) (enrollmentResult
 	}
 	// Each issuance has its own witness. An ACK from an older installation
 	// cannot satisfy a retried enrollment.
-	id := stableID("onboard." + request.Name + "." + request.Thread + "." + cred.JWT)
+	issued, err := jwt.DecodeUserClaims(cred.JWT)
+	if err != nil {
+		return failed("register"), nil
+	}
+	id := enrollmentTestID(request.Name, request.Thread, issued.Subject)
 	s.mu.Lock()
-	err := s.activeAgent(ctx, request.Name)
+	err = s.activeAgent(ctx, request.Name)
 	if err == nil {
-		env := serviceEnvelope(id, request.Name, "system", "CSL onboarding delivery test.", s.clock().UTC())
-		err = s.recordServiceMessage(ctx, env)
+		err = s.publishEnrollmentTest(ctx, id, request.Name, issued.Subject)
 	}
 	s.mu.Unlock()
 	if err != nil {
@@ -188,6 +194,33 @@ func (s *Service) enrollment(ctx context.Context, body []byte) (enrollmentResult
 		return failed("delivery_ack"), nil
 	}
 	return enrollmentResult{State: "onboarded", Step: "complete"}, nil
+}
+
+func enrollmentTestID(name, thread, key string) string {
+	return stableID("onboard." + name + "." + thread + "." + key)
+}
+
+func (s *Service) publishEnrollmentTest(ctx context.Context, id, name, key string) error {
+	now := s.clock().UTC()
+	env := serviceEnvelope(id, name, "system", "CSL onboarding delivery test.", now)
+	record := messageRecord{Envelope: env, AcceptedAt: now, ReadyAt: now, OnboardKey: key}
+	revision, err := s.writeExpiring(ctx, "message."+id, record, 0, messageAge)
+	if err != nil {
+		return err
+	}
+	if err := s.ensureMessageState(ctx, record); err != nil {
+		return err
+	}
+	return s.publishRecord(ctx, record, revision)
+}
+
+func verifyEnrollmentACK(record messageRecord, proof string) bool {
+	key, err := nkeys.FromPublicKey(record.OnboardKey)
+	if err != nil {
+		return false
+	}
+	signature, err := base64.StdEncoding.DecodeString(proof)
+	return err == nil && key.Verify([]byte("csl-onboard:"+record.Envelope.ID), signature) == nil
 }
 
 func awaitEnrollment(ctx context.Context, check func() (bool, error)) bool {
