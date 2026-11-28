@@ -501,7 +501,7 @@ func TestOperatorMode(t *testing.T) {
 	limited.ID = randomID()
 	call(sender, "send.sender", limited, "")
 	service.mu.Lock()
-	future := time.Now().Add(16 * time.Minute)
+	future := time.Now().Add(21 * time.Minute)
 	service.clock = func() time.Time { return future }
 	service.mu.Unlock()
 	if err := service.Tick(ctx); err != nil {
@@ -527,7 +527,7 @@ func TestOperatorMode(t *testing.T) {
 	}
 
 	reminder, packet := receive("reminder")
-	if !strings.Contains(reminder.Body, "Open sessions: sender.") {
+	if !strings.Contains(reminder.Body, "Unanswered message from sender.") {
 		t.Fatal("eligible worker did not receive its reminder")
 	}
 	if err := packet.DoubleAck(ctx); err != nil {
@@ -537,8 +537,18 @@ func TestOperatorMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	if pending, err := consumer.Info(ctx); err != nil || pending.NumPending != 0 {
-		t.Fatalf("reminder repeated in one slot: %v", err)
+		t.Fatalf("reminder repeated for the same message: %v", err)
 	}
+	service.mu.Lock()
+	future = future.Add(unansweredDelay)
+	service.mu.Unlock()
+	if err := service.deliveryTick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := consumer.Info(ctx); err != nil || pending.NumPending != 0 {
+		t.Fatalf("reminder repeated after the old interval: %v", err)
+	}
+
 	recovered, _, err := readState[messageRecord](ctx, service.state, "message."+first.ID)
 	if err != nil || recovered.Sequence == 0 {
 		t.Fatal("digest item bookkeeping did not recover")
@@ -915,7 +925,7 @@ func TestOperatorMode(t *testing.T) {
 			t.Fatalf("legacy allow changed verified pair: %v", err)
 		}
 		call(pairSender, "ctl.pairs.pair-worker-a", allow, "forbidden")
-		call(sender, "ctl.pairs.sender", pairRequest{Action: "allow", A: "worker-a", B: "pair-worker-b"}, "forbidden")
+		call(sender, "ctl.pairs.sender", pairRequest{Action: "allow", A: "worker-a", B: "worker-b"}, "forbidden")
 		now := time.Now().UTC()
 		send := func(stamp time.Time) Envelope {
 			t.Helper()
@@ -1034,6 +1044,89 @@ func TestOperatorMode(t *testing.T) {
 		}
 		if saved, _, err := readState[messageRecord](ctx, service.state, "message."+queued.ID); err != nil || saved.Sequence == 0 {
 			t.Fatalf("queued message did not publish after confirmation: %+v, %v", saved, err)
+		}
+
+		register("other-coordinator", "orchestrator")
+		register("other-worker", "worker")
+		admin(map[string]any{"action": "set-coordinators", "name": "other-worker", "coordinators": []string{"other-coordinator"}})
+		crossTeam := pairRequest{Action: "allow", A: "other-worker", B: "pair-worker-a"}
+		call(sender, "ctl.pairs.sender", crossTeam, "")
+		call(sender, "ctl.pairs.sender", crossTeam, "")
+		listed := call(sender, "ctl.pairs.sender", pairRequest{Action: "list"}, "")
+		if !strings.Contains(string(listed), "other-worker") {
+			t.Fatalf("cross-team pair missing from list: %s", listed)
+		}
+		crossTeam.Action = "deny"
+		call(sender, "ctl.pairs.sender", crossTeam, "")
+		entries, err = service.messages(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		notices := make(map[string]int)
+		for _, entry := range entries {
+			env := entry.record.Envelope
+			if env.To == "other-coordinator" && env.Kind == "system" && entry.record.Sequence > 0 {
+				notices[env.Body]++
+			}
+		}
+		for _, action := range []string{"allow", "deny"} {
+			body := "sender applied " + action + " to the pair other-worker ↔ pair-worker-a."
+			if notices[body] != 1 {
+				t.Fatalf("expected one cross-team %s notice, got %d", action, notices[body])
+			}
+		}
+	})
+
+	t.Run("ReviewSummaries", func(t *testing.T) {
+		worker := register("review-worker", "worker")
+		reviewer := register("review-agent", "worker")
+		ordinary := register("review-ordinary", "worker")
+		admin(map[string]any{"action": "set-coordinators", "name": "review-worker", "coordinators": []string{"sender"}})
+		for _, endpoint := range []string{"review-agent", "review-ordinary"} {
+			admin(map[string]any{"action": "pairs", "pair_action": "allow", "a": "review-worker", "b": endpoint})
+		}
+		mark := map[string]string{"name": "review-agent"}
+		call(worker, "ctl.set-reviewer.review-worker", mark, "forbidden")
+		other := register("review-other", "orchestrator")
+		call(other, "ctl.set-reviewer.review-other", mark, "")
+		earlier := Envelope{V: 1, ID: randomID(), To: "review-agent", Kind: "message",
+			CreatedAt: time.Now(), Urgency: "normal", Body: "READY before own coordinator marks reviewer", ClientVersion: "1.3.0+abc"}
+		call(worker, "send.review-worker", earlier, "")
+		if _, _, err := readState[messageRecord](ctx, service.state, "message."+stableID("review-summary."+earlier.ID+".sender")); !errors.Is(err, jetstream.ErrKeyNotFound) {
+			t.Fatalf("other coordinator activated summaries for this team: %v", err)
+		}
+		call(sender, "ctl.set-reviewer.sender", mark, "")
+		record, _, err := readState[Agent](ctx, service.state, "agent.review-agent")
+		if err != nil || !record.Reviewer {
+			t.Fatalf("reviewer mark not stored: %v", err)
+		}
+		for _, test := range []struct {
+			conn     *nats.Conn
+			from, to string
+			body     string
+			expected string
+		}{
+			{worker, "review-worker", "review-agent", "READY check this\nextra detail", "READY check this"},
+			{reviewer, "review-agent", "review-worker", "APPROVE passed", "APPROVE passed"},
+			{reviewer, "review-agent", "review-worker", "CHANGES requested", "CHANGES requested"},
+			{reviewer, "review-agent", "review-worker", "Working through changes", ""},
+			{ordinary, "review-ordinary", "review-worker", "READY ordinary note", ""},
+		} {
+			env := Envelope{V: 1, ID: randomID(), To: test.to, Kind: "message",
+				CreatedAt: time.Now(), Urgency: "normal", Body: test.body, ClientVersion: "1.3.0+abc"}
+			call(test.conn, "send."+test.from, env, "")
+			call(test.conn, "send."+test.from, env, "")
+			entry, _, err := readState[messageRecord](ctx, service.state, "message."+stableID("review-summary."+env.ID+".sender"))
+			if test.expected == "" {
+				if !errors.Is(err, jetstream.ErrKeyNotFound) {
+					t.Fatalf("ordinary message emitted a review notice: %v", err)
+				}
+				continue
+			}
+			want := fmt.Sprintf("%s → %s (%s) %s", test.from, test.to, env.ID[:8], test.expected)
+			if err != nil || entry.Sequence == 0 || entry.Envelope.Kind != "system" || entry.Envelope.Body != want {
+				t.Fatalf("review summary mismatch: %v", err)
+			}
 		}
 	})
 

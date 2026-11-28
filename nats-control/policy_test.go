@@ -31,25 +31,22 @@ func TestPairSessionExpiryAndReopen(t *testing.T) {
 	}
 }
 
-func TestReminderSkipsRecentWritesClosedAndExpiredPairs(t *testing.T) {
+func TestReminderRequiresUnansweredCounterpartAfterDelay(t *testing.T) {
 	now := time.Date(2026, 11, 24, 0, 0, 0, 0, time.UTC)
-	open := (PairSession{}).mention("worker-a", now.Add(-time.Minute))
-	closed := open
-	closed.Closed = true
-	expired := (PairSession{}).mention("worker-a", now.Add(-pairIdleLimit))
-	sessions := []reminderSession{
-		{peer: "worker-z", session: open},
-		{peer: "worker-b", session: open, lastSentAt: now.Add(-recentWrite)},
-		{peer: "worker-c", session: open, lastSentAt: now.Add(-recentWrite + time.Second)},
-		{peer: "worker-d", session: closed},
-		{peer: "worker-e", session: expired},
+	session := (PairSession{}).mention("counterpart", now)
+	if session.needsReminder("counterpart", now.Add(unansweredDelay-time.Nanosecond)) ||
+		!session.needsReminder("counterpart", now.Add(unansweredDelay)) ||
+		session.needsReminder("other", now.Add(unansweredDelay)) ||
+		session.needsReminder("counterpart", now.Add(pairIdleLimit)) {
+		t.Fatal("unexpected reminder eligibility")
 	}
-	want := "Open sessions: worker-b, worker-z. If you owe an update, send it now. Do not reply to this reminder."
-	if got := reminderBody(Agent{Role: "worker"}, sessions, now); got != want {
-		t.Fatalf("got %q want %q", got, want)
+	replied := session.mention("worker", now.Add(time.Minute))
+	if replied.needsReminder("counterpart", now.Add(unansweredDelay+time.Minute)) {
+		t.Fatal("worker reply left a reminder due")
 	}
-	if got := reminderBody(Agent{Role: "orchestrator"}, sessions, now); got != "" {
-		t.Fatalf("orchestrator would be reminded: %q", got)
+	session.Closed = true
+	if session.needsReminder("counterpart", now.Add(unansweredDelay)) {
+		t.Fatal("closed session left a reminder due")
 	}
 }
 

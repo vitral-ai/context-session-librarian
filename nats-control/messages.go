@@ -408,17 +408,7 @@ func (s *Service) mentionPair(ctx context.Context, record messageRecord) error {
 			return err
 		}
 	}
-	key = "lastsent." + env.From + "." + env.To
-	lastSent, revision, err := readState[time.Time](ctx, s.state, key)
-	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
-		return err
-	}
-	if record.AcceptedAt.After(lastSent) {
-		_, err = s.writeExpiring(ctx, key, record.AcceptedAt, revision, pairIdleLimit)
-	} else {
-		err = nil
-	}
-	return err
+	return nil
 }
 
 func (s *Service) publish(ctx context.Context, envelope Envelope) (uint64, error) {
@@ -456,11 +446,15 @@ func (s *Service) finishPublication(ctx context.Context, record messageRecord, r
 	if err := s.markNewWork(ctx, record.Envelope); err != nil {
 		return err
 	}
-	if err := s.markReplyReceived(ctx, record.Envelope); err != nil {
-		return err
+	items := record.Envelope.Items
+	if record.Envelope.Kind == "message" || record.Envelope.Kind == "reply" {
+		items = []Envelope{record.Envelope}
 	}
-	for _, item := range record.Envelope.Items {
+	for _, item := range items {
 		if err := s.markReplyReceived(ctx, item); err != nil {
+			return err
+		}
+		if err := s.copyReviewSummary(ctx, item); err != nil {
 			return err
 		}
 	}
