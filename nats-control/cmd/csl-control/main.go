@@ -51,6 +51,7 @@ func run() (string, error) {
 	pairPeerDomain := flag.String("pair-peer-domain", "", "JetStream domain of the opposite broker")
 	pairPeerCreds := flag.String("pair-peer-credentials", "", "read-only pair-state peer credential")
 	pairPeerInbox := flag.String("pair-peer-inbox-prefix", "", "scoped peer reply prefix")
+	provisionCreds := flag.String("provision-credentials", "", "scoped machine provisioning RPC credential")
 	flag.Parse()
 	if *broker == "" || *creds == "" || *signerFile == "" {
 		return *tenant, errors.New("nats, credentials and signer-file are required")
@@ -85,6 +86,23 @@ func run() (string, error) {
 	}
 	defer conn.Close()
 	config := control.Config{Tenant: *tenant, Account: *account, Signer: signer, Upgrade: *upgrade, EraseTenant: *erase}
+	if *provisionCreds != "" {
+		if err := verifyCredentialAccount(*provisionCreds, *account); err != nil {
+			return *tenant, err
+		}
+		provisionOpts := []nats.Option{nats.Name("csl-control-provision"), nats.UserCredentials(*provisionCreds),
+			nats.CustomInboxPrefix("_INBOX.csl." + *tenant + ".csl-control.provision"), nats.Timeout(5 * time.Second),
+			nats.IgnoreDiscoveredServers()}
+		if *ca != "" {
+			provisionOpts = append(provisionOpts, nats.RootCAs(*ca))
+		}
+		provision, err := nats.Connect(*broker, provisionOpts...)
+		if err != nil {
+			return *tenant, errors.New("unable to configure the machine provisioning connection")
+		}
+		defer provision.Close()
+		config.ProvisionConn = provision
+	}
 	if *pairPeerBroker != "" || *pairPeerDomain != "" || *pairPeerCreds != "" || *pairPeerInbox != "" {
 		config.Domains = strings.Split(*domains, ",")
 		if *pairPeerBroker == "" || *pairPeerDomain == "" || *pairPeerCreds == "" ||

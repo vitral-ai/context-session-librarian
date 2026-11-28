@@ -501,7 +501,10 @@ func historyMatches(env Envelope, caller, peer, id string) bool {
 }
 
 func (s *Service) receipt(ctx context.Context, caller string, body []byte) (any, error) {
-	var request sendResult
+	var request struct {
+		sendResult
+		Proof string `json:"proof,omitempty"`
+	}
 	if err := decode(body, &request); err != nil {
 		return nil, err
 	}
@@ -528,6 +531,9 @@ func (s *Service) receipt(ctx context.Context, caller string, body []byte) (any,
 	if entry.Sequence == 0 {
 		return nil, forbidden("message has not reached the inbox")
 	}
+	if entry.OnboardKey != "" && request.State == "acked" && !verifyEnrollmentACK(entry, request.Proof) {
+		return nil, forbidden("onboarding ACK requires proof from the installed credential")
+	}
 	state, revision, err := readState[messageState](ctx, s.state, "msg."+request.ID)
 	if err != nil {
 		return nil, err
@@ -538,7 +544,7 @@ func (s *Service) receipt(ctx context.Context, caller string, body []byte) (any,
 	now := s.clock().UTC()
 	ttl := max(time.Second, entry.AcceptedAt.Add(messageAge).Sub(now))
 	_, err = s.writeExpiring(ctx, "msg."+request.ID, messageState{request.State, now}, revision, ttl)
-	return request, err
+	return request.sendResult, err
 }
 
 type tenantPolicy struct {
