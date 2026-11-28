@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.12
+
+Accept the stable Registry device returned by managed pool enrollment while
+keeping rotating credential sessions and signed assignment checks. Launch
+observation uses the same validated device binding. Pool restarts can retain
+one recording when paired with compatible issuer and Registry authority fences.
+
 ## 0.5.11
 
 Recover a retained Connect enrollment through a fixed same-installation personal
