@@ -31,6 +31,7 @@ MAX_BODY = 48 * 1024
 MAX_DIGEST = 512 * 1024
 CLAUDE_PENDING_LIMIT = 32
 CLAUDE_PROGRESS_INTERVAL = 60
+CLAUDE_WAKE_TIMEOUT = 60
 MESSAGE_KINDS = ('message', 'reply', 'ci', 'system', 'reminder')
 STREAM = 'CSL_MSG'
 JS_CONSUMER_NOT_FOUND = 10014
@@ -196,6 +197,11 @@ def delivery_fingerprint(envelope):
     return raw_fingerprint(semantic)
 
 
+def claude_wake_clock():
+    boot = Path('/proc/sys/kernel/random/boot_id').read_text(encoding='ascii').strip()
+    return boot, time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
 class ClaudeInbox:
     def __init__(self, store, tenant, agent, session):
         self.store = store
@@ -214,12 +220,20 @@ class ClaudeInbox:
             db.execute('''CREATE TABLE IF NOT EXISTS nats_claude_turns (
                 tenant TEXT NOT NULL, agent TEXT NOT NULL, session TEXT NOT NULL,
                 running INTEGER NOT NULL DEFAULT 0, wake_pending INTEGER NOT NULL DEFAULT 0,
-                wake_incarnation TEXT,
+                wake_incarnation TEXT, wake_sent_at REAL NOT NULL DEFAULT 0, wake_boot TEXT,
                 PRIMARY KEY (tenant,agent,session))''')
-            db.execute('''INSERT OR IGNORE INTO nats_claude_turns(tenant,agent,session,wake_pending)
+            columns = {row['name'] for row in db.execute('PRAGMA table_info(nats_claude_turns)')}
+            boot, now = claude_wake_clock()
+            if 'wake_sent_at' not in columns:
+                db.execute('ALTER TABLE nats_claude_turns ADD COLUMN wake_sent_at REAL NOT NULL DEFAULT 0')
+            if 'wake_boot' not in columns:
+                db.execute('ALTER TABLE nats_claude_turns ADD COLUMN wake_boot TEXT')
+                db.execute('''UPDATE nats_claude_turns SET wake_sent_at=?,wake_boot=?
+                    WHERE wake_pending=1''', (now, boot))
+            db.execute('''INSERT OR IGNORE INTO nats_claude_turns(tenant,agent,session,wake_pending,wake_sent_at,wake_boot)
                 VALUES (?,?,?,EXISTS(SELECT 1 FROM nats_claude_inbox
-                    WHERE tenant=? AND agent=? AND session=? AND surfaced=0 AND woke!=0))''',
-                       (*self.route, *self.route))
+                    WHERE tenant=? AND agent=? AND session=? AND surfaced=0 AND woke!=0),?,?)''',
+                       (*self.route, *self.route, now, boot))
             db.execute('''CREATE TABLE IF NOT EXISTS nats_claude_digests (
                 tenant TEXT NOT NULL, agent TEXT NOT NULL, session TEXT NOT NULL,
                 id TEXT NOT NULL, fingerprint TEXT NOT NULL,
@@ -270,21 +284,32 @@ class ClaudeInbox:
         from csl_bridge_claude_notify import wake, wake_incarnation
         with self.store.transaction() as db:
             self.require_session(db)
-            turn = db.execute('''SELECT running,wake_pending,wake_incarnation FROM nats_claude_turns
+            turn = db.execute('''SELECT running,wake_pending,wake_incarnation,wake_sent_at,wake_boot
+                FROM nats_claude_turns
                 WHERE tenant=? AND agent=? AND session=?''', self.route).fetchone()
             if turn['running']:
                 return
             waiting = db.execute('''SELECT 1 FROM nats_claude_inbox
                 WHERE tenant=? AND agent=? AND session=? AND surfaced=0 LIMIT 1''', self.route).fetchone()
-            if waiting:
-                if turn['wake_pending'] and (turn['wake_incarnation'] is None or
-                        turn['wake_incarnation'] == wake_incarnation(self.route[2], claude_config)):
-                    return
-                incarnation = wake(self.route[2], claude_config)
-                db.execute('''UPDATE nats_claude_inbox SET wake_sent=1
-                    WHERE tenant=? AND agent=? AND session=? AND surfaced=0''', self.route)
-                db.execute('''UPDATE nats_claude_turns SET wake_pending=1,wake_incarnation=?
-                    WHERE tenant=? AND agent=? AND session=?''', (incarnation, *self.route))
+            boot, now = claude_wake_clock()
+            fresh = (turn['wake_pending'] and turn['wake_boot'] == boot
+                     and 0 <= now - turn['wake_sent_at'] < CLAUDE_WAKE_TIMEOUT)
+            if fresh and (not waiting or turn['wake_incarnation'] is None or
+                          turn['wake_incarnation'] == wake_incarnation(self.route[2], claude_config)):
+                return
+            if not waiting:
+                if turn['wake_pending']:
+                    db.execute('''UPDATE nats_claude_turns SET wake_pending=0
+                        WHERE tenant=? AND agent=? AND session=?''', self.route)
+                return
+            # A successful native socket write may never reach UserPromptSubmit.
+            # Keep the current attempt through adapter restarts, then retry only
+            # while idle and while there is still unsurfaced mail.
+            incarnation = wake(self.route[2], claude_config)
+            db.execute('''UPDATE nats_claude_inbox SET wake_sent=1
+                WHERE tenant=? AND agent=? AND session=? AND surfaced=0''', self.route)
+            db.execute('''UPDATE nats_claude_turns SET wake_pending=1,wake_incarnation=?,wake_sent_at=?,wake_boot=?
+                WHERE tenant=? AND agent=? AND session=?''', (incarnation, now, boot, *self.route))
 
     def woken_ids(self, envelope):
         members = envelope['items'] if envelope['kind'] == 'digest' else [envelope]
