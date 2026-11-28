@@ -25,12 +25,19 @@ def frame_message(source, task, session, text):
     return message_header(source, task, session) + body
 
 
-DEFAULT_CONFIG = Path.home() / '.config/csl/agents.json'
-SENDER_ROUTES = DEFAULT_CONFIG.with_name('sender-routes.json')
+SENDER_ROUTES = Path.home() / '.config/csl/sender-routes.json'
 
 
-def config(path=DEFAULT_CONFIG):
+def hub_config_path():
+    value = os.environ.get('CSL_HUB_CONFIG')
+    return Path(value).expanduser() if value else None
+
+
+def config(path=None):
     from csl_bridge_claude_notify import owned_json
+    path = path or hub_config_path()
+    if path is None:
+        raise FileNotFoundError('Legacy Hub requires an explicit configuration')
     value = owned_json(Path(path).expanduser())
     if not value['url'].startswith('https://'):
         raise BridgeError('Hub requires HTTPS')
@@ -206,6 +213,15 @@ def incoming_parent(matches, source, target):
     return sender, identifier(reply)
 
 
+def visible_parent(matches, source, target):
+    if len(matches) != 1:
+        raise BridgeError('Reply needs one matching message. Use a longer prefix, full ID, or original transport pin.')
+    reply, sender, recipient = next(iter(matches))
+    if source not in (sender, recipient):
+        raise BridgeError('Reply parent is not visible to the sender')
+    return target or (recipient if source == sender else sender), identifier(reply)
+
+
 def reply_route(nats_config, source, selector, target, hub_ledger):
     try:
         hub = config()
@@ -222,8 +238,11 @@ def reply_route(nats_config, source, selector, target, hub_ledger):
     if hub is not None and not matches and hub_ledger:
         # Explicit Hub-only replies still work after retained history is evicted.
         return target, selector, 'hub'
-    sender, parent = incoming_parent(matches, source, target)
-    return sender, parent, 'hub' if hub_rows else 'nats'
+    if hub_rows:
+        sender, parent = incoming_parent(matches, source, target)
+        return sender, parent, 'hub'
+    sender, parent = visible_parent(matches, source, target)
+    return sender, parent, 'nats'
 
 
 def sender_routes():
@@ -362,6 +381,7 @@ def select_sender_route(args):
     elif args.is_reply:
         args.message_id, args.in_reply_to = None, args.message_id
     print(f'transport={transport}', file=sys.stderr)
+    return True
 
 
 def resolve_pinned_nats_reply(args):
@@ -370,12 +390,14 @@ def resolve_pinned_nats_reply(args):
         source = args.source or os.environ.get('CSL_AGENT')
         rows = nats_reply_history(args.nats_config, source, selector)
         matches = {(row['id'], row['from'], row['to']) for row in rows}
-        args.to, selector = incoming_parent(matches, source, args.to)
+        args.to, selector = visible_parent(matches, source, args.to)
     args.message_id, args.in_reply_to = selector, None
 
 
 def _execute(args):
     hub_config = getattr(args, 'hub_config', None)
+    if args.hub_action == 'list':
+        args.hub_action = 'status'
     nats_tool = ((args.hub_action == 'status' and getattr(args, 'owner', None) is None)
                  or args.hub_action in ('versions', 'close', 'complete', 'put', 'fetch', 'pairs', 'latest', 'watch'))
     dual_tool = args.hub_action in ('history', 'allow', 'deny')
@@ -404,18 +426,26 @@ def _execute(args):
         if args.nats_config is None and hub_config is None:
             if args.id:
                 raise BridgeError('Use --id with the original --nats-config or --hub-config path printed for the send')
-            select_sender_route(args)
+            if not select_sender_route(args) and hub_config_path() is None:
+                if env_config := os.environ.get('CSL_NATS_CONFIG'):
+                    args.nats_config = Path(env_config)
+                    args.source = nats_source(args.source, args.nats_config)
+                    if args.is_reply:
+                        resolve_pinned_nats_reply(args)
         flag = '--nats-config' if args.nats_config is not None else '--hub-config'
-        path = (args.nats_config or hub_config or DEFAULT_CONFIG).expanduser().absolute()
+        path = args.nats_config or hub_config or hub_config_path()
+        if path is None:
+            raise BridgeError('No NATS enrollment for this sender; use --from or --nats-config')
+        path = path.expanduser().absolute()
         print('retry_pin=' + shlex.join((flag, str(path))), file=sys.stderr)
     if getattr(args, 'nats_config', None):
         from csl_nats import send_command
         return send_command(args)
-    if getattr(args, 'urgent', False) or getattr(args, 'reason', None):
+    if getattr(args, 'urgent', False) or getattr(args, 'now', False) or getattr(args, 'reason', None):
         raise BridgeError('Urgency options require --nats-config')
     if getattr(args, 'attach', []):
         raise BridgeError('Attachments require --nats-config')
-    settings = config(hub_config or DEFAULT_CONFIG)
+    settings = config(hub_config)
     request = {'action': args.hub_action}
     if args.hub_action == 'register':
         request.update({key: getattr(args, key) for key in ('name', 'session', 'cli', 'machine')})
@@ -456,6 +486,8 @@ def _execute(args):
         if reply:
             print('retry_reply=' + shlex.join(('--in-reply-to', reply, '--to', target)), file=sys.stderr)
     elif args.hub_action == 'history':
+        if not (args.message_id or args.partner):
+            raise BridgeError('History requires --with, --id or NATS --since')
         source = args.source or os.environ.get('CSL_AGENT') or settings.get('agent')
         if not source:
             raise BridgeError('Set CSL_AGENT or use --from to identify your history endpoint')
@@ -492,7 +524,6 @@ def add_commands(subparsers, _):
         command.add_argument('name')
         if action == 'show':
             command.add_argument('--owner')
-    sub.add_parser('list').add_argument('--owner')
     sub.add_parser('permissions')
     for action in ('allow', 'deny'):
         pair = sub.add_parser(action)
@@ -503,7 +534,9 @@ def add_commands(subparsers, _):
     pairs = sub.add_parser('pairs', help='List pairs you manage.')
     add_options(pairs)
     pairs.add_argument('--pending', action='store_true')
-    add_options(sub.add_parser('latest', help='Show the latest message per counterpart.'))
+    latest = sub.add_parser('latest', help='Show the latest message for one or all counterparts.')
+    add_options(latest)
+    latest.add_argument('name', nargs='?', help='Show only this counterpart.')
     watch = sub.add_parser('watch', help='Create, list or cancel one-shot promise reminders.')
     add_options(watch)
     mode = watch.add_mutually_exclusive_group(required=True)
@@ -524,16 +557,18 @@ def add_commands(subparsers, _):
         route.add_argument('--hub-config', type=Path)
         route.add_argument('--nats-config', type=Path)
         send.add_argument('--attach', action='append', default=[], metavar='FILE_ID')
-        if action == 'send':
-            send.add_argument('--urgent', action='store_true')
-            send.add_argument('--reason', choices=('blocked', 'needs_approval', 'security', 'operation_failed'))
+        urgency = send.add_mutually_exclusive_group()
+        urgency.add_argument('--urgent', action='store_true')
+        urgency.add_argument('--now', action='store_true', help='Deliver immediately without claiming urgency.')
+        send.add_argument('--reason', choices=('blocked', 'needs_approval', 'security', 'operation_failed'))
+        send.add_argument('--again', action='store_true', help='Send a fresh message even if the body was sent in the last minute.')
         if action == 'reply':
             send.add_argument('message_id', nargs='?',
                               help='Full message UUID or a unique prefix of 8+ characters.')
             send.add_argument('--in-reply-to')
         send.set_defaults(func=execute, hub_action='send', is_reply=action == 'reply')
     history = sub.add_parser('history', help='Read your retained pair history (CSL_AGENT identifies you).')
-    selection = history.add_mutually_exclusive_group(required=True)
+    selection = history.add_mutually_exclusive_group()
     selection.add_argument('--with', dest='partner')
     selection.add_argument('--id', dest='message_id')
     add_options(history)
@@ -543,7 +578,7 @@ def add_commands(subparsers, _):
     subparsers.add_parser('history', parents=[history], add_help=False,
                           help='Read retained agent message history.').set_defaults(func=execute, hub_action='history')
     for action in ('status', 'versions', 'close', 'complete'):
-        control = sub.add_parser(action)
+        control = sub.add_parser(action, aliases=['list'] if action == 'status' else [])
         add_options(control)
         if action == 'status':
             control.add_argument('--owner', help='Filter current Hub agents by coordinator.')

@@ -496,6 +496,34 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.rows('SELECT state,broker FROM nats_outbox WHERE id=?', (self.id,)),
                          [{'state': 'pending_pair', 'broker': 'primary'}])
 
+    def test_send_now_duplicate_and_again_through_cli(self):
+        settings = {'tenant': 'vi', 'connector_home': self.home, 'agents': {'alice': {'session': self.thread}}}
+
+        async def confirm(envelope, **kwargs):
+            self.assertEqual(envelope['urgency'], 'now')
+            self.assertNotIn('reason', envelope)
+            return {'id': envelope['id'], 'state': 'queued'}
+
+        self.client.send = AsyncMock(side_effect=confirm)
+        self.client.request = AsyncMock(return_value={'ids': [], 'count': 0})
+        self.connection.close = AsyncMock()
+        argv = ['send', '--from', 'alice', '--to', 'bob', '--text', 'same body',
+                '--nats-config', str(self.config_path), '--now']
+        with (patch('csl_nats.config', return_value=settings),
+              patch.object(Client, 'connect_active', new=AsyncMock(return_value=self.client)),
+              patch('sys.stdout', new_callable=io.StringIO) as stdout,
+              patch('sys.stderr', new_callable=io.StringIO)):
+            self.assertEqual(main(argv), 0)
+            receipt = json.loads(stdout.getvalue())
+            self.assertEqual(receipt['urgency'], 'now')
+            with self.assertRaisesRegex(SystemExit, f"--again.*--id {receipt['id']}"):
+                main(argv)
+            self.client.send.assert_awaited_once()
+            self.assertEqual(main([*argv, '--again']), 0)
+            self.assertEqual(main([*argv, '--id', receipt['id']]), 0)
+        self.assertEqual(self.client.send.await_count, 3)
+        self.assertEqual(len(self.store.rows('SELECT id FROM nats_outbox')), 2)
+
     async def test_failed_control_receipt_retries_without_second_handoff(self):
         self.client.receipt = AsyncMock(side_effect=TimeoutError)
         with self.assertRaises(TimeoutError):

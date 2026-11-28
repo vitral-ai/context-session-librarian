@@ -95,7 +95,8 @@ class OwnerTests(unittest.TestCase):
                 csl_agents._execute(args)
             self.assertEqual(call.call_args.args[1]['owner'], 'claude')
         args = parser.parse_args(['agents', 'status'])
-        with patch('csl_nats_tools.command', return_value={}) as command:
+        with patch.object(csl_agents, 'sender_routes', return_value=None), \
+             patch('csl_nats_tools.command', return_value={}) as command:
             csl_agents._execute(args)
         command.assert_called_once_with(args)
 
