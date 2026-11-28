@@ -20,6 +20,7 @@ from csl_nats_renewal import JWT_START, SEED_START, claims
 
 HOOK_EVENTS = ('SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop')
 PROVISION_WAIT = 8
+SUBSCRIBE_RETRY_DELAY = 2
 LOG = logging.getLogger(__name__)
 APPLY_ERRORS = (BridgeError, OSError, ValueError, KeyError, TypeError, sqlite3.Error,
                 RuntimeRejected, RuntimeUnavailable)
@@ -320,45 +321,51 @@ async def provision_loop(machine_adapter, settings):
     subject = f'{root}.adapter.{machine_adapter.label}.provision'
     reply_prefix = f'_INBOX.{root}.csl-control.provision.'
     tls = ssl.create_default_context(cafile=str(Path(settings['cafile']).expanduser()))
-    writer = asyncio.Lock()
+    active_request = None
 
     async def receive(message):
+        nonlocal active_request
         if (message.subject != subject or not message.reply.startswith(reply_prefix)
                 or not re.fullmatch(r'[A-Za-z0-9._-]+', message.reply) or len(message.data) > 16384):
             return
-        if writer.locked():
+        if active_request is not None and not active_request.done():
             await message.respond(encode({'state': 'failed', 'step': 'machine_busy'}).encode())
             return
-        async with writer:
-            request = asyncio.create_task(asyncio.to_thread(machine_adapter.apply, message.data))
-            try:
-                result = await asyncio.wait_for(asyncio.shield(request), timeout=13)
-            except TimeoutError:
-                result = {'state': 'failed', 'step': 'provisioning_unconfirmed'}
-            try:
-                await message.respond(encode(result).encode())
-            finally:
-                # Keep one writer per machine, including requests whose reply window expired.
-                await request
+        request = asyncio.create_task(asyncio.to_thread(machine_adapter.apply, message.data))
+        # A subscription callback may be cancelled while its local writer still runs.
+        active_request = request
+        try:
+            result = await asyncio.wait_for(asyncio.shield(request), timeout=13)
+        except TimeoutError:
+            result = {'state': 'failed', 'step': 'provisioning_unconfirmed'}
+        await message.respond(encode(result).encode())
 
     async def subscribe(server):
-        # East and North are independent brokers. An endpoint that only subscribes
-        # to the standby will miss requests from the active controller.
         from nats.errors import Error
-        connection = None
-        try:
-            connection = await nats.connect(
-                servers=[server], tls=tls, user_credentials=str(machine_adapter.credentials), connect_timeout=3,
-                max_reconnect_attempts=-1, error_cb=report_nats_error,
-            )
-            await connection.subscribe(subject, cb=receive)
-            await connection.flush(timeout=3)
-            await asyncio.Future()
-        except (Error, OSError) as error:
-            LOG.warning('NATS machine provisioning subscription unavailable (%s)', type(error).__name__)
-        finally:
-            if connection:
-                await close_best_effort(connection)
+
+        # East and North are independent brokers. Keep one subscription to each,
+        # even if the other broker needs to reconnect or rebuild its subscription.
+        while not machine_adapter.connector.stop.is_set():
+            connection = None
+            closed = asyncio.Event()
+
+            async def mark_closed():
+                closed.set()
+
+            try:
+                connection = await nats.connect(
+                    servers=[server], tls=tls, user_credentials=str(machine_adapter.credentials), connect_timeout=3,
+                    max_reconnect_attempts=2, error_cb=report_nats_error, closed_cb=mark_closed,
+                )
+                await connection.subscribe(subject, cb=receive)
+                await connection.flush(timeout=3)
+                await closed.wait()
+            except (Error, OSError) as error:
+                LOG.warning('NATS machine provisioning subscription unavailable (%s)', type(error).__name__)
+            finally:
+                if connection:
+                    await close_best_effort(connection)
+            await asyncio.sleep(SUBSCRIBE_RETRY_DELAY)
 
     subscriptions = [asyncio.create_task(subscribe(server)) for server in dict.fromkeys(settings['servers'])]
     try:
@@ -367,3 +374,5 @@ async def provision_loop(machine_adapter, settings):
         for subscription in subscriptions:
             subscription.cancel()
         await asyncio.gather(*subscriptions, return_exceptions=True)
+        if active_request is not None:
+            await asyncio.gather(active_request, return_exceptions=True)

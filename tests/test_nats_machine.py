@@ -141,45 +141,83 @@ class MachineTests(unittest.TestCase):
         self.assertFalse(self.connector.stop.is_set())
         connection.close.assert_awaited_once()
 
-    def test_provision_subscribes_to_both_independent_brokers(self):
+    def test_provision_broker_reconnect_and_callback_cancellation_preserve_one_writer(self):
         self.connector.stop = Event()
         subject = 'csl.vi.adapter.threadripper.provision'
+        entered, release = Event(), Event()
+
+        def apply(body):
+            entered.set()
+            if not release.wait(2):
+                raise RuntimeError('fixture was not released')
+            return {'state': 'ready', 'step': 'offboarded'}
+
+        self.machine.apply = Mock(side_effect=apply)
 
         async def fixture():
-            callbacks = {}
-            connections = {}
+            callbacks, closed, connections = {}, {}, {}
+            first_east_retry, both_ready, terminal_east_retry = asyncio.Event(), asyncio.Event(), asyncio.Event()
+            servers = ['tls://east:4222', 'tls://north:4222']
+            east, north = servers
 
-            async def connect(*, servers, **kwargs):
+            async def connect(*, servers, closed_cb, **kwargs):
                 server, = servers
+                attempts = connections.setdefault(server, [])
+                first_east_attempt = server == east and not attempts
+
                 async def subscribe(subscription, cb):
                     self.assertEqual(subscription, subject)
                     callbacks[server] = cb
-                    if len(callbacks) == 2:
-                        subscribed.set()
-                connection = SimpleNamespace(subscribe=subscribe, flush=AsyncMock(), close=AsyncMock())
-                connections[server] = connection
+
+                async def flush(**kwargs):
+                    if first_east_attempt:
+                        raise ConnectionError('first flush failed')
+                    if server == east:
+                        first_east_retry.set()
+                        if len(attempts) >= 3:
+                            terminal_east_retry.set()
+                    if first_east_retry.is_set() and north in callbacks:
+                        both_ready.set()
+
+                closed[server] = closed_cb
+                connection = SimpleNamespace(subscribe=subscribe, flush=flush, close=AsyncMock())
+                attempts.append(connection)
                 return connection
 
-            subscribed = asyncio.Event()
-            servers = ['tls://east:4222', 'tls://north:4222']
             settings = {'tenant': 'vi', 'cafile': '/fixture/ca', 'servers': servers}
+
+            def message():
+                return SimpleNamespace(subject=subject, reply='_INBOX.csl.vi.csl-control.provision.fixture',
+                                       data=b'{"action":"offboard","cli":"codex","name":"worker"}',
+                                       respond=AsyncMock())
+
             with (patch.dict(sys.modules, {'nats': SimpleNamespace(connect=connect),
                                           'nats.errors': SimpleNamespace(Error=ConnectionError)}),
-                  patch('csl_nats_machine.ssl.create_default_context')):
+                  patch('csl_nats_machine.ssl.create_default_context'),
+                  patch('csl_nats_machine.SUBSCRIBE_RETRY_DELAY', 0),
+                  self.assertLogs('csl_nats_machine', level='WARNING')):
                 task = asyncio.create_task(provision_loop(self.machine, settings))
                 try:
-                    await asyncio.wait_for(subscribed.wait(), timeout=1)
-                    message = SimpleNamespace(subject=subject, reply='_INBOX.csl.vi.csl-control.provision.fixture',
-                                              data=b'{"action":"offboard","cli":"codex","name":"worker"}',
-                                              respond=AsyncMock())
-                    await callbacks[servers[0]](message)
-                    message.respond.assert_awaited_once()
-                    self.assertEqual(set(callbacks), set(servers))
+                    await asyncio.wait_for(both_ready.wait(), timeout=1)
+                    original = asyncio.create_task(callbacks[east](message()))
+                    self.assertTrue(await asyncio.to_thread(entered.wait, 1))
+                    original.cancel()
+                    await asyncio.gather(original, return_exceptions=True)
+                    reply = message()
+                    await callbacks[north](reply)
+                    result = json.loads(reply.respond.await_args.args[0])
+                    self.assertEqual(result, {'state': 'failed', 'step': 'machine_busy'})
+                    self.machine.apply.assert_called_once()
+                    release.set()
+                    await closed[east]()
+                    await asyncio.wait_for(terminal_east_retry.wait(), timeout=1)
                 finally:
+                    release.set()
                     self.connector.stop.set()
                     await asyncio.wait_for(task, timeout=1)
-                for connection in connections.values():
-                    connection.close.assert_awaited_once()
+                for attempts in connections.values():
+                    for connection in attempts:
+                        connection.close.assert_awaited_once()
 
         asyncio.run(fixture())
 
