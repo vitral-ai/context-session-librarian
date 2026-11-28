@@ -3,6 +3,7 @@ package control
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -87,29 +88,37 @@ func (s *Service) setCoordinators(ctx context.Context, name string, coordinators
 	return record, writeState(ctx, s.state, "agent."+name, record, rev)
 }
 
-func (s *Service) managesEndpoint(ctx context.Context, caller, endpoint string) (bool, error) {
+type pairEndpoint struct {
+	Agent
+	managed bool
+}
+
+func (s *Service) pairEndpoint(ctx context.Context, caller, endpoint string) (pairEndpoint, error) {
 	agent, _, err := readState[Agent](ctx, s.state, "agent."+endpoint)
 	if errors.Is(err, jetstream.ErrKeyNotFound) {
-		return false, nil
+		return pairEndpoint{}, nil
 	}
 	if err != nil {
-		return false, err
+		return pairEndpoint{}, err
 	}
 	active, err := s.deliveryAgent(ctx, endpoint)
 	if err != nil || !active {
-		return false, err
+		return pairEndpoint{}, err
 	}
-	return caller == "owner" || caller == endpoint || slices.Contains(agent.Coordinators, caller), nil
+	return pairEndpoint{agent, caller == "owner" || caller == endpoint || slices.Contains(agent.Coordinators, caller)}, nil
+}
+
+func pairInScope(a, b pairEndpoint) bool {
+	return a.Role != "" && b.Role != "" && (a.managed || b.managed)
 }
 
 func (s *Service) managesPair(ctx context.Context, caller, a, b string) (bool, error) {
-	for _, endpoint := range []string{a, b} {
-		ok, err := s.managesEndpoint(ctx, caller, endpoint)
-		if !ok || err != nil {
-			return false, err
-		}
+	left, err := s.pairEndpoint(ctx, caller, a)
+	if err != nil {
+		return false, err
 	}
-	return true, nil
+	right, err := s.pairEndpoint(ctx, caller, b)
+	return pairInScope(left, right), err
 }
 
 func (s *Service) pairs(ctx context.Context, caller, role string, request pairRequest) (response any, err error) {
@@ -130,11 +139,15 @@ func (s *Service) pairs(ctx context.Context, caller, role string, request pairRe
 		!isRegisteredName(request.A) || !isRegisteredName(request.B) || request.A == request.B {
 		return nil, invalid("allow or deny requires two distinct agents")
 	}
-	managed, err := s.managesPair(ctx, caller, request.A, request.B)
+	left, err := s.pairEndpoint(ctx, caller, request.A)
 	if err != nil {
 		return nil, err
 	}
-	if !managed {
+	right, err := s.pairEndpoint(ctx, caller, request.B)
+	if err != nil {
+		return nil, err
+	}
+	if !pairInScope(left, right) {
 		return nil, forbidden("the pair is outside the caller's coordinator scope")
 	}
 	if s.config.VerifyPairs == nil {
@@ -201,7 +214,41 @@ func (s *Service) pairs(ctx context.Context, caller, role string, request pairRe
 	if err := s.advanceHeldPairs(ctx, entries, now, request.A, request.B); err != nil {
 		return nil, err
 	}
+	if left.managed != right.managed {
+		other, endpoint := right, request.B
+		if right.managed {
+			other, endpoint = left, request.A
+		}
+		if err := s.noticePairDecision(ctx, caller, request, endpoint, other.Agent, revisions, now); err != nil {
+			return nil, err
+		}
+	}
 	return pairApproval{request.A, request.B, allowed}, nil
+}
+
+func (s *Service) noticePairDecision(ctx context.Context, caller string, request pairRequest, endpoint string, other Agent, revisions []PairReadback, now time.Time) error {
+	recipients := other.Coordinators
+	if other.Role == "orchestrator" {
+		recipients = append(slices.Clone(recipients), endpoint)
+	}
+	body := fmt.Sprintf("%s applied %s to the pair %s ↔ %s.", caller, request.Action, request.A, request.B)
+	low, high := min(revisions[0].Revision, revisions[1].Revision), max(revisions[0].Revision, revisions[1].Revision)
+	for _, recipient := range recipients {
+		if recipient == caller {
+			continue
+		}
+		enabled, err := s.deliveryAgent(ctx, recipient)
+		if err != nil {
+			return err
+		}
+		if enabled {
+			id := stableID(fmt.Sprintf("pair-decision.%s.%s.%d.%d.%s", caller, request.Action, low, high, recipient))
+			if err := s.recordServiceMessage(ctx, serviceEnvelope(id, recipient, "system", body, now)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Service) listPairs(ctx context.Context, caller string, pendingOnly bool) (any, error) {
@@ -221,7 +268,7 @@ func (s *Service) listPairs(ctx context.Context, caller string, pendingOnly bool
 		return nil, err
 	}
 	slices.Sort(keys)
-	scope := make(map[string]bool)
+	scope := make(map[string]pairEndpoint)
 	for _, key := range keys {
 		parts := strings.Split(key, ".")
 		if len(parts) != 3 {
@@ -231,13 +278,13 @@ func (s *Service) listPairs(ctx context.Context, caller string, pendingOnly bool
 			if _, known := scope[endpoint]; known {
 				continue
 			}
-			managed, err := s.managesEndpoint(ctx, caller, endpoint)
+			entry, err := s.pairEndpoint(ctx, caller, endpoint)
 			if err != nil {
 				return nil, err
 			}
-			scope[endpoint] = managed
+			scope[endpoint] = entry
 		}
-		if !scope[parts[1]] || !scope[parts[2]] {
+		if !pairInScope(scope[parts[1]], scope[parts[2]]) {
 			continue
 		}
 		allowed, _, _, err := s.pairAllowed(ctx, parts[1], parts[2])
