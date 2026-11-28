@@ -3,6 +3,7 @@ import os
 import json
 import shlex
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 from threading import Condition, Event
@@ -95,6 +96,7 @@ class MachineTests(unittest.TestCase):
             db.execute('INSERT INTO agents VALUES (?,?)', ('healthy', healthy_thread))
         self.connector.agents['healthy'] = healthy_thread
         with (patch.dict(os.environ, {'CSL_NATS_MACHINE_CONFIG': str(self.metadata)}),
+              patch.dict(sys.modules, {'nats': SimpleNamespace()}),
               patch('csl_nats_machine.Machine.sender', side_effect=OSError),
               patch('csl_nats_machine.Receivers.start') as receiver,
               self.assertLogs('csl_nats_machine', level='WARNING')):
