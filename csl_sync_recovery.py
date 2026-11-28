@@ -1,9 +1,11 @@
 """Fixed-purpose same-installation Connect recovery. No generic HTTP surface."""
 import base64
+from contextlib import contextmanager
 from datetime import datetime
 import hashlib
 import json
 import re
+import signal
 import time
 import urllib.parse
 import uuid
@@ -16,6 +18,21 @@ from csl_sync_writer import Writer
 FIELDS = {'schema_version', 'enrollment_id', 'environment_id', 'generation', 'host_id',
           'challenge_id', 'expires_at', 'expected_account_id', 'expected_device_id',
           'receipt_base64', 'proof'}
+
+
+@contextmanager
+def consent_interrupts():
+    """Unwind private authorization-file cleanup on owner cancellation."""
+    def interrupted(signum, frame):
+        raise KeyboardInterrupt
+    previous = {}
+    try:
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            previous[signum] = signal.signal(signum, interrupted)
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
 
 
 def timestamp(value):
@@ -148,10 +165,11 @@ def recover(state, request, *, consent=False):
                     session = candidate.get('session_id')
                     if not isinstance(session, str) or not 0 < len(session) <= 512:
                         raise SyncError('invalid_token_response')
-                try:
-                    tokens.sign_in(validate=validate, **options)
-                finally:
-                    authorization.unlink(missing_ok=True)
+                with consent_interrupts():
+                    try:
+                        tokens.sign_in(validate=validate, **options)
+                    finally:
+                        authorization.unlink(missing_ok=True)
                 credentials = read_private_json(tokens.path)
                 journal = {'request_sha256': digest, 'consent_session_id': credentials['session_id']}
                 private_json(journal_path, journal, durable=True)

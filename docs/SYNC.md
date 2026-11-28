@@ -36,7 +36,7 @@ settings, registration, selection and sync checkpoints are preserved. Consent
 waits at most 180 seconds, bounded further by challenge expiry. Saved manual
 browser/callback settings are retained: during consent the private
 `PROFILE/connect-recovery-authorization.json` contains only `authorization_url`
-and is removed on exit. Use the existing protected operator handoff to open it;
+and is removed on exit, including TERM/INT cancellation during consent. Use the existing protected operator handoff to open it;
 authorization URLs are never printed to stdout or stderr.
 
 The second invocation omits `--consent`. It attests this installation and sends

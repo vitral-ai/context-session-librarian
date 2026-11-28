@@ -3,9 +3,13 @@ import base64
 from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
+import signal
+import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import unittest
 from unittest.mock import patch
@@ -129,6 +133,51 @@ class RecoveryTests(unittest.TestCase):
         with patch('csl_sync_recovery.Tokens.sign_in', autospec=True, side_effect=sign_in), patch('csl_sync_http.HTTP.request', side_effect=self.attest), self.assertRaisesRegex(SyncError, 'recovery_challenge_expired'):
             recover(self.state, self.request, consent=True)
         self.assertEqual(read_private_json(self.state.root/'credentials.json'), self.credentials)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX host forwards TERM/INT')
+    def test_consent_process_interrupt_cleans_private_url_and_preserves_credentials(self):
+        script = textwrap.dedent('''
+            import json, signal, sys
+            from unittest.mock import patch
+            from csl_sync_recovery import recover
+            from csl_sync_state import State
+            state = State(sys.argv[1])
+            request = json.loads(sys.argv[2])
+            def wait_for_owner(tokens, **options):
+                options['browser']('https://identity.example/private-consent')
+                print('ready', flush=True)
+                signal.pause()
+            try:
+                with patch('csl_sync_recovery.Tokens.sign_in', autospec=True, side_effect=wait_for_owner):
+                    recover(state, request, consent=True)
+            except KeyboardInterrupt:
+                sys.exit(130)
+            finally:
+                state.close()
+        ''')
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signal=signum):
+                child = subprocess.Popen([sys.executable, '-c', script, str(self.state.root), json.dumps(self.request)],
+                    cwd=Path(__file__).resolve().parents[1], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                try:
+                    # communicate has a deadline even if consent fails before readiness.
+                    import selectors
+                    with selectors.DefaultSelector() as ready:
+                        ready.register(child.stdout, selectors.EVENT_READ)
+                        self.assertTrue(ready.select(timeout=5), 'consent did not become ready')
+                        self.assertEqual(child.stdout.readline(), 'ready\n')
+                    authorization = self.state.root/'connect-recovery-authorization.json'
+                    self.assertTrue(authorization.exists())
+                    child.send_signal(signum)
+                    out, err = child.communicate(timeout=5)
+                    self.assertEqual(child.returncode, 130, err)
+                    self.assertEqual(out, '')
+                    self.assertFalse(authorization.exists())
+                    self.assertEqual(read_private_json(self.state.root/'credentials.json'), self.credentials)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                        child.communicate()
 
     def test_lost_response_retry_is_exact_and_never_automatic(self):
         attempts = []
