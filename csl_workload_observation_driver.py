@@ -64,7 +64,8 @@ class StoredDriver:
     def _initialize(self, source, scope, account_id, device_id, session):
         sha(source); sha(scope)
         if (type(account_id) is not str or not re.fullmatch('[0-9a-f]{24}', account_id)
-                or type(device_id) is not str or not re.fullmatch('ses_[A-Za-z0-9_-]{1,124}', device_id)): raise ValueError()
+                or type(device_id) is not str
+                or not re.fullmatch('(?:ses_[A-Za-z0-9_-]{1,124}|pooldev_[0-9a-f]{64})', device_id)): raise ValueError()
         self.run = str(uuid.uuid4())
         self.context = {'run': self.run, 'scope': scope, 'source': source, 'session': session,
                         'binding': hashlib.sha256(canonical({'account_id': account_id, 'device_id': device_id})).hexdigest()}

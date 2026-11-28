@@ -163,6 +163,31 @@ class WorkloadAuthTests(unittest.TestCase):
         self.assertEqual(self.journal()['device_id'], device)
         self.assertEqual(self.journal()['session_id'], 'ses_new-generation')
 
+    def test_observation_accepts_stable_device_only_with_validated_auth_binding(self):
+        from types import SimpleNamespace
+        from csl_sync_state import private_json
+        from csl_workload_observation_driver import StoredDriver
+        device = self.stable_pool()
+        client = self.client(); client.enroll_managed(self.assignment())
+        session = '87654321-1234-4321-8432-123456789abc'
+        driver = StoredDriver(source='1'*64, scope='2'*64, account_id=ACCOUNT,
+                              device_id=device, session=session)
+        config = SimpleNamespace(observe_session=session, origin=ORIGIN, location=LOCATION,
+                                 ca_file=None, state_root=self.root)
+        with patch('csl_workload_observation_driver.runtime_fingerprint', return_value='1'*64), \
+                patch('csl_workload_observation_driver.WorkloadTokens', return_value=client), \
+                patch('csl_workload_observation_driver.WorkloadKey'):
+            driver.authorize(config, '2'*64)
+            self.assertTrue(driver.valid)
+            journal = self.journal()
+            del journal['managed_assignment']
+            private_json(self.root/'auth/workload-auth.json', journal)
+            with self.assertRaises(SyncError): driver.authorize(config, '2'*64)
+        for invalid in ('pooldev_'+'a'*63, 'pooldev_'+'A'*64, 'arbitrary'):
+            with self.subTest(device=invalid), self.assertRaises(ValueError):
+                StoredDriver(source='1'*64, scope='2'*64, account_id=ACCOUNT,
+                             device_id=invalid, session=session)
+
     def test_stable_pool_refresh_cannot_change_credential_session(self):
         self.stable_pool()
         client = self.client(); client.enroll_managed(self.assignment())
