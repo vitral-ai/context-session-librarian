@@ -224,6 +224,10 @@ func (s *Service) history(ctx context.Context, caller string, body []byte) (any,
 			(!messageID.MatchString(request.ID) && !validMessagePrefix(request.ID)) {
 			return nil, invalid("provide one message ID or pair name")
 		}
+	} else if request.With == "" {
+		if request.Since == nil {
+			return nil, invalid("history requires a pair, message ID or since timestamp")
+		}
 	} else if _, err := pairKey(caller, request.With); err != nil {
 		return nil, invalid("invalid pair or history limit")
 	}
@@ -251,7 +255,20 @@ func (s *Service) history(ctx context.Context, caller string, body []byte) (any,
 		}
 	}
 	slices.SortFunc(matches, compareHistoryRecords)
-	matches = matches[max(0, len(matches)-retention):]
+	if request.With == "" {
+		// Keep the same retention window for each pair, then page across
+		// their combined creation order.
+		counts := make(map[string]int)
+		slices.Reverse(matches)
+		matches = slices.DeleteFunc(matches, func(row historyRecord) bool {
+			peer := historyPeer(row.Envelope, caller)
+			counts[peer]++
+			return counts[peer] > retention
+		})
+		slices.Reverse(matches)
+	} else {
+		matches = matches[max(0, len(matches)-retention):]
+	}
 	if request.Before != "" {
 		index := slices.IndexFunc(matches, func(entry historyRecord) bool {
 			return entry.ID == request.Before
@@ -307,6 +324,13 @@ func (s *Service) history(ctx context.Context, caller string, body []byte) (any,
 	}{result, retention, next}, nil
 }
 
+func historyPeer(env Envelope, caller string) string {
+	if env.From == caller {
+		return env.To
+	}
+	return env.From
+}
+
 type latestEntry struct {
 	With    string    `json:"with"`
 	ID      string    `json:"id"`
@@ -327,10 +351,7 @@ func (s *Service) latest(ctx context.Context, caller string, body []byte) (any, 
 	seen := make(map[string]bool)
 	latest := make([]latestEntry, 0)
 	for _, record := range records {
-		peer := record.From
-		if peer == caller {
-			peer = record.To
-		}
+		peer := historyPeer(record.Envelope, caller)
 		if seen[peer] {
 			continue
 		}

@@ -166,20 +166,12 @@ func (s *Service) send(ctx context.Context, caller string, body []byte) (sendRes
 		))
 	}
 	if envelope.ReplyTo != nil {
-		parent, _, err := readState[messageRecord](ctx, s.state, "message."+*envelope.ReplyTo)
-		if errors.Is(err, jetstream.ErrKeyNotFound) {
-			matches, err := s.historyRecords(ctx, caller, envelope.To, *envelope.ReplyTo)
-			if err != nil {
-				return sendResult{}, err
-			}
-			if len(matches) == 1 && matches[0].State == "delivered" {
-				parent.Envelope = matches[0].Envelope
-			}
-		} else if err != nil {
+		matches, err := s.historyRecords(ctx, caller, "", *envelope.ReplyTo)
+		if err != nil {
 			return sendResult{}, err
 		}
-		if parent.Envelope.To != caller || parent.Envelope.From != envelope.To {
-			return sendResult{}, missing("reply target does not belong to this pair")
+		if len(matches) != 1 {
+			return sendResult{}, missing("reply target is unavailable")
 		}
 	}
 	if err := s.authorizeAttachments(ctx, envelope); err != nil {
@@ -296,9 +288,9 @@ func validateSend(caller string, envelope Envelope) error {
 		return invalid("agents may send messages and replies")
 	}
 	switch envelope.Urgency {
-	case "normal":
+	case "normal", "now":
 		if envelope.Reason != "" {
-			return invalid("normal messages do not carry an urgent reason")
+			return invalid("only urgent messages carry a reason")
 		}
 	case "urgent":
 		switch envelope.Reason {
