@@ -57,6 +57,27 @@ class RenewalTests(unittest.IsolatedAsyncioTestCase):
         self.client.request.assert_not_awaited()
 
     @unittest.skipIf(nkeys is None, 'nkeys is not installed')
+    async def test_owner_connection_snapshot_accepts_non_expiring_jwt(self):
+        from collections import UserString
+        from nats.aio.client import Client as SDKClient
+
+        credential = self.replacement()
+        key = nkeys.from_seed(credential['seed'].encode('ascii'))
+        try:
+            jwt = token(name='owner', sub=key.public_key.decode('ascii'), iss='issuer')
+            self.path.write_text(f"{JWT_START}\n{jwt}\n{SEED_START}\n{credential['seed']}\n")
+            text, sign = credential_callbacks(self.path)
+            sdk = SDKClient()
+            sdk._user_credentials = UserString(text)
+            sdk._setup_nkeys_jwt_connect()
+            self.assertEqual(sdk._user_jwt_cb(), jwt.encode('ascii'))
+            self.assertEqual(sdk._signature_cb('fixture nonce'), sign('fixture nonce'))
+            with self.assertRaises(BridgeError):
+                current_claims(self.path)
+        finally:
+            key.wipe()
+
+    @unittest.skipIf(nkeys is None, 'nkeys is not installed')
     async def test_enrollment_ack_signs_the_exact_message_with_installed_key(self):
         proof_id = str(uuid.uuid4())
         credentials = self.replacement()

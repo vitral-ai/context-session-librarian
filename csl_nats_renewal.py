@@ -17,13 +17,14 @@ JWT_START = '-----BEGIN NATS USER JWT-----'
 SEED_START = '-----BEGIN USER NKEY SEED-----'
 
 
-def claims(token):
+def claims(token, *, require_expiry=True):
     try:
         if not isinstance(token, str) or not re.fullmatch(r'[\w-]+\.[\w-]+\.[\w-]+', token, re.ASCII):
             raise ValueError
         payload = token.split('.')[1]
         result = json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4)))
-        if not isinstance(result, dict) or type(result.get('exp')) is not int:
+        if (not isinstance(result, dict)
+                or (require_expiry or 'exp' in result) and type(result.get('exp')) is not int):
             raise ValueError
         return result
     except (ValueError, binascii.Error):
@@ -51,9 +52,15 @@ def credential_callbacks(path):
         if len(text) > 16384:
             raise ValueError
         lines = text.splitlines()
-        claims(lines[lines.index(JWT_START) + 1])
+        claim = claims(lines[lines.index(JWT_START) + 1], require_expiry=False)
         seed = lines[lines.index(SEED_START) + 1].encode('ascii')
-    except (IndexError, OSError, ValueError):
+        key = nkeys.from_seed(seed)
+        try:
+            if key.public_key.decode('ascii') != claim.get('sub'):
+                raise ValueError
+        finally:
+            key.wipe()
+    except Exception:
         raise BridgeError('Invalid NATS credentials file') from None
 
     def sign(nonce):
