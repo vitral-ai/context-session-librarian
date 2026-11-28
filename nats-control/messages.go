@@ -59,6 +59,7 @@ type messageRecord struct {
 	Sequence    uint64    `json:"sequence,omitempty"`
 	PublishFrom uint64    `json:"publish_from,omitempty"`
 	HeldUntil   time.Time `json:"held_until,omitzero"`
+	OnboardKey  string    `json:"onboard_key,omitempty"`
 }
 
 type messageState struct {

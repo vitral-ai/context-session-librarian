@@ -19,17 +19,18 @@ import (
 )
 
 type Config struct {
-	Tenant       string
-	Account      string
-	Signer       nkeys.KeyPair
-	Upgrade      string
-	Logger       *slog.Logger
-	Domains      []string
-	RevokeUsers  func(context.Context, []string, time.Time) error
-	CreateTenant func(context.Context, TenantRequest) (TenantInfo, error)
-	EraseTenant  string
-	MirrorProbe  func(context.Context) (map[string]uint64, error)
-	VerifyPairs  func(context.Context, []PairReadback) error
+	Tenant        string
+	Account       string
+	Signer        nkeys.KeyPair
+	Upgrade       string
+	Logger        *slog.Logger
+	Domains       []string
+	RevokeUsers   func(context.Context, []string, time.Time) error
+	CreateTenant  func(context.Context, TenantRequest) (TenantInfo, error)
+	EraseTenant   string
+	MirrorProbe   func(context.Context) (map[string]uint64, error)
+	VerifyPairs   func(context.Context, []PairReadback) error
+	ProvisionConn *nats.Conn
 }
 
 type Service struct {
@@ -47,6 +48,7 @@ type Service struct {
 	lastAccepted       time.Time
 	revocationWake     chan struct{}
 	revocationHelperMu sync.Mutex
+	enrollmentMu       sync.Mutex
 }
 
 func Open(ctx context.Context, conn *nats.Conn, config Config) (*Service, error) {
@@ -149,12 +151,26 @@ func (s *Service) handleControl(msg *nats.Msg) {
 		return
 	}
 	timeout := 10 * time.Second
-	if caller == "owner" && verb == "admin" && s.config.EraseTenant == s.config.Tenant {
+	if caller == "owner" && verb == "admin" {
 		var request struct {
 			Action string `json:"action"`
 		}
-		if json.Unmarshal(msg.Data, &request) == nil && request.Action == "erase-tenant" {
-			timeout = 2 * time.Minute
+		if json.Unmarshal(msg.Data, &request) == nil {
+			if request.Action == "onboard" || request.Action == "offboard" {
+				// Delivery receipts must keep flowing while an owner enrollment waits.
+				go func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
+					defer cancel()
+					result, err := s.enrollment(ctx, msg.Data)
+					s.config.Logger.Info("control enrollment", "tenant", s.config.Tenant,
+						"action", request.Action, "state", result.State, "step", result.Step)
+					s.respond(msg, request.Action, result, err)
+				}()
+				return
+			}
+			if request.Action == "erase-tenant" && s.config.EraseTenant == s.config.Tenant {
+				timeout = 2 * time.Minute
+			}
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -218,6 +234,8 @@ func (s *Service) control(ctx context.Context, caller, verb string, body []byte)
 	switch verb {
 	case "history":
 		return s.history(ctx, caller, body)
+	case "onboard":
+		return s.requestEnrollment(ctx, caller, agent, body)
 	case "pairs":
 		var request pairRequest
 		if err := decode(body, &request); err != nil {

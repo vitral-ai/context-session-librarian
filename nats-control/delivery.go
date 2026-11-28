@@ -513,7 +513,10 @@ func historyMatches(env Envelope, caller, peer, id string) bool {
 }
 
 func (s *Service) receipt(ctx context.Context, caller string, body []byte) (any, error) {
-	var request sendResult
+	var request struct {
+		sendResult
+		Proof string `json:"proof,omitempty"`
+	}
 	if err := decode(body, &request); err != nil {
 		return nil, err
 	}
@@ -539,6 +542,9 @@ func (s *Service) receipt(ctx context.Context, caller string, body []byte) (any,
 	}
 	if entry.Sequence == 0 {
 		return nil, forbidden("message has not reached the inbox")
+	}
+	if entry.OnboardKey != "" && request.State == "acked" && !verifyEnrollmentACK(entry, request.Proof) {
+		return nil, forbidden("onboarding ACK requires proof from the installed credential")
 	}
 	return s.recordMessageProgress(ctx, entry, request.State, s.clock().UTC())
 }
