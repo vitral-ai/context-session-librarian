@@ -15,12 +15,13 @@ from unittest.mock import AsyncMock, Mock, patch
 import uuid
 
 from csl_agents import deliver as deliver_hub
+from csl_bridge_engine import Connector
 from csl_bridge_hooks import surface_nats
 from csl_bridge_store import BridgeError, Store, encode, neutralize_headers
 from csl_ci_notice import notice_request
 from codex_sessions import build_parser, main
 from csl_nats import (MAX_DIGEST, NATIVE_PEER, ClaudeInbox, Client, ControlRejected, Ledger, agent_name, body_text, deliver_codex,
-                      close_best_effort, delivery_fingerprint, delivery_parts, post_saved, print_unread, raw_fingerprint, receive_one, recover_acks, remember_send,
+                      close_best_effort, codex_woken_ids, delivery_fingerprint, delivery_parts, post_saved, print_unread, raw_fingerprint, receive_one, recover_acks, remember_send,
                       replay_outbox)
 
 
@@ -195,11 +196,15 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         with self.store.transaction() as db:
             db.execute('INSERT INTO agents VALUES (?,?)', ('alice', self.thread))
         inbox = ClaudeInbox(self.store, 'vi', 'alice', self.thread)
-        self.assertFalse(await receive_one(self.client, self.ledger, self.message,
-                                           partial(inbox.stage, config_path=self.config_path)))
+        deliver = partial(inbox.stage, config_path=self.config_path)
+        self.assertFalse(await receive_one(self.client, self.ledger, self.message, deliver,
+                                            woken_ids=inbox.woken_ids, staged=True))
+        self.assertEqual(self.calls, ['delivered'])
+        self.message.ack_sync.assert_not_awaited()
         second = dict(json.loads(self.message.data), id=str(uuid.uuid4()), body='second body')
         inbox.stage(second, 'second-fingerprint', config_path=self.config_path)
-        with patch('csl_bridge_claude_notify.wake') as wake:
+        with (patch('csl_bridge_claude_notify.wake', return_value='1:100') as wake,
+              patch('csl_bridge_claude_notify.wake_incarnation', return_value='1:100')):
             wake.side_effect = OSError('closed socket')
             with self.assertRaises(OSError):
                 inbox.wake_waiting('/fixture')
@@ -208,6 +213,10 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
             inbox.wake_waiting('/fixture')
             self.assertEqual(wake.call_count, 2)
             wake.assert_called_with(self.thread, '/fixture')
+        self.assertFalse(await receive_one(self.client, self.ledger, self.message, deliver,
+                                            woken_ids=inbox.woken_ids, staged=True))
+        self.assertEqual(self.calls, ['delivered', 'delivered', 'woken'])
+        self.message.ack_sync.assert_not_awaited()
         self.assertEqual(self.rows(), [])
 
         event = 'PostToolUse'
@@ -228,9 +237,11 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('x' * 49152 + '\nReply via NATS: csl reply ' + self.id, body)
         self.assertIn('\nsecond body\nReply via NATS: csl reply ', body)
         self.assertTrue(await receive_one(self.client, self.ledger, self.message,
-                                           partial(inbox.stage, config_path=self.config_path)))
+                                           partial(inbox.stage, config_path=self.config_path),
+                                           woken_ids=inbox.woken_ids))
         self.assertEqual(self.rows()[0]['turn'], self.thread)
-        self.assertEqual(self.calls, ['delivered', 'broker ACK', 'acked'])
+        self.assertEqual(self.calls, ['delivered', 'delivered', 'woken',
+                                      'delivered', 'woken', 'broker ACK', 'acked'])
 
     async def test_lost_ack_confirmation_recovers_without_second_handoff(self):
         self.message.ack_sync.side_effect = TimeoutError
@@ -244,19 +255,27 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.rows()[0]['ack_state'], 'acked')
         self.deliver.assert_called_once()
 
-    async def test_enrollment_proof_survives_ack_retry(self):
+    async def test_enrollment_proof_gates_broker_ack_and_retries_without_second_handoff(self):
         envelope = dict(json.loads(self.message.data), kind='system', body='CSL onboarding delivery test.')
         self.message.data = encode(dict(envelope, **{'from': 'csl-control'})).encode()
-        self.client.receipt = AsyncMock(side_effect=['delivered', TimeoutError, 'acked'])
-        with self.assertRaises(TimeoutError):
+        wrong_key = ControlRejected('forbidden', 'onboarding ACK requires proof from the installed credential')
+        self.client.receipt = AsyncMock(side_effect=['delivered', wrong_key, 'delivered', 'acked'])
+        with self.assertRaises(ControlRejected):
             await receive_one(self.client, self.ledger, self.message, self.deliver)
-        self.assertEqual(self.rows()[0]['ack_state'], 'broker_acked')
+        self.message.ack_sync.assert_not_awaited()
+        self.assertEqual(self.rows()[0]['ack_state'], 'delivered')
         reopened = Store(self.home)
         self.addCleanup(reopened.close)
-        await recover_acks(self.client, Ledger(reopened, 'vi', 'alice', self.thread), (TimeoutError,))
+        ledger = Ledger(reopened, 'vi', 'alice', self.thread)
+        self.assertTrue(await receive_one(self.client, ledger, self.message, self.deliver))
         self.client.receipt.assert_awaited_with(self.id, 'acked', enrollment_test=True)
         self.assertEqual(self.rows()[0]['ack_state'], 'acked')
         self.deliver.assert_called_once()
+
+    async def test_receipt_accepts_replied_redelivery(self):
+        self.client.request = AsyncMock(return_value={'id': self.id, 'state': 'replied'})
+        response = await Client.receipt(self.client, self.id, 'delivered')
+        self.assertEqual(response, 'replied')
 
     async def test_failover_needs_a_fresh_broker_delivery_for_ack(self):
         self.message.ack_sync.side_effect = TimeoutError
@@ -273,23 +292,60 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.rows()[0]['ack_broker'], 'promoted')
         self.deliver.assert_called_once()
 
-    def test_unsurfaced_claude_batch_retries_one_successful_wake_after_reopen(self):
+    def test_unsurfaced_claude_batch_keeps_one_successful_wake_after_reopen(self):
         with self.store.transaction() as db:
             db.execute('INSERT INTO agents VALUES (?,?)', ('alice', self.thread))
         inbox = ClaudeInbox(self.store, 'vi', 'alice', self.thread)
         inbox.stage(json.loads(self.message.data), 'fingerprint', config_path=self.config_path)
-        with patch('csl_bridge_claude_notify.wake') as wake, patch('csl_nats.time.time') as clock:
-            clock.return_value = 100
+        with (patch('csl_bridge_claude_notify.wake', return_value='1:100') as wake,
+              patch('csl_bridge_claude_notify.wake_incarnation', return_value='1:100')):
             inbox.wake_waiting('/fixture')
             reopened = ClaudeInbox(self.store, 'vi', 'alice', self.thread)
-            clock.return_value = 129
             reopened.wake_waiting('/fixture')
             wake.assert_called_once()
-            clock.return_value = 130
-            reopened.wake_waiting('/fixture')
-            clock.return_value = 160
-            reopened.wake_waiting('/fixture')
+
+    def test_new_native_incarnation_replaces_unconsumed_wake(self):
+        with self.store.transaction() as db:
+            db.execute('INSERT INTO agents VALUES (?,?)', ('alice', self.thread))
+        inbox = ClaudeInbox(self.store, 'vi', 'alice', self.thread)
+        envelope = dict(json.loads(self.message.data), body='Before restart')
+        inbox.stage(envelope, 'old', config_path=self.config_path)
+        output = Mock()
+        with (patch('csl_bridge_claude_notify.wake', side_effect=['1:100', '2:200']) as wake,
+              patch('csl_bridge_claude_notify.wake_incarnation', return_value='2:200')):
+            inbox.wake_waiting('/fixture')
+            event = 'SessionStart'
+            surface_nats(self.home, 'vi', 'alice', event,
+                         {'session_id': self.thread, 'hook_event_name': event, 'source': 'resume'}, 10, output)
+            self.assertIn('Before restart', output.call_args.args[0])
+            new = dict(envelope, id=str(uuid.uuid4()), body='After restart')
+            inbox.stage(new, 'new', config_path=self.config_path)
+            inbox.wake_waiting('/fixture')
+            inbox.wake_waiting('/fixture')
             self.assertEqual(wake.call_count, 2)
+
+    def test_legacy_unbound_wake_retires_after_its_mail_drains(self):
+        envelope = dict(json.loads(self.message.data), body='Legacy mail')
+        with self.store.transaction() as db:
+            db.execute('INSERT INTO agents VALUES (?,?)', ('alice', self.thread))
+            db.execute('''CREATE TABLE nats_claude_inbox (
+                seq INTEGER PRIMARY KEY, tenant TEXT NOT NULL, agent TEXT NOT NULL, session TEXT NOT NULL,
+                id TEXT NOT NULL, fingerprint TEXT NOT NULL, body TEXT NOT NULL,
+                woke INTEGER NOT NULL DEFAULT 0, surfaced INTEGER NOT NULL DEFAULT 0,
+                UNIQUE (tenant, agent, id))''')
+            db.execute('''INSERT INTO nats_claude_inbox(tenant,agent,session,id,fingerprint,body,woke)
+                VALUES (?,?,?,?,?,?,100)''',
+                       ('vi', 'alice', self.thread, self.id, delivery_fingerprint(envelope), encode(['Legacy mail'])))
+        output = Mock()
+        for event in ('UserPromptSubmit', 'Stop'):
+            surface_nats(self.home, 'vi', 'alice', event,
+                         {'session_id': self.thread, 'hook_event_name': event}, 10, output)
+        output.assert_called_once_with('Legacy mail')
+        inbox = ClaudeInbox(self.store, 'vi', 'alice', self.thread)
+        inbox.stage(dict(envelope, id=str(uuid.uuid4())), 'new', config_path=self.config_path)
+        with patch('csl_bridge_claude_notify.wake', return_value='1:100') as wake:
+            inbox.wake_waiting('/fixture')
+        wake.assert_called_once_with(self.thread, '/fixture')
 
     def test_claude_prompt_surfaces_pending_mail_and_identifies_stale_wakes(self):
         with self.store.transaction() as db:
@@ -303,7 +359,8 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
             surface_nats(self.home, 'vi', 'alice', event, payload, 10, outputs.append)
 
         prompt = 'Another Claude session sent a message:\nCSL: new messages\n\nNative peer context'
-        with patch('csl_bridge_claude_notify.wake') as wake:
+        with (patch('csl_bridge_claude_notify.wake', return_value='1:100') as wake,
+              patch('csl_bridge_claude_notify.wake_incarnation', return_value='1:100')):
             inbox.wake_waiting('/fixture')
             wake.assert_not_called()
             inbox.stage(envelope, 'idle', config_path=self.config_path)
@@ -319,13 +376,55 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(outputs), 1)
             self.assertIn('Busy message', outputs.pop())
             inbox.wake_waiting('/fixture')
+            wake.assert_called_once()
+
+            stopping = dict(envelope, id=str(uuid.uuid4()), body='Stop message')
+            inbox.stage(stopping, 'stop', config_path=self.config_path)
+            hook('Stop')
+            self.assertIn('Stop message', json.loads(outputs.pop())['reason'])
+            wake.assert_called_once()
+            hook('Stop', stop_hook_active=True)
+
+            queued = dict(envelope, id=str(uuid.uuid4()), body='Queued wake')
+            inbox.stage(queued, 'queued', config_path=self.config_path)
+            inbox.wake_waiting('/fixture')
             self.assertEqual(wake.call_count, 2)
+            hook('PostToolUse')
+            self.assertIn('Queued wake', outputs.pop())
+            hook('UserPromptSubmit', prompt=prompt)
+            self.assertEqual(outputs.pop(), 'CSL: messages already shown above')
+            hook('UserPromptSubmit', prompt=prompt)
+            self.assertEqual(outputs, [])
 
         hook('UserPromptSubmit', prompt='Ordinary prompt')
         self.assertEqual(outputs, [])
-        for wake_prompt in (prompt, 'CSL: new messages'):
-            hook('UserPromptSubmit', prompt=wake_prompt)
-            self.assertEqual(outputs.pop(), 'CSL: messages already shown above')
+
+    async def test_codex_steers_busy_turn_and_reports_woken_only_on_start(self):
+        with self.store.transaction() as db:
+            db.executemany('INSERT INTO config VALUES(?,?)', [
+                ('identity', encode('alice')), ('runtime_socket', encode(str(self.home / 'fixture.sock'))),
+            ])
+            db.execute('INSERT INTO agents VALUES (?,?)', ('alice', self.thread))
+        connector = Connector(self.home, runtime_factory=Mock())
+        self.addCleanup(connector.close)
+        runtime = Mock()
+        runtime.call.side_effect = [{'turn': {'id': self.turn}}, {'turnId': self.turn}]
+        connector.ready = Mock(return_value=runtime)
+        connector.current = Mock(side_effect=[{'status': 'idle'}, {'status': 'active', 'turn_id': self.turn}])
+        deliver = partial(self.deliver_codex, connector, self.thread)
+        woken = partial(codex_woken_ids, self.store, self.thread)
+        await receive_one(self.client, self.ledger, self.message, deliver, woken_ids=woken)
+        self.message.ack_sync.side_effect = None
+        await receive_one(self.client, self.ledger, self.message, deliver, woken_ids=woken)
+        self.assertEqual(self.calls, ['delivered', 'woken', 'broker ACK', 'acked'])
+        self.id = str(uuid.uuid4())
+        self.message.data = encode(dict(json.loads(self.message.data), id=self.id, body='Second message')).encode()
+        self.message.ack_sync.side_effect = None
+        await receive_one(self.client, self.ledger, self.message, deliver, woken_ids=woken)
+        self.assertEqual(self.calls[-2:], ['delivered', 'acked'])
+        self.assertEqual([call.args[0] for call in runtime.call.call_args_list], ['turn/start', 'turn/steer'])
+        for call in runtime.call.call_args_list:
+            self.assertTrue(call.args[1]['input'][0]['text'].strip())
 
     def test_claude_digest_bounds_rendered_json_and_preserves_whole_members(self):
         with self.store.transaction() as db:
@@ -509,6 +608,17 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(stdout.getvalue()), receipt)
         self.assertEqual(self.store.rows('SELECT state,broker FROM nats_outbox WHERE id=?', (self.id,)),
                          [{'state': 'pending_pair', 'broker': 'primary'}])
+
+    async def test_replied_replay_preserves_sender_times_and_settles_outbox(self):
+        envelope = {'id': self.id, 'from': 'alice', 'to': 'bob', 'created_at': '2026-01-01T00:00:00Z',
+                    'client_version': '0.5.5'}
+        remember_send(self.store, 'vi', envelope, self.thread)
+        result = {'id': self.id, 'state': 'replied', 'times': {'replied': '2026-01-01T00:00:01Z'}}
+        self.client.send = AsyncMock(return_value=result)
+        self.assertEqual(await post_saved(self.client, self.store, self.ledger.key, self.thread,
+                                         envelope, replay=True), result)
+        self.assertEqual(self.store.rows('SELECT state,broker FROM nats_outbox'),
+                         [{'state': 'replied', 'broker': 'primary'}])
 
     async def test_failed_control_receipt_retries_without_second_handoff(self):
         self.client.receipt = AsyncMock(side_effect=TimeoutError)
@@ -905,6 +1015,7 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
 
                 with (patch.object(nats, 'connect', side_effect=connect),
                       patch('csl_nats.ssl.create_default_context'),
+                      patch('csl_nats_renewal.credential_callbacks', return_value=('fixture', Mock())),
                       patch('nats.aio.client._logger.error') as reported):
                     client = await Client.connect(settings, 'alice')
                     await close_best_effort(client.connection)

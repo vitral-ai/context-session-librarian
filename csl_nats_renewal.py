@@ -41,9 +41,8 @@ def current_claims(path):
         raise BridgeError('Invalid NATS credentials file') from None
 
 
-def enrollment_ack_proof(path, message_id):
+def credential_callbacks(path):
     import nkeys
-    from csl_bridge_store import identifier
     from csl_nats import private_file
 
     try:
@@ -52,15 +51,20 @@ def enrollment_ack_proof(path, message_id):
         if len(text) > 16384:
             raise ValueError
         lines = text.splitlines()
-        seed = lines[lines.index(SEED_START) + 1]
-        key = nkeys.from_seed(seed.encode('ascii'))
+        claims(lines[lines.index(JWT_START) + 1])
+        seed = lines[lines.index(SEED_START) + 1].encode('ascii')
+    except (IndexError, OSError, ValueError):
+        raise BridgeError('Invalid NATS credentials file') from None
+
+    def sign(nonce):
+        key = nkeys.from_seed(seed)
         try:
-            signature = key.sign(f'csl-onboard:{identifier(message_id)}'.encode('ascii'))
+            return base64.b64encode(key.sign(nonce.encode('ascii')))
         finally:
             key.wipe()
-        return base64.b64encode(signature).decode('ascii')
-    except Exception:
-        raise BridgeError('Could not sign enrollment ACK with the installed credential') from None
+
+    # The broker handshake and enrollment ACK use the same immutable snapshot.
+    return text, sign
 
 
 def account(claim):
