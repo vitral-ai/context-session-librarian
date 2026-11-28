@@ -395,6 +395,9 @@ def resolve_pinned_nats_reply(args):
 
 
 def _execute(args):
+    if args.hub_action in ('onboard', 'offboard', 'rebind'):
+        from csl_nats_enrollment import execute
+        return execute(args)
     hub_config = getattr(args, 'hub_config', None)
     if args.hub_action == 'list':
         args.hub_action = 'status'
@@ -514,6 +517,8 @@ def add_commands(subparsers, _):
     parser = subparsers.add_parser('agents', help='Owner-approved cross-machine agent registry and directed approvals.')
     parser.add_argument('--hub-config', type=Path)
     sub = parser.add_subparsers(dest='hub_action', required=True)
+    from csl_nats_enrollment import add_commands as add_enrollment
+    add_enrollment(sub)
     register = sub.add_parser('register')
     for key in ('name', 'session', 'machine'):
         register.add_argument('--' + key, required=True)
