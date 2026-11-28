@@ -253,7 +253,7 @@ Installers must compare it to their actual service PID, not infer service owners
 from `running`. Status is a point-in-time observation, not a process lease.
 
 Titles use the latest nonblank native thread title: Codex's local
-`session_index.jsonl` entry (latest `updated_at`, last row on ties), otherwise its
+`session_index.jsonl` entry (latest parsed `updated_at` instant, last row on ties), otherwise its
 `thread_name_updated` event; Claude's explicit `custom-title` takes precedence
 over its latest matching `ai-title`. Otherwise use the first real user text,
 skipping injected environment, AGENTS.md/INSTRUCTIONS, user instructions,

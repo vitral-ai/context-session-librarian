@@ -257,6 +257,11 @@ def _thread_titles(root):
                 sid, title, stamp = row.get('id'), row.get('thread_name'), row.get('updated_at', '')
                 if not isinstance(sid, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', sid): continue
                 if not isinstance(title, str) or not title.strip() or not isinstance(stamp, str) or len(stamp) > 64: continue
+                try: title.encode('utf-8')
+                except UnicodeError: continue
+                normalized = _stamp(stamp)
+                if normalized is None: continue
+                stamp = datetime.fromisoformat(normalized)
                 if sid not in names or stamp >= names[sid][0]: names[sid] = (stamp, title.strip()[:200])
     except (OSError, ProviderError):
         # The optional local title index must never prevent transcript upload.

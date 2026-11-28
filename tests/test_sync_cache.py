@@ -153,6 +153,26 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(next(iter(self.peer.sessions.values()))['title'], 'Explicit searchable title')
         self.assertTrue(self.run_pass()['sessions'][0]['unchanged'])
 
+    def test_optional_title_index_invalid_unicode_does_not_block_upload(self):
+        index = self.home / 'session_index.jsonl'
+        index.write_text(json.dumps({'id': self.sid, 'thread_name': '\ud800',
+                                    'updated_at': '2026-11-28T10:00:00Z'}) + '\n')
+        self.assertEqual(self.run_pass()['synced'], 1)
+        self.assertEqual(next(iter(self.peer.sessions.values()))['title'], 'choose blue')
+        self.assertTrue(self.run_pass()['sessions'][0]['unchanged'])
+
+    def test_native_index_orders_instants_and_uses_last_row_on_ties(self):
+        rows = [{'id': self.sid, 'thread_name': title, 'updated_at': stamp}
+                for title, stamp in (
+                    ('Later title', '2026-11-28T10:00:00.500Z'),
+                    ('Earlier title', '2026-11-28T10:00:00Z'),
+                    ('Same instant, last row', '2026-11-28T05:00:00.500-05:00'),
+                    ('Invalid time', 'not-a-timestamp'))]
+        (self.home / 'session_index.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        self.assertEqual(self.run_pass()['synced'], 1)
+        self.assertEqual(next(iter(self.peer.sessions.values()))['title'], 'Same instant, last row')
+        self.assertTrue(self.run_pass()['sessions'][0]['unchanged'])
+
     def test_title_only_index_change_after_listing_publishes_once_without_raw_change(self):
         self.assertEqual(self.run_pass()['synced'], 1)
         original = self.path.read_bytes()
