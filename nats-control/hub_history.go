@@ -134,7 +134,7 @@ func (s *Service) importHubHistory(ctx context.Context, row *hubHistoryRow, prev
 	names := []string{row.From, row.To}
 	slices.Sort(names)
 	subject := s.subject("archive." + row.ID + "." + names[0] + "." + names[1])
-	raw, err := json.Marshal(archiveEntry{historyEntry{envelope, row.State}, row.FromMachine, row.ToMachine})
+	raw, err := json.Marshal(archiveEntry{historyEntry{Envelope: envelope, State: row.State}, row.FromMachine, row.ToMachine})
 	if err != nil {
 		return nil, err
 	}

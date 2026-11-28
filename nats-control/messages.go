@@ -62,8 +62,9 @@ type messageRecord struct {
 }
 
 type messageState struct {
-	State string    `json:"state"`
-	At    time.Time `json:"at"`
+	State string               `json:"state"`
+	At    time.Time            `json:"at"`
+	Times map[string]time.Time `json:"times,omitempty"`
 }
 
 type sendResult struct {
@@ -387,7 +388,7 @@ func (s *Service) ensureMessageState(ctx context.Context, record messageRecord) 
 		if !record.HeldUntil.IsZero() {
 			state, ttl = "pending_pair", max(time.Second, record.HeldUntil.Sub(s.clock()))
 		}
-		_, err = s.writeExpiring(ctx, key, messageState{state, record.AcceptedAt}, 0, ttl)
+		_, err = s.writeExpiring(ctx, key, messageState{State: state, At: record.AcceptedAt}, 0, ttl)
 	}
 	return err
 }
@@ -454,6 +455,14 @@ func (s *Service) publishRecord(ctx context.Context, record messageRecord, revis
 func (s *Service) finishPublication(ctx context.Context, record messageRecord, revision, sequence uint64) error {
 	if err := s.markNewWork(ctx, record.Envelope); err != nil {
 		return err
+	}
+	if err := s.markReplyReceived(ctx, record.Envelope); err != nil {
+		return err
+	}
+	for _, item := range record.Envelope.Items {
+		if err := s.markReplyReceived(ctx, item); err != nil {
+			return err
+		}
 	}
 	record.Sequence = sequence
 	record.HeldUntil = time.Time{}

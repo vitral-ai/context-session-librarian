@@ -164,7 +164,7 @@ func (s *Service) advanceHeldPair(ctx context.Context, entry messageEntry, now t
 	}
 	if state.State == "dropped" || !eligible || !now.Before(record.HeldUntil) || !deniedAt.Before(record.AcceptedAt) {
 		if state.State != "dropped" {
-			if _, err := s.writeExpiring(ctx, stateKey, messageState{"dropped", now}, rev, messageAge); err != nil {
+			if _, err := s.writeExpiring(ctx, stateKey, messageState{State: "dropped", At: now}, rev, messageAge); err != nil {
 				return err
 			}
 		}
@@ -204,7 +204,7 @@ func (s *Service) advanceHeldPair(ctx context.Context, entry messageEntry, now t
 		confirmed[pairKey] = true
 	}
 	if state.State != "queued" {
-		if _, err := s.writeExpiring(ctx, stateKey, messageState{"queued", record.AcceptedAt}, rev, messageAge); err != nil {
+		if _, err := s.writeExpiring(ctx, stateKey, messageState{State: "queued", At: now, Times: map[string]time.Time{"queued": now}}, rev, messageAge); err != nil {
 			return err
 		}
 	}

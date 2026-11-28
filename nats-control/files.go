@@ -317,7 +317,7 @@ func (s *Service) pruneFiles(ctx context.Context, entries []messageEntry) error 
 			if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
 				return err
 			}
-			keep = state.State != "acked" && state.State != "dropped"
+			keep = state.State != "acked" && state.State != "replied" && state.State != "dropped"
 		}
 		for _, attachment := range env.Attachments {
 			if keep {
