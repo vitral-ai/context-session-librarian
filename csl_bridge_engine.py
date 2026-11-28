@@ -264,7 +264,11 @@ class Connector:
                 # Codex has no atomic loaded-only resume; see docs/BRIDGE.md.
                 continue
         self.attached_threads = attached
-        return attached - previous
+        added = attached - previous
+        if added:
+            with self.changed:
+                self.changed.notify_all()
+        return added
 
     def runtime_loop(self):
         from csl_bridge_event_state import EventConflict

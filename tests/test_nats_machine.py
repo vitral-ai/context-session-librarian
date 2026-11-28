@@ -4,7 +4,7 @@ import shlex
 import subprocess
 import tempfile
 from types import SimpleNamespace
-from threading import Event
+from threading import Condition, Event
 import unittest
 from unittest.mock import Mock, patch
 import uuid
@@ -25,7 +25,8 @@ class MachineTests(unittest.TestCase):
         self.config = self.root / 'vi.json'
         self.routes = self.root / 'routes.json'
         self.launcher = Path(__file__).resolve().parents[1] / 'csl'
-        self.connector = SimpleNamespace(store=self.store, agents={}, locks={}, waiters={}, ready=Mock())
+        self.connector = SimpleNamespace(store=self.store, agents={}, locks={}, waiters={}, ready=Mock(),
+                                         attached_threads={self.thread}, changed=Condition())
         runtime = self.connector.ready.return_value
         runtime.call.return_value = {'thread': {'id': self.thread, 'status': {'type': 'idle'}}}
         self.receivers = SimpleNamespace(connector=self.connector, path=self.config, stop=Mock(), start=Mock())

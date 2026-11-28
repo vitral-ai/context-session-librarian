@@ -273,6 +273,13 @@ class Machine:
         write_private(credentials, credential)
         self.save_change(action, name, endpoint)
         self.complete_change(action, name, endpoint)
+        if cli == 'codex':
+            self.step = 'native_attachment'
+            with self.connector.changed:
+                attached = self.connector.changed.wait_for(
+                    lambda: session in (self.connector.attached_threads or ()), timeout=3)
+            if not attached:
+                return {'state': 'failed', 'step': self.step}
         self.step = 'receiver_ready'
         settings = config(self.receivers.path)
         ready = self.receivers.start(settings, name, settings['agents'][name])
