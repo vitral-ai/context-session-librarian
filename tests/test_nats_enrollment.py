@@ -41,13 +41,14 @@ class EnrollmentTests(unittest.TestCase):
                 '--thread', self.thread, '--id', operation_id, '--nats-config', str(self.path),
                 '--owner-creds', str(self.credential)]
         with (patch.dict(sys.modules, {'nats.errors': SimpleNamespace(Error=ConnectionError)}),
-              patch('csl_nats_enrollment.config', return_value={'agents': {}, 'servers': ['first', 'second']}),
+              patch('csl_nats_enrollment.config', return_value={'agents': {}, 'servers': ['first', 'second']}) as config,
               patch('csl_nats_enrollment.private_file', return_value=self.credential),
               patch.object(Client, 'connect', new=AsyncMock(return_value=client)) as connect,
               redirect_stdout(io.StringIO()) as stdout):
             with self.assertRaisesRegex(SystemExit, 'fence_old_keys'):
                 main(argv)
         self.assertEqual(json.loads(stdout.getvalue()), {'state': 'failed', 'step': 'fence_old_keys'})
+        config.assert_called_once_with(self.path, load_agents=False)
         connect.assert_awaited_once()
         self.assertEqual(connect.await_args.args[1], 'owner')
         request.assert_awaited_with('ctl.admin', {

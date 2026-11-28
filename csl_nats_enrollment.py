@@ -59,7 +59,7 @@ async def call_owner(path, credentials, request):
     except ImportError:
         raise BridgeError('Install nats-py[nkeys] in the CSL Python environment') from None
 
-    settings = config(path)
+    settings = config(path, load_agents=False)
     settings['agents']['owner'] = {'credentials': private_file(credentials)}
     for server in settings['servers']:
         client = None

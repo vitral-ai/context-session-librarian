@@ -152,6 +152,7 @@ class Connector:
         thread = threading.Thread(target=function, args=args, daemon=True)
         self.threads.append(thread)
         thread.start()
+        return thread
 
     def start(self):
         if not self.client_only:
@@ -263,7 +264,11 @@ class Connector:
                 # Codex has no atomic loaded-only resume; see docs/BRIDGE.md.
                 continue
         self.attached_threads = attached
-        return attached - previous
+        added = attached - previous
+        if added:
+            with self.changed:
+                self.changed.notify_all()
+        return added
 
     def runtime_loop(self):
         from csl_bridge_event_state import EventConflict
@@ -298,6 +303,8 @@ class Connector:
                     if agent is None:
                         continue
                     with self.locks[agent]:
+                        if self.agents.get(agent) != thread:
+                            continue
                         if method == 'turn/started':
                             self.turns[thread] = params['turn']['id']
                             self.flush(agent)

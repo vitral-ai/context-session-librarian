@@ -87,7 +87,7 @@ def private_file(path):
     return path
 
 
-def config(path):
+def config(path, *, load_agents=True, excluded_agents=()):
     try:
         settings = json.loads(private_file(path).read_text(encoding='utf-8'))
         if set(settings) != {'tenant', 'servers', 'cafile', 'connector_home', 'agents'}:
@@ -101,6 +101,8 @@ def config(path):
                     url.query or url.fragment or (url.scheme == 'tls' and url.path not in ('', '/'))):
                 raise ValueError
         settings['connector_home'] = Path(settings['connector_home']).expanduser().absolute()
+        settings['agents'] = {agent: endpoint for agent, endpoint in settings['agents'].items()
+                              if load_agents and agent not in excluded_agents}
         for agent, endpoint in settings['agents'].items():
             agent_name(agent, registration=True)
             fields = {'credentials', 'session'}
@@ -849,10 +851,15 @@ class ClaudePending:
                     self.messages.pop(message_id, None)
 
 
-async def receive_loop(connector, settings, agent, thread, config_path, claude=None):
+async def receive_loop(connector, settings, agent, thread, config_path, claude=None, *, stop=None, ready=None):
     from functools import partial
     from nats.errors import Error, TimeoutError as NatsTimeout
     from csl_nats_renewal import renew_if_due
+
+    stop = stop or connector.stop
+
+    def stopping():
+        return stop.is_set() or connector.stop.is_set()
 
     errors = (Error, OSError, ValueError, RuntimeRejected, RuntimeUnavailable, sqlite3.Error)
     wake_errors = errors + (KeyError, TypeError)
@@ -864,17 +871,19 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
     credentials = settings['agents'][agent]['credentials']
     next_renewal = 0
     prepare_outbox(connector.store)
-    while not connector.stop.is_set():
+    while not stopping():
         client = None
         progress = None
         try:
             client = await Client.connect_active(settings, agent)
             inbox = await client.pull()
+            if ready is not None:
+                ready.set()
             pending = ClaudePending(claude) if claude else None
             if pending:
                 progress = asyncio.create_task(pending.refresh(errors))
             next_recovery = next_wake = 0
-            while not connector.stop.is_set() and not client.connection.is_closed:
+            while not stopping() and not client.connection.is_closed:
                 if time.monotonic() >= next_renewal:
                     next_renewal = time.monotonic() + 300
                     try:
@@ -896,15 +905,17 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
                     except NatsTimeout:
                         messages = []
                 else:
-                    await asyncio.to_thread(connector.stop.wait, 2)
+                    await asyncio.to_thread(stop.wait, 2)
                     messages = []
                 for message in messages:
+                    if stopping():
+                        break
                     try:
                         await receive_one(client, ledger, message, deliver, woken_ids=woken_ids,
                                           staged=claude is not None, hold=pending.hold if pending else None)
                     except errors as error:
                         LOG.warning('NATS inbox %s left unacknowledged (%s)', agent, type(error).__name__)
-                if claude and time.monotonic() >= next_wake:
+                if claude and not stopping() and time.monotonic() >= next_wake:
                     try:
                         await asyncio.to_thread(claude.wake_waiting, settings['agents'][agent]['claude_config'])
                     except wake_errors as error:
@@ -918,18 +929,27 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
                 await asyncio.gather(progress, return_exceptions=True)
             if client:
                 await close_best_effort(client.connection)
-        await asyncio.to_thread(connector.stop.wait, 5)
+        if not stopping():
+            await asyncio.to_thread(stop.wait, 5)
 
 
 def start(connector, config_path):
     config_path = Path(config_path).expanduser().absolute()
-    settings = config(config_path)
+    machine_config = os.environ.get('CSL_NATS_MACHINE_CONFIG')
+    settings = config(config_path, load_agents=not machine_config)
     if connector.client_only or settings['connector_home'] != connector.store.home:
         raise BridgeError('NATS adapter requires the configured native Codex connector home')
     try:
         import nats  # noqa: F401
     except ImportError:
         raise BridgeError('Install nats-py[nkeys] in the connector Python environment') from None
+    from csl_nats_machine import Machine, Receivers, provision_loop
+
+    receivers = Receivers(connector, config_path)
+    machine = Machine(receivers, machine_config) if machine_config else None
+    if machine:
+        failed = machine.resume_pending()
+        settings = config(config_path, excluded_agents=failed)
     for agent, endpoint in settings['agents'].items():
         if endpoint.get('cli') == 'claude':
             store = Store(endpoint['mailbox_home'])
@@ -940,20 +960,23 @@ def start(connector, config_path):
         elif connector.agents.get(agent) != endpoint['session']:
             raise BridgeError(f'NATS registration does not match the local thread for {agent}')
 
-    def run(name, endpoint):
-        thread = endpoint['session']
-        if endpoint.get('cli') != 'claude':
-            asyncio.run(receive_loop(connector, settings, name, thread, config_path))
-            return
-        store = Store(endpoint['mailbox_home'])
-        try:
-            inbox = ClaudeInbox(store, settings['tenant'], name, thread)
-            asyncio.run(receive_loop(connector, settings, name, thread, config_path, inbox))
-        finally:
-            store.close()
-
     for agent, endpoint in settings['agents'].items():
-        connector.spawn(run, agent, endpoint)
+        receivers.start(settings, agent, endpoint)
+    if machine:
+        connector.spawn(lambda: asyncio.run(provision_loop(machine, settings)))
+
+
+def run_receiver(connector, settings, name, endpoint, config_path, stop, ready):
+    thread = endpoint['session']
+    if endpoint.get('cli') != 'claude':
+        asyncio.run(receive_loop(connector, settings, name, thread, config_path, stop=stop, ready=ready))
+        return
+    store = Store(endpoint['mailbox_home'])
+    try:
+        inbox = ClaudeInbox(store, settings['tenant'], name, thread)
+        asyncio.run(receive_loop(connector, settings, name, thread, config_path, inbox, stop=stop, ready=ready))
+    finally:
+        store.close()
 
 
 def prepare_outbox(store):

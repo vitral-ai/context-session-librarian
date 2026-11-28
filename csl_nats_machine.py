@@ -1,0 +1,378 @@
+"""Handle owner enrollment requests on an existing configured connector."""
+import asyncio
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import shlex
+import ssl
+import sqlite3
+import sys
+from tempfile import NamedTemporaryFile
+from threading import Event, RLock
+
+from csl_bridge_rpc import RuntimeRejected, RuntimeUnavailable
+from csl_bridge_store import BridgeError, Store, decode, encode, identifier, private_directory
+from csl_nats import agent_name, close_best_effort, config, private_file, report_nats_error, run_receiver
+from csl_nats_enrollment import machine
+from csl_nats_renewal import JWT_START, SEED_START, claims
+
+HOOK_EVENTS = ('SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop')
+PROVISION_WAIT = 8
+SUBSCRIBE_RETRY_DELAY = 2
+LOG = logging.getLogger(__name__)
+APPLY_ERRORS = (BridgeError, OSError, ValueError, KeyError, TypeError, sqlite3.Error,
+                RuntimeRejected, RuntimeUnavailable)
+
+
+def read_private(path):
+    return json.loads(private_file(path).read_text(encoding='utf-8'))
+
+
+def write_private(path, text):
+    private_directory(path.parent, create=True)
+    if path.exists() or path.is_symlink():
+        private_file(path)
+    temporary = None
+    try:
+        with NamedTemporaryFile(mode='w', dir=path.parent, prefix='.csl-provision-',
+                                encoding='utf-8', delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def enrollment_credentials(jwt, seed, name):
+    import nkeys
+
+    try:
+        claim = claims(jwt)
+        if (claim['name'] != name or not isinstance(seed, str)
+                or not re.fullmatch(r'SU[A-Z2-7]{56}', seed)):
+            raise ValueError
+        key = nkeys.from_seed(seed.encode('ascii'))
+        try:
+            if key.public_key.decode('ascii') != claim['sub']:
+                raise ValueError
+        finally:
+            key.wipe()
+    except Exception:
+        raise BridgeError('Invalid credential for the enrolled agent') from None
+    return f'{JWT_START}\n{jwt}\n------END NATS USER JWT------\n\n{SEED_START}\n{seed}\n------END USER NKEY SEED------\n'
+
+
+class Receivers:
+    def __init__(self, connector, path):
+        self.connector = connector
+        self.path = path
+        self.running = {}
+
+    def start(self, settings, name, endpoint):
+        stop, ready = Event(), Event()
+        thread = self.connector.spawn(run_receiver, self.connector, settings, name, endpoint, self.path, stop, ready)
+        self.running[name] = stop, thread
+        return ready
+
+    def stop(self, name):
+        if name in self.running:
+            stop, thread = self.running[name]
+            stop.set()
+            thread.join(timeout=2.5)
+            if thread.is_alive():
+                raise BridgeError('Receiver is still stopping; retry enrollment')
+            del self.running[name]
+
+
+class Machine:
+    def __init__(self, receivers, path):
+        self.receivers = receivers
+        self.connector = receivers.connector
+        metadata = read_private(path)
+        if set(metadata) != {'machine', 'credentials', 'credentials_dir', 'mailbox_dir',
+                             'claude_configs', 'sender_routes', 'launcher'}:
+            raise BridgeError('Invalid NATS machine provisioning configuration')
+        self.label = machine(metadata['machine'])
+        self.credentials = private_file(metadata['credentials'])
+        self.credentials_dir = Path(metadata['credentials_dir']).expanduser().absolute()
+        self.mailbox_dir = Path(metadata['mailbox_dir']).expanduser().absolute()
+        self.claude_configs = tuple(Path(path).expanduser().absolute() for path in metadata['claude_configs'])
+        self.routes = Path(metadata['sender_routes']).expanduser().absolute()
+        self.launcher = Path(metadata['launcher']).expanduser().absolute()
+        if not self.launcher.is_file():
+            raise BridgeError('Machine provisioning requires a CSL launcher')
+        self.step = 'validate'
+        with self.connector.store.transaction() as db:
+            db.execute('''CREATE TABLE IF NOT EXISTS nats_provisioning
+                (name TEXT PRIMARY KEY, action TEXT NOT NULL, endpoint TEXT NOT NULL)''')
+
+    def claude_profile(self, session):
+        from csl_bridge_claude_notify import endpoint
+
+        profiles = []
+        for path in self.claude_configs:
+            try:
+                if endpoint(path, session):
+                    profiles.append(path)
+            except (BridgeError, OSError):
+                continue
+        if len(profiles) != 1:
+            raise BridgeError('Expected one live Claude profile for this session')
+        return profiles[0]
+
+    def hooks(self, profile, home, tenant, name, session, enabled):
+        path = profile / 'settings.json'
+        try:
+            settings = read_private(path)
+        except FileNotFoundError:
+            settings = {}
+        original = encode(settings)
+        hooks = settings.setdefault('hooks', {})
+        for event in HOOK_EVENTS:
+            command = shlex.join([sys.executable, str(self.launcher), 'bridge',
+                                  '--home', str(home), 'hook', '--agent', name, '--event', event,
+                                  '--nats-tenant', tenant, '--nats-hook-session', session])
+            handler = {'type': 'command', 'command': command, 'timeout': 10}
+            existing = hooks.get(event, [])
+            if enabled and not any(handler in group.get('hooks', []) for group in existing):
+                hooks[event] = [*existing, {'hooks': [handler]}]
+            elif not enabled:
+                hooks[event] = [group for group in existing if group != {'hooks': [handler]}]
+        updated = encode(settings)
+        if updated != original:
+            write_private(path, updated)
+
+    def sender(self, name, enabled):
+        try:
+            routes = read_private(self.routes)
+        except FileNotFoundError:
+            routes = {'senders': {}, 'nats_recipients': []}
+        if enabled:
+            routes['senders'][name] = str(self.receivers.path)
+            if name not in routes['nats_recipients']:
+                routes['nats_recipients'].append(name)
+        elif routes['senders'].get(name) == str(self.receivers.path):
+            routes['senders'].pop(name)
+            routes['nats_recipients'] = [recipient for recipient in routes['nats_recipients'] if recipient != name]
+        write_private(self.routes, encode(routes))
+
+    @staticmethod
+    def check_binding(db, name, session):
+        rows = db.execute('SELECT name,thread FROM agents WHERE name=? OR thread=?', (name, session)).fetchall()
+        if any((row['name'], row['thread']) != (name, session) for row in rows):
+            raise BridgeError('Provision request conflicts with an existing local registration')
+        return bool(rows)
+
+    def binding(self, store, name, session, enabled):
+        with store.transaction() as db:
+            current = self.check_binding(db, name, session)
+            if enabled and not current:
+                db.execute('INSERT INTO agents VALUES (?,?)', (name, session))
+            elif not enabled and current:
+                db.execute('DELETE FROM agents WHERE name=? AND thread=?', (name, session))
+
+    def set_binding(self, endpoint, tenant, name, enabled):
+        session = endpoint['session']
+        if endpoint['cli'] == 'claude':
+            home, profile = Path(endpoint['mailbox_home']), Path(endpoint['claude_config'])
+            store = Store(home, create=enabled)
+            try:
+                self.binding(store, name, session, enabled)
+            finally:
+                store.close()
+            self.hooks(profile, home, tenant, name, session, enabled)
+            return
+        connector = self.connector
+        with connector.locks.setdefault(name, RLock()):
+            self.binding(connector.store, name, session, enabled)
+            if enabled:
+                connector.waiters.setdefault(name, 0)
+                connector.agents[name] = session
+            else:
+                connector.agents.pop(name, None)
+
+    def save_change(self, action, name, endpoint):
+        with self.connector.store.transaction() as db:
+            db.execute('''INSERT INTO nats_provisioning VALUES (?,?,?)
+                ON CONFLICT(name) DO UPDATE SET action=excluded.action,endpoint=excluded.endpoint''',
+                       (name, action, encode(endpoint)))
+
+    def complete_change(self, action, name, endpoint):
+        raw = read_private(self.receivers.path)
+        enabled = action == 'onboard'
+        self.step = 'local_binding'
+        if endpoint:
+            self.set_binding(endpoint, raw['tenant'], name, enabled)
+        self.step = 'sender_routes'
+        self.sender(name, enabled)
+        self.step = 'adapter_config'
+        if enabled:
+            raw['agents'][name] = endpoint
+        else:
+            raw['agents'].pop(name, None)
+        write_private(self.receivers.path, encode(raw))
+        with self.connector.store.transaction() as db:
+            db.execute('DELETE FROM nats_provisioning WHERE name=?', (name,))
+
+    def resume_pending(self):
+        failed = set()
+        for row in self.connector.store.rows('SELECT * FROM nats_provisioning'):
+            name = row['name']
+            try:
+                self.complete_change(row['action'], name, decode(row['endpoint']))
+            except APPLY_ERRORS:
+                failed.add(name)
+                self.connector.agents.pop(name, None)
+                LOG.warning('NATS provisioning deferred for %s at %s', name, self.step)
+        return failed
+
+    def apply(self, body):
+        self.step = 'validate'
+        try:
+            return self.apply_request(decode(body))
+        except APPLY_ERRORS:
+            return {'state': 'failed', 'step': self.step}
+
+    def apply_request(self, request):
+        action, name = request['action'], agent_name(request['name'], registration=True)
+        if action not in ('onboard', 'offboard'):
+            raise BridgeError('Unsupported machine provisioning action')
+        if request['cli'] not in ('codex', 'claude'):
+            raise BridgeError('Unsupported native endpoint')
+        raw = read_private(self.receivers.path)
+        previous = raw['agents'].get(name)
+        pending = self.connector.store.rows('SELECT endpoint FROM nats_provisioning WHERE name=?', (name,))
+        if pending:
+            previous = decode(pending[0]['endpoint']) or previous
+        cli = request['cli']
+        if previous and previous.get('cli', 'codex') != cli:
+            raise BridgeError('Provision request changes the native endpoint kind')
+        if action == 'offboard':
+            if set(request) != {'action', 'name', 'cli'}:
+                raise BridgeError('Unexpected offboard fields')
+            self.step = 'receiver_stop'
+            self.receivers.stop(name)
+            endpoint = dict(previous, cli=cli) if previous else None
+            self.save_change(action, name, endpoint)
+            self.complete_change(action, name, endpoint)
+            return {'state': 'ready', 'step': 'offboarded'}
+        if set(request) != {'action', 'name', 'cli', 'thread', 'jwt', 'seed'}:
+            raise BridgeError('Unexpected onboard fields')
+        session = identifier(request['thread'])
+        bindings = self.connector.store.rows('SELECT name,endpoint FROM nats_provisioning WHERE name!=?', (name,))
+        others = [value for other, value in raw['agents'].items() if other != name]
+        others.extend(decode(row['endpoint']) for row in bindings)
+        if any(value and value['session'] == session for value in others):
+            raise BridgeError('This native session already belongs to another local agent')
+        if cli == 'codex':
+            with self.connector.store.transaction() as db:
+                self.check_binding(db, name, session)
+        if previous and previous['session'] != session:
+            raise BridgeError('Remove the previous local binding first')
+        credentials = (Path(previous['credentials']).expanduser()
+                       if previous else self.credentials_dir / (name + '.creds'))
+        credential = enrollment_credentials(request['jwt'], request['seed'], name)
+        endpoint = {'cli': cli, 'session': session, 'credentials': str(credentials)}
+        self.step = 'native_binding'
+        if cli == 'claude':
+            profile = Path(previous['claude_config']).expanduser() if previous else self.claude_profile(session)
+            mailbox = Path(previous['mailbox_home']).expanduser() if previous else self.mailbox_dir / name
+            endpoint.update(claude_config=str(profile), mailbox_home=str(mailbox))
+        else:
+            thread = self.connector.ready().call('thread/read', {'threadId': session}, timeout=1)['thread']
+            if thread.get('id') != session or thread['status']['type'] not in ('idle', 'active'):
+                return {'state': 'failed', 'step': 'native_thread_not_loaded'}
+        self.step = 'receiver_stop'
+        self.receivers.stop(name)
+        self.step = 'credential_install'
+        write_private(credentials, credential)
+        self.save_change(action, name, endpoint)
+        self.complete_change(action, name, endpoint)
+        if cli == 'codex':
+            self.step = 'native_attachment'
+            with self.connector.changed:
+                attached = self.connector.changed.wait_for(
+                    lambda: session in (self.connector.attached_threads or ()), timeout=3)
+            if not attached:
+                return {'state': 'failed', 'step': self.step}
+        self.step = 'receiver_ready'
+        settings = config(self.receivers.path, excluded_agents=set(raw['agents']) - {name})
+        ready = self.receivers.start(settings, name, settings['agents'][name])
+        if not ready.wait(PROVISION_WAIT):
+            return {'state': 'failed', 'step': 'receiver_ready'}
+        return {'state': 'ready', 'step': 'onboarded'}
+
+
+async def provision_loop(machine_adapter, settings):
+    import nats
+
+    tenant = settings['tenant']
+    root = f'csl.{tenant}'
+    subject = f'{root}.adapter.{machine_adapter.label}.provision'
+    reply_prefix = f'_INBOX.{root}.csl-control.provision.'
+    tls = ssl.create_default_context(cafile=str(Path(settings['cafile']).expanduser()))
+    active_request = None
+
+    async def receive(message):
+        nonlocal active_request
+        if (message.subject != subject or not message.reply.startswith(reply_prefix)
+                or not re.fullmatch(r'[A-Za-z0-9._-]+', message.reply) or len(message.data) > 16384):
+            return
+        if active_request is not None and not active_request.done():
+            await message.respond(encode({'state': 'failed', 'step': 'machine_busy'}).encode())
+            return
+        request = asyncio.create_task(asyncio.to_thread(machine_adapter.apply, message.data))
+        # A subscription callback may be cancelled while its local writer still runs.
+        active_request = request
+        try:
+            result = await asyncio.wait_for(asyncio.shield(request), timeout=13)
+        except TimeoutError:
+            result = {'state': 'failed', 'step': 'provisioning_unconfirmed'}
+        await message.respond(encode(result).encode())
+
+    async def subscribe(server):
+        from nats.errors import Error
+
+        # East and North are independent brokers. Keep one subscription to each,
+        # even if the other broker needs to reconnect or rebuild its subscription.
+        while not machine_adapter.connector.stop.is_set():
+            connection = None
+            closed = asyncio.Event()
+
+            async def mark_closed():
+                closed.set()
+
+            try:
+                connection = await nats.connect(
+                    servers=[server], tls=tls, user_credentials=str(machine_adapter.credentials), connect_timeout=3,
+                    max_reconnect_attempts=2, error_cb=report_nats_error, closed_cb=mark_closed,
+                )
+                await connection.subscribe(subject, cb=receive)
+                await connection.flush(timeout=3)
+                await closed.wait()
+            except (Error, OSError) as error:
+                LOG.warning('NATS machine provisioning subscription unavailable (%s)', type(error).__name__)
+            finally:
+                if connection:
+                    await close_best_effort(connection)
+            await asyncio.sleep(SUBSCRIBE_RETRY_DELAY)
+
+    subscriptions = [asyncio.create_task(subscribe(server)) for server in dict.fromkeys(settings['servers'])]
+    try:
+        await asyncio.to_thread(machine_adapter.connector.stop.wait)
+    finally:
+        for subscription in subscriptions:
+            subscription.cancel()
+        await asyncio.gather(*subscriptions, return_exceptions=True)
+        if active_request is not None:
+            await asyncio.gather(active_request, return_exceptions=True)

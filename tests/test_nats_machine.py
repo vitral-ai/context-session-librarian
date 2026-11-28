@@ -1,0 +1,246 @@
+import asyncio
+from pathlib import Path
+import os
+import json
+import shlex
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+from threading import Condition, Event
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+import uuid
+
+from csl_bridge_store import Store, encode
+from csl_nats import ClaudeInbox, Client, receive_loop, start
+from csl_nats_machine import Machine, provision_loop, read_private, write_private
+
+
+class MachineTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.store = Store(self.root / 'bridge', create=True)
+        self.addCleanup(self.store.close)
+        self.thread = str(uuid.uuid4())
+        self.profile = self.root / 'claude'
+        self.config = self.root / 'vi.json'
+        self.routes = self.root / 'routes.json'
+        self.launcher = Path(__file__).resolve().parents[1] / 'csl'
+        self.connector = SimpleNamespace(store=self.store, agents={}, locks={}, waiters={}, ready=Mock(),
+                                         client_only=False, spawn=Mock(),
+                                         attached_threads={self.thread}, changed=Condition())
+        runtime = self.connector.ready.return_value
+        runtime.call.return_value = {'thread': {'id': self.thread, 'status': {'type': 'idle'}}}
+        self.receivers = SimpleNamespace(connector=self.connector, path=self.config, stop=Mock(), start=Mock())
+        ready = Event()
+        ready.set()
+        self.receivers.start.return_value = ready
+        self.metadata = self.root / 'machine.json'
+        write_private(self.metadata, encode({
+            'machine': 'threadripper', 'credentials': str(self.root / 'machine.creds'),
+            'credentials_dir': str(self.root / 'creds'), 'mailbox_dir': str(self.root / 'mailboxes'),
+            'claude_configs': [str(self.profile)], 'sender_routes': str(self.routes), 'launcher': str(self.launcher),
+        }))
+        write_private(self.root / 'machine.creds', 'synthetic credential')
+        write_private(self.config, encode({'tenant': 'vi', 'servers': ['tls://localhost:4222'], 'cafile': '/fixture/ca',
+                                         'connector_home': str(self.store.home), 'agents': {}}))
+        self.machine = Machine(self.receivers, self.metadata)
+        signing = patch('csl_nats_machine.enrollment_credentials', return_value='fixture agent credential')
+        signing.start()
+        self.addCleanup(signing.stop)
+
+    def apply(self, action, cli, *, name='worker', thread=None):
+        request = {'action': action, 'name': name, 'cli': cli}
+        if action == 'onboard':
+            request.update(thread=thread or self.thread, jwt='fixture', seed='fixture')
+        return self.machine.apply(encode(request).encode())
+
+    def test_codex_mapping_and_offboard_are_repeatable(self):
+        for _ in range(2):
+            self.assertEqual(self.apply('onboard', 'codex'), {'state': 'ready', 'step': 'onboarded'})
+            self.assertEqual(self.connector.agents, {'worker': self.thread})
+        creds = self.root / 'creds' / 'worker.creds'
+        self.assertEqual(creds.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(read_private(self.routes)['senders'], {'worker': str(self.config)})
+        for _ in range(2):
+            self.assertEqual(self.apply('offboard', 'codex'), {'state': 'ready', 'step': 'offboarded'})
+        self.assertEqual(self.store.agents(), {})
+        self.assertEqual(read_private(self.config)['agents'], {})
+        self.assertEqual(read_private(self.routes)['senders'], {})
+
+    def test_second_name_for_codex_thread_is_rejected_before_mutation(self):
+        with self.store.transaction() as db:
+            db.execute('INSERT INTO agents VALUES (?,?)', ('other', self.thread))
+        self.connector.agents['other'] = self.thread
+        self.assertEqual(self.apply('onboard', 'codex'), {'state': 'failed', 'step': 'validate'})
+        self.assertEqual(self.connector.agents, {'other': self.thread})
+        self.assertEqual(read_private(self.config)['agents'], {})
+        self.assertFalse((self.root / 'creds' / 'worker.creds').exists())
+        self.receivers.stop.assert_not_called()
+        self.receivers.start.assert_not_called()
+
+    def test_pending_replay_failure_leaves_healthy_receiver_available(self):
+        self.assertEqual(self.apply('onboard', 'codex')['state'], 'ready')
+        endpoint = read_private(self.config)['agents']['worker']
+        self.machine.save_change('offboard', 'worker', endpoint)
+        Path(endpoint['credentials']).unlink()
+        healthy_thread = str(uuid.uuid4())
+        credentials = self.root / 'creds' / 'healthy.creds'
+        write_private(credentials, 'fixture healthy credential')
+        raw = read_private(self.config)
+        raw['agents']['healthy'] = {'session': healthy_thread, 'credentials': str(credentials)}
+        write_private(self.config, encode(raw))
+        with self.store.transaction() as db:
+            db.execute('INSERT INTO agents VALUES (?,?)', ('healthy', healthy_thread))
+        self.connector.agents['healthy'] = healthy_thread
+        with (patch.dict(os.environ, {'CSL_NATS_MACHINE_CONFIG': str(self.metadata)}),
+              patch.dict(sys.modules, {'nats': SimpleNamespace()}),
+              patch('csl_nats_machine.Machine.sender', side_effect=OSError),
+              patch('csl_nats_machine.Receivers.start') as receiver,
+              self.assertLogs('csl_nats_machine', level='WARNING')):
+            start(self.connector, self.config)
+        self.assertEqual([call.args[1] for call in receiver.call_args_list], ['healthy'])
+        self.assertEqual(self.connector.agents, {'healthy': healthy_thread})
+        self.assertEqual(self.store.rows('SELECT name FROM nats_provisioning'), [{'name': 'worker'}])
+        entrant_thread = str(uuid.uuid4())
+        self.connector.attached_threads.add(entrant_thread)
+        self.connector.ready.return_value.call.return_value = {
+            'thread': {'id': entrant_thread, 'status': {'type': 'idle'}},
+        }
+        self.assertEqual(self.apply('onboard', 'codex', name='entrant', thread=entrant_thread),
+                         {'state': 'ready', 'step': 'onboarded'})
+        self.assertEqual(self.receivers.start.call_args.args[1], 'entrant')
+        self.assertEqual(set(self.receivers.start.call_args.args[0]['agents']), {'entrant'})
+        self.assertEqual(self.store.rows('SELECT name FROM nats_provisioning'), [{'name': 'worker'}])
+
+    def test_machine_stop_cancels_pending_progress_without_stopping_siblings(self):
+        self.connector.stop = Event()
+        stop, ready = Event(), Event()
+        with self.store.transaction() as db:
+            db.execute('INSERT INTO agents VALUES (?,?)', ('worker', self.thread))
+        inbox = ClaudeInbox(self.store, 'vi', 'worker', self.thread)
+
+        async def fetch(*args, **kwargs):
+            stop.set()
+            return []
+
+        connection = SimpleNamespace(close=AsyncMock(), is_closed=False)
+        client = SimpleNamespace(connection=connection, broker='fixture',
+                                 pull=AsyncMock(return_value=SimpleNamespace(fetch=fetch)))
+        settings = {'tenant': 'vi', 'agents': {'worker': {'credentials': Path('/fixture/creds')}}}
+        with (patch.dict(sys.modules, {'nats.errors': SimpleNamespace(Error=ConnectionError, TimeoutError=TimeoutError)}),
+              patch.object(Client, 'connect_active', AsyncMock(return_value=client)),
+              patch('csl_nats_renewal.renew_if_due', AsyncMock(return_value=False))):
+            asyncio.run(asyncio.wait_for(
+                receive_loop(self.connector, settings, 'worker', self.thread, self.config, inbox,
+                             stop=stop, ready=ready), timeout=1))
+        self.assertTrue(ready.is_set())
+        self.assertFalse(self.connector.stop.is_set())
+        connection.close.assert_awaited_once()
+
+    def test_provision_broker_reconnect_and_callback_cancellation_preserve_one_writer(self):
+        self.connector.stop = Event()
+        subject = 'csl.vi.adapter.threadripper.provision'
+        entered, release = Event(), Event()
+
+        def apply(body):
+            entered.set()
+            if not release.wait(2):
+                raise RuntimeError('fixture was not released')
+            return {'state': 'ready', 'step': 'offboarded'}
+
+        self.machine.apply = Mock(side_effect=apply)
+
+        async def fixture():
+            callbacks, closed, connections = {}, {}, {}
+            first_east_retry, both_ready, terminal_east_retry = asyncio.Event(), asyncio.Event(), asyncio.Event()
+            servers = ['tls://east:4222', 'tls://north:4222']
+            east, north = servers
+
+            async def connect(*, servers, closed_cb, **kwargs):
+                server, = servers
+                attempts = connections.setdefault(server, [])
+                first_east_attempt = server == east and not attempts
+
+                async def subscribe(subscription, cb):
+                    self.assertEqual(subscription, subject)
+                    callbacks[server] = cb
+
+                async def flush(**kwargs):
+                    if first_east_attempt:
+                        raise ConnectionError('first flush failed')
+                    if server == east:
+                        first_east_retry.set()
+                        if len(attempts) >= 3:
+                            terminal_east_retry.set()
+                    if first_east_retry.is_set() and north in callbacks:
+                        both_ready.set()
+
+                closed[server] = closed_cb
+                connection = SimpleNamespace(subscribe=subscribe, flush=flush, close=AsyncMock())
+                attempts.append(connection)
+                return connection
+
+            settings = {'tenant': 'vi', 'cafile': '/fixture/ca', 'servers': servers}
+
+            def message():
+                return SimpleNamespace(subject=subject, reply='_INBOX.csl.vi.csl-control.provision.fixture',
+                                       data=b'{"action":"offboard","cli":"codex","name":"worker"}',
+                                       respond=AsyncMock())
+
+            with (patch.dict(sys.modules, {'nats': SimpleNamespace(connect=connect),
+                                          'nats.errors': SimpleNamespace(Error=ConnectionError)}),
+                  patch('csl_nats_machine.ssl.create_default_context'),
+                  patch('csl_nats_machine.SUBSCRIBE_RETRY_DELAY', 0),
+                  self.assertLogs('csl_nats_machine', level='WARNING')):
+                task = asyncio.create_task(provision_loop(self.machine, settings))
+                try:
+                    await asyncio.wait_for(both_ready.wait(), timeout=1)
+                    original = asyncio.create_task(callbacks[east](message()))
+                    self.assertTrue(await asyncio.to_thread(entered.wait, 1))
+                    original.cancel()
+                    await asyncio.gather(original, return_exceptions=True)
+                    reply = message()
+                    await callbacks[north](reply)
+                    result = json.loads(reply.respond.await_args.args[0])
+                    self.assertEqual(result, {'state': 'failed', 'step': 'machine_busy'})
+                    self.machine.apply.assert_called_once()
+                    release.set()
+                    await closed[east]()
+                    await asyncio.wait_for(terminal_east_retry.wait(), timeout=1)
+                finally:
+                    release.set()
+                    self.connector.stop.set()
+                    await asyncio.wait_for(task, timeout=1)
+                for attempts in connections.values():
+                    for connection in attempts:
+                        connection.close.assert_awaited_once()
+
+        asyncio.run(fixture())
+
+    def test_claude_hooks_are_session_scoped_and_offboard_preserves_other_hooks(self):
+        settings = self.profile / 'settings.json'
+        unrelated = {'hooks': {'Stop': [{'hooks': [{'type': 'command', 'command': 'existing-command'}]}]}}
+        write_private(settings, encode(unrelated))
+        with patch('csl_bridge_claude_notify.endpoint', return_value='1:100'):
+            self.assertEqual(self.apply('onboard', 'claude')['state'], 'ready')
+        hook = read_private(settings)['hooks']['UserPromptSubmit'][0]['hooks'][0]['command']
+        process = subprocess.run(shlex.split(hook), text=True, capture_output=True, check=True, input=json.dumps({
+            'session_id': str(uuid.uuid4()), 'hook_event_name': 'UserPromptSubmit',
+        }))
+        self.assertEqual((process.stdout, process.stderr), ('', ''))
+        self.assertEqual(self.apply('offboard', 'claude')['state'], 'ready')
+        for event, groups in read_private(settings)['hooks'].items():
+            self.assertEqual(groups, unrelated['hooks'].get(event, []))
+
+    def test_interrupted_change_recovers_on_connector_restart(self):
+        with patch.object(self.machine, 'sender', side_effect=OSError):
+            self.assertEqual(self.apply('onboard', 'codex'), {'state': 'failed', 'step': 'sender_routes'})
+        self.assertEqual(self.store.agents(), {'worker': self.thread})
+        self.assertEqual(read_private(self.config)['agents'], {})
+        Machine(self.receivers, self.metadata).resume_pending()
+        self.assertEqual(read_private(self.config)['agents']['worker']['session'], self.thread)
+        self.assertEqual(self.store.rows('SELECT * FROM nats_provisioning'), [])
