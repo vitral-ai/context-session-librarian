@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1074,6 +1075,12 @@ func TestOperatorMode(t *testing.T) {
 		if err := json.Unmarshal(raw, &history); err != nil || len(history.Messages) != 1 ||
 			history.Messages[0].State != "replied" {
 			t.Fatalf("history missing replied state: %s", raw)
+		}
+		var replay deliveryReceipt
+		replayed := call(a, "send.progress-a", message, "")
+		if err := json.Unmarshal(replayed, &replay); err != nil || replay.State != "replied" || replay.ID != message.ID ||
+			!maps.Equal(replay.Times, history.Messages[0].Times) {
+			t.Fatalf("sender replay did not return stage timestamps: %s", replayed)
 		}
 		var prior time.Time
 		for _, stage := range []string{"queued", "delivered", "woken", "acked", "replied"} {
