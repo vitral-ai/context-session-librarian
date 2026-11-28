@@ -98,9 +98,17 @@ def send_native(connection, token, session, text):
         'priority': 'next', 'message': {'content': text}}) + '\n').encode())
 
 
+def wake_incarnation(session, config=None):
+    record, _, _ = endpoint(config or Path.home() / '.claude', session)
+    return f"{record['pid']}:{record['procStart']}"
+
+
 def wake(session, config=None):
     with native_connection(session, config) as (connection, token):
+        pid, _, _ = struct.unpack('3i', connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        incarnation = f'{pid}:{start_ticks(pid)}'
         send_native(connection, token, session, WAKE_TEXT)
+        return incarnation
 
 
 def notify(home, agent, message_id, config=None):
