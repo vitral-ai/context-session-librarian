@@ -121,6 +121,15 @@ class RecoveryTests(unittest.TestCase):
             recover(self.state, self.request, consent=True)
         self.assertEqual(read_private_json(self.state.root/'credentials.json'), self.credentials)
 
+    def test_challenge_expiring_during_consent_preserves_old_credentials(self):
+        def sign_in(tokens, **options):
+            with patch('csl_sync_recovery.time.time', return_value=4102444801):
+                options['validate'](dict(self.credentials, session_id='new'))
+            tokens._save(dict(self.credentials, session_id='new'))
+        with patch('csl_sync_recovery.Tokens.sign_in', autospec=True, side_effect=sign_in), patch('csl_sync_http.HTTP.request', side_effect=self.attest), self.assertRaisesRegex(SyncError, 'recovery_challenge_expired'):
+            recover(self.state, self.request, consent=True)
+        self.assertEqual(read_private_json(self.state.root/'credentials.json'), self.credentials)
+
     def test_lost_response_retry_is_exact_and_never_automatic(self):
         attempts = []
         def request(url, method, **kwargs):

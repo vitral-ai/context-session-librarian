@@ -143,6 +143,8 @@ def recover(state, request, *, consent=False):
                         def access_token(self):
                             return candidate['access_token']
                     attest(Candidate())
+                    if timestamp(request['expires_at']) <= time.time():
+                        raise SyncError('recovery_challenge_expired')
                     session = candidate.get('session_id')
                     if not isinstance(session, str) or not 0 < len(session) <= 512:
                         raise SyncError('invalid_token_response')
@@ -154,6 +156,8 @@ def recover(state, request, *, consent=False):
                 journal = {'request_sha256': digest, 'consent_session_id': credentials['session_id']}
                 private_json(journal_path, journal, durable=True)
             attest(tokens)
+            if timestamp(request['expires_at']) <= time.time():
+                raise SyncError('recovery_challenge_expired')
             return {'state': 'consent_ready', 'enrollment_id': request['enrollment_id'],
                     'challenge_id': request['challenge_id']}
         attest(tokens)
