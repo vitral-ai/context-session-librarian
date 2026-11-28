@@ -1045,6 +1045,9 @@ func TestOperatorMode(t *testing.T) {
 		service.mu.Lock()
 		clock := service.clock
 		now := clock().Add(time.Minute)
+		if !now.After(service.lastAccepted) {
+			now = service.lastAccepted.Add(time.Minute)
+		}
 		service.clock = func() time.Time { return now }
 		service.mu.Unlock()
 		t.Cleanup(func() {

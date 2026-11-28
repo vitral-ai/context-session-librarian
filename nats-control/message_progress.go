@@ -57,10 +57,13 @@ func (s *Service) recordMessageProgress(ctx context.Context, entry messageRecord
 	}
 	times := state.timestamps(entry.AcceptedAt)
 	if progressRank(state.State) > 0 && times[stage].IsZero() {
-		times[stage] = now
 		if progressRank(stage) > progressRank(state.State) {
+			if !now.After(state.At) {
+				now = state.At.Add(time.Nanosecond)
+			}
 			state.State, state.At = stage, now
 		}
+		times[stage] = now
 		state.Times = times
 		ttl := max(time.Second, entry.AcceptedAt.Add(messageAge).Sub(now))
 		if _, err := s.writeExpiring(ctx, key, state, revision, ttl); err != nil {
