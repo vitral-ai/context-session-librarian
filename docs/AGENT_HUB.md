@@ -284,3 +284,26 @@ releases-orchestrator to cx-rel; comms-orchestrator to nats-control, nats-infra
 and nats-clients. Set each of those three coordinators to own itself. Services
 remain unowned and only the admin machine may register ci-notices. Confirm all
 bindings, queued packet bytes and pair approvals are unchanged after backfill.
+
+### Managed NATS enrollment
+
+Set `CSL_NATS_MACHINE_CONFIG` on the existing connector to an owned mode-0600
+JSON file with `machine`, `credentials`, `credentials_dir`, `mailbox_dir`,
+`claude_configs` (an array of allowed profile directories), `sender_routes`,
+and `launcher` (the stable local CSL entry point). The machine credential is
+separate from the agent credentials and subscribes only to that machine's
+provision subject. Configure the existing adapter file through
+`CSL_NATS_CONFIG`. The connector updates the receiver, native binding, local
+sender enrollment, and the session-scoped hooks for a matched Claude profile.
+
+```sh
+csl agents onboard NAME --cli codex --machine MACHINE --thread UUID --coordinator LEAD --pairs ONE,TWO
+csl agents offboard NAME --nats-config PATH --owner-creds PATH
+csl agents rebind NAME --from-machine OLD --machine NEW --thread UUID --id OPERATION_UUID --nats-config PATH --owner-creds PATH
+```
+
+An authenticated coordinator's onboarding request produces an approval line.
+The owner adds `--nats-config` and `--owner-creds` to approve that line. Both
+native clients need a live session for the delivery test. For a rebind the owner
+must stop the source receiver and remove that local mapping first. Keep the same
+operation ID and arguments if the rebind is interrupted.
