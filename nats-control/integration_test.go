@@ -911,7 +911,7 @@ func TestOperatorMode(t *testing.T) {
 			t.Fatalf("legacy allow changed verified pair: %v", err)
 		}
 		call(pairSender, "ctl.pairs.pair-worker-a", allow, "forbidden")
-		call(sender, "ctl.pairs.sender", pairRequest{Action: "allow", A: "worker-a", B: "pair-worker-b"}, "forbidden")
+		call(sender, "ctl.pairs.sender", pairRequest{Action: "allow", A: "worker-a", B: "worker-b"}, "forbidden")
 		now := time.Now().UTC()
 		send := func(stamp time.Time) Envelope {
 			t.Helper()
@@ -1030,6 +1030,36 @@ func TestOperatorMode(t *testing.T) {
 		}
 		if saved, _, err := readState[messageRecord](ctx, service.state, "message."+queued.ID); err != nil || saved.Sequence == 0 {
 			t.Fatalf("queued message did not publish after confirmation: %+v, %v", saved, err)
+		}
+
+		register("other-coordinator", "orchestrator")
+		register("other-worker", "worker")
+		admin(map[string]any{"action": "set-coordinators", "name": "other-worker", "coordinators": []string{"other-coordinator"}})
+		crossTeam := pairRequest{Action: "allow", A: "other-worker", B: "pair-worker-a"}
+		call(sender, "ctl.pairs.sender", crossTeam, "")
+		call(sender, "ctl.pairs.sender", crossTeam, "")
+		listed := call(sender, "ctl.pairs.sender", pairRequest{Action: "list"}, "")
+		if !strings.Contains(string(listed), "other-worker") {
+			t.Fatalf("cross-team pair missing from list: %s", listed)
+		}
+		crossTeam.Action = "deny"
+		call(sender, "ctl.pairs.sender", crossTeam, "")
+		entries, err = service.messages(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		notices := make(map[string]int)
+		for _, entry := range entries {
+			env := entry.record.Envelope
+			if env.To == "other-coordinator" && env.Kind == "system" && entry.record.Sequence > 0 {
+				notices[env.Body]++
+			}
+		}
+		for _, action := range []string{"allow", "deny"} {
+			body := "sender applied " + action + " to the pair other-worker ↔ pair-worker-a."
+			if notices[body] != 1 {
+				t.Fatalf("expected one cross-team %s notice, got %d", action, notices[body])
+			}
 		}
 	})
 
