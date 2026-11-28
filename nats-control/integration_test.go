@@ -1033,6 +1033,51 @@ func TestOperatorMode(t *testing.T) {
 		}
 	})
 
+	t.Run("ReviewSummaries", func(t *testing.T) {
+		worker := register("review-worker", "worker")
+		reviewer := register("review-agent", "worker")
+		ordinary := register("review-ordinary", "worker")
+		admin(map[string]any{"action": "set-coordinators", "name": "review-worker", "coordinators": []string{"sender"}})
+		for _, endpoint := range []string{"review-agent", "review-ordinary"} {
+			admin(map[string]any{"action": "pairs", "pair_action": "allow", "a": "review-worker", "b": endpoint})
+		}
+		mark := map[string]string{"name": "review-agent"}
+		call(worker, "ctl.set-reviewer.review-worker", mark, "forbidden")
+		call(sender, "ctl.set-reviewer.sender", mark, "")
+		record, _, err := readState[Agent](ctx, service.state, "agent.review-agent")
+		if err != nil || !record.Reviewer {
+			t.Fatalf("reviewer mark not stored: %v", err)
+		}
+		for _, test := range []struct {
+			conn     *nats.Conn
+			from, to string
+			body     string
+			expected string
+		}{
+			{worker, "review-worker", "review-agent", "READY check this\nextra detail", "READY check this"},
+			{reviewer, "review-agent", "review-worker", "APPROVE passed", "APPROVE passed"},
+			{reviewer, "review-agent", "review-worker", "CHANGES requested", "CHANGES requested"},
+			{reviewer, "review-agent", "review-worker", "Working through changes", ""},
+			{ordinary, "review-ordinary", "review-worker", "READY ordinary note", ""},
+		} {
+			env := Envelope{V: 1, ID: randomID(), To: test.to, Kind: "message",
+				CreatedAt: time.Now(), Urgency: "normal", Body: test.body, ClientVersion: "1.3.0+abc"}
+			call(test.conn, "send."+test.from, env, "")
+			call(test.conn, "send."+test.from, env, "")
+			entry, _, err := readState[messageRecord](ctx, service.state, "message."+stableID("review-summary."+env.ID+".sender"))
+			if test.expected == "" {
+				if !errors.Is(err, jetstream.ErrKeyNotFound) {
+					t.Fatalf("ordinary message emitted a review notice: %v", err)
+				}
+				continue
+			}
+			want := fmt.Sprintf("%s → %s (%s) %s", test.from, test.to, env.ID[:8], test.expected)
+			if err != nil || entry.Sequence == 0 || entry.Envelope.Kind != "system" || entry.Envelope.Body != want {
+				t.Fatalf("review summary mismatch: %v", err)
+			}
+		}
+	})
+
 	t.Run("VisibleReplyAndGlobalHistory", func(t *testing.T) {
 		a := register("visible-a", "worker")
 		b := register("visible-b", "worker")
