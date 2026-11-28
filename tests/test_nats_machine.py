@@ -1,4 +1,5 @@
 from pathlib import Path
+import os
 import json
 import shlex
 import subprocess
@@ -10,6 +11,7 @@ from unittest.mock import Mock, patch
 import uuid
 
 from csl_bridge_store import Store, encode
+from csl_nats import start
 from csl_nats_machine import Machine, read_private, write_private
 
 
@@ -26,6 +28,7 @@ class MachineTests(unittest.TestCase):
         self.routes = self.root / 'routes.json'
         self.launcher = Path(__file__).resolve().parents[1] / 'csl'
         self.connector = SimpleNamespace(store=self.store, agents={}, locks={}, waiters={}, ready=Mock(),
+                                         client_only=False, spawn=Mock(),
                                          attached_threads={self.thread}, changed=Condition())
         runtime = self.connector.ready.return_value
         runtime.call.return_value = {'thread': {'id': self.thread, 'status': {'type': 'idle'}}}
@@ -65,6 +68,38 @@ class MachineTests(unittest.TestCase):
         self.assertEqual(self.store.agents(), {})
         self.assertEqual(read_private(self.config)['agents'], {})
         self.assertEqual(read_private(self.routes)['senders'], {})
+
+    def test_second_name_for_codex_thread_is_rejected_before_mutation(self):
+        with self.store.transaction() as db:
+            db.execute('INSERT INTO agents VALUES (?,?)', ('other', self.thread))
+        self.connector.agents['other'] = self.thread
+        self.assertEqual(self.apply('onboard', 'codex'), {'state': 'failed', 'step': 'validate'})
+        self.assertEqual(self.connector.agents, {'other': self.thread})
+        self.assertEqual(read_private(self.config)['agents'], {})
+        self.assertFalse((self.root / 'creds' / 'worker.creds').exists())
+        self.receivers.stop.assert_not_called()
+        self.receivers.start.assert_not_called()
+
+    def test_pending_replay_failure_leaves_healthy_receiver_available(self):
+        self.assertEqual(self.apply('onboard', 'codex')['state'], 'ready')
+        self.machine.save_change('offboard', 'worker', read_private(self.config)['agents']['worker'])
+        healthy_thread = str(uuid.uuid4())
+        credentials = self.root / 'creds' / 'healthy.creds'
+        write_private(credentials, 'fixture healthy credential')
+        raw = read_private(self.config)
+        raw['agents']['healthy'] = {'session': healthy_thread, 'credentials': str(credentials)}
+        write_private(self.config, encode(raw))
+        with self.store.transaction() as db:
+            db.execute('INSERT INTO agents VALUES (?,?)', ('healthy', healthy_thread))
+        self.connector.agents['healthy'] = healthy_thread
+        with (patch.dict(os.environ, {'CSL_NATS_MACHINE_CONFIG': str(self.metadata)}),
+              patch('csl_nats_machine.Machine.sender', side_effect=OSError),
+              patch('csl_nats_machine.Receivers.start') as receiver,
+              self.assertLogs('csl_nats_machine', level='WARNING')):
+            start(self.connector, self.config)
+        self.assertEqual([call.args[1] for call in receiver.call_args_list], ['healthy'])
+        self.assertEqual(self.connector.agents, {'healthy': healthy_thread})
+        self.assertEqual(self.store.rows('SELECT name FROM nats_provisioning'), [{'name': 'worker'}])
 
     def test_claude_hooks_are_session_scoped_and_offboard_preserves_other_hooks(self):
         settings = self.profile / 'settings.json'

@@ -1,6 +1,7 @@
 """Handle owner enrollment requests on an existing configured connector."""
 import asyncio
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -19,6 +20,9 @@ from csl_nats_renewal import JWT_START, SEED_START, claims
 
 HOOK_EVENTS = ('SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop')
 PROVISION_WAIT = 8
+LOG = logging.getLogger(__name__)
+APPLY_ERRORS = (BridgeError, OSError, ValueError, KeyError, TypeError, sqlite3.Error,
+                RuntimeRejected, RuntimeUnavailable)
 
 
 def read_private(path):
@@ -161,14 +165,19 @@ class Machine:
             routes['nats_recipients'] = [recipient for recipient in routes['nats_recipients'] if recipient != name]
         write_private(self.routes, encode(routes))
 
+    @staticmethod
+    def check_binding(db, name, session):
+        rows = db.execute('SELECT name,thread FROM agents WHERE name=? OR thread=?', (name, session)).fetchall()
+        if any((row['name'], row['thread']) != (name, session) for row in rows):
+            raise BridgeError('Provision request conflicts with an existing local registration')
+        return bool(rows)
+
     def binding(self, store, name, session, enabled):
         with store.transaction() as db:
-            current = db.execute('SELECT thread FROM agents WHERE name=?', (name,)).fetchone()
-            if current and current['thread'] != session:
-                raise BridgeError('Provision request conflicts with an existing local registration')
-            if enabled:
-                db.execute('INSERT OR IGNORE INTO agents VALUES (?,?)', (name, session))
-            elif current:
+            current = self.check_binding(db, name, session)
+            if enabled and not current:
+                db.execute('INSERT INTO agents VALUES (?,?)', (name, session))
+            elif not enabled and current:
                 db.execute('DELETE FROM agents WHERE name=? AND thread=?', (name, session))
 
     def set_binding(self, endpoint, tenant, name, enabled):
@@ -215,15 +224,22 @@ class Machine:
             db.execute('DELETE FROM nats_provisioning WHERE name=?', (name,))
 
     def resume_pending(self):
+        failed = set()
         for row in self.connector.store.rows('SELECT * FROM nats_provisioning'):
-            self.complete_change(row['action'], row['name'], decode(row['endpoint']))
+            name = row['name']
+            try:
+                self.complete_change(row['action'], name, decode(row['endpoint']))
+            except APPLY_ERRORS:
+                failed.add(name)
+                self.connector.agents.pop(name, None)
+                LOG.warning('NATS provisioning deferred for %s at %s', name, self.step)
+        return failed
 
     def apply(self, body):
         self.step = 'validate'
         try:
             return self.apply_request(decode(body))
-        except (BridgeError, OSError, ValueError, KeyError, TypeError, sqlite3.Error,
-                RuntimeRejected, RuntimeUnavailable):
+        except APPLY_ERRORS:
             return {'state': 'failed', 'step': self.step}
 
     def apply_request(self, request):
@@ -252,6 +268,14 @@ class Machine:
         if set(request) != {'action', 'name', 'cli', 'thread', 'jwt', 'seed'}:
             raise BridgeError('Unexpected onboard fields')
         session = identifier(request['thread'])
+        bindings = self.connector.store.rows('SELECT name,endpoint FROM nats_provisioning WHERE name!=?', (name,))
+        others = [value for other, value in raw['agents'].items() if other != name]
+        others.extend(decode(row['endpoint']) for row in bindings)
+        if any(value and value['session'] == session for value in others):
+            raise BridgeError('This native session already belongs to another local agent')
+        if cli == 'codex':
+            with self.connector.store.transaction() as db:
+                self.check_binding(db, name, session)
         if previous and previous['session'] != session:
             raise BridgeError('Remove the previous local binding first')
         credentials = (Path(previous['credentials']).expanduser()
@@ -296,7 +320,7 @@ async def provision_loop(machine_adapter, settings):
     subject = f'{root}.adapter.{machine_adapter.label}.provision'
     reply_prefix = f'_INBOX.{root}.csl-control.provision.'
     connection = await nats.connect(
-        servers=settings['servers'], tls=ssl.create_default_context(cafile=settings['cafile']),
+        servers=settings['servers'], tls=ssl.create_default_context(cafile=str(Path(settings['cafile']).expanduser())),
         user_credentials=str(machine_adapter.credentials), connect_timeout=3,
         max_reconnect_attempts=2, error_cb=report_nats_error,
     )

@@ -855,8 +855,10 @@ def start(connector, config_path):
     machine_config = os.environ.get('CSL_NATS_MACHINE_CONFIG')
     machine = Machine(receivers, machine_config) if machine_config else None
     if machine:
-        machine.resume_pending()
+        failed = machine.resume_pending()
         settings = config(config_path)
+        for agent in failed:
+            settings['agents'].pop(agent, None)
     for agent, endpoint in settings['agents'].items():
         if endpoint.get('cli') == 'claude':
             store = Store(endpoint['mailbox_home'])
