@@ -168,7 +168,9 @@ func (s *Service) enrollment(ctx context.Context, body []byte) (enrollmentResult
 	}) {
 		return failed("install_mapping"), nil
 	}
-	id := stableID("onboard." + request.Name + "." + request.Thread)
+	// Each issuance has its own witness. An ACK from an older installation
+	// cannot satisfy a retried enrollment.
+	id := stableID("onboard." + request.Name + "." + request.Thread + "." + cred.JWT)
 	s.mu.Lock()
 	err := s.activeAgent(ctx, request.Name)
 	if err == nil {

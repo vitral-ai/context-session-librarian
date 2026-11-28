@@ -1037,114 +1037,139 @@ func TestOperatorMode(t *testing.T) {
 		}
 	})
 
-	t.Run("OwnerEnrollment", func(t *testing.T) {
-		provisionCred := fixtureCredentials(t, account, "provision",
-			[]string{"csl.vi.adapter.*.provision"}, []string{"_INBOX.csl.vi.csl-control.provision.>"})
-		provision, err := nats.Connect(url, nats.UserJWTAndSeed(provisionCred.JWT, provisionCred.Seed),
-			nats.CustomInboxPrefix("_INBOX.csl.vi.csl-control.provision"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(provision.Close)
-		adapter := fixtureConnect(t, url, "fixture-machine", fixtureCredentials(t, account, "fixture-machine",
-			[]string{"_INBOX.csl.vi.csl-control.provision.>"}, []string{"csl.vi.adapter.fixture.provision"}))
-		requests, err := adapter.SubscribeSync("csl.vi.adapter.fixture.provision")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := adapter.Flush(); err != nil {
-			t.Fatal(err)
-		}
-		service.mu.Lock()
-		service.config.ProvisionConn = provision
-		service.mu.Unlock()
-		const name = "enrolled-worker"
-		input := enrollmentRequest{Action: "onboard", Name: name, Machine: "fixture", CLI: "codex",
-			Thread: "6f84c0a7-a072-418c-8cb6-0a1fcfa62f95", Coordinator: "sender"}
-		foreign := input
-		foreign.Coordinator = "other-coordinator"
-		call(sender, "ctl.onboard.sender", foreign, "forbidden")
-		var requested enrollmentResult
-		raw := call(sender, "ctl.onboard.sender", input, "")
-		if err := json.Unmarshal(raw, &requested); err != nil || requested.State != "pending_approval" ||
-			!strings.HasPrefix(requested.ApprovalLine, "csl agents onboard "+name+" ") {
-			t.Fatalf("bad approval response: %s", raw)
-		}
-		if _, _, err := readState[Agent](ctx, service.state, "agent."+name); !errors.Is(err, jetstream.ErrKeyNotFound) {
-			t.Fatalf("coordinator request created an agent: %v", err)
-		}
-		sendOwner := func(request enrollmentRequest) <-chan *nats.Msg {
-			t.Helper()
-			body, err := json.Marshal(request)
+	for _, cli := range []string{"claude", "codex"} {
+		t.Run("OwnerEnrollment/"+cli, func(t *testing.T) {
+			provisionCred := fixtureCredentials(t, account, "provision",
+				[]string{"csl.vi.adapter.*.provision"}, []string{"_INBOX.csl.vi.csl-control.provision.>"})
+			provision, err := nats.Connect(url, nats.UserJWTAndSeed(provisionCred.JWT, provisionCred.Seed),
+				nats.CustomInboxPrefix("_INBOX.csl.vi.csl-control.provision"))
 			if err != nil {
 				t.Fatal(err)
 			}
-			out := make(chan *nats.Msg, 1)
-			go func() {
-				reply, _ := owner.RequestWithContext(ctx, "csl.vi.ctl.admin.owner", body)
-				out <- reply
-			}()
-			return out
-		}
-		expectProvision := func(action string) provisionRequest {
-			t.Helper()
-			msg, err := requests.NextMsg(5 * time.Second)
+			t.Cleanup(provision.Close)
+			adapter := fixtureConnect(t, url, "fixture-machine", fixtureCredentials(t, account, "fixture-machine",
+				[]string{"_INBOX.csl.vi.csl-control.provision.>"}, []string{"csl.vi.adapter.fixture.provision"}))
+			requests, err := adapter.SubscribeSync("csl.vi.adapter.fixture.provision")
 			if err != nil {
 				t.Fatal(err)
 			}
-			var payload provisionRequest
-			if err := json.Unmarshal(msg.Data, &payload); err != nil || payload.Action != action || payload.Name != name {
-				t.Fatalf("invalid machine RPC for %s: %v", action, err)
-			}
-			if err := msg.Respond([]byte(`{"state":"ready"}`)); err != nil {
+			if err := adapter.Flush(); err != nil {
 				t.Fatal(err)
 			}
-			return payload
-		}
-		expectResult := func(replies <-chan *nats.Msg, state string) {
-			t.Helper()
-			var result enrollmentResult
-			reply := <-replies
-			if reply == nil || json.Unmarshal(reply.Data, &result) != nil || result.State != state || result.Step != "complete" {
-				t.Fatalf("unexpected owner enrollment result: %+v", result)
+			service.mu.Lock()
+			service.config.ProvisionConn = provision
+			service.mu.Unlock()
+			name := "enrolled-" + cli
+			input := enrollmentRequest{Action: "onboard", Name: name, Machine: "fixture", CLI: cli,
+				Thread: "6f84c0a7-a072-418c-8cb6-0a1fcfa62f95", Coordinator: "sender"}
+			foreign := input
+			foreign.Coordinator = "other-coordinator"
+			call(sender, "ctl.onboard.sender", foreign, "forbidden")
+			var requested enrollmentResult
+			raw := call(sender, "ctl.onboard.sender", input, "")
+			if err := json.Unmarshal(raw, &requested); err != nil || requested.State != "pending_approval" ||
+				!strings.HasPrefix(requested.ApprovalLine, "csl agents onboard "+name+" ") {
+				t.Fatalf("bad approval response: %s", raw)
 			}
-			if strings.Contains(string(reply.Data), "seed") || strings.Contains(string(reply.Data), "jwt") {
-				t.Fatal("owner response included credentials")
+			if _, _, err := readState[Agent](ctx, service.state, "agent."+name); !errors.Is(err, jetstream.ErrKeyNotFound) {
+				t.Fatalf("coordinator request created an agent: %v", err)
 			}
-		}
-		onboard := sendOwner(input)
-		payload := expectProvision("onboard")
-		if payload.JWT == "" || payload.Seed == "" || payload.Thread != input.Thread || payload.CLI != input.CLI {
-			t.Fatal("machine RPC missing mapper fields")
-		}
-		worker := fixtureConnect(t, url, name, credentials{JWT: payload.JWT, Seed: payload.Seed})
-		testID := stableID("onboard." + name + "." + input.Thread)
-		if !awaitEnrollment(ctx, func() (bool, error) {
-			record, _, err := readState[messageRecord](ctx, service.state, "message."+testID)
-			if errors.Is(err, jetstream.ErrKeyNotFound) {
-				return false, nil
+			sendOwner := func(request enrollmentRequest) <-chan *nats.Msg {
+				t.Helper()
+				body, err := json.Marshal(request)
+				if err != nil {
+					t.Fatal(err)
+				}
+				out := make(chan *nats.Msg, 1)
+				go func() {
+					reply, _ := owner.RequestWithContext(ctx, "csl.vi.ctl.admin.owner", body)
+					out <- reply
+				}()
+				return out
 			}
-			return record.Sequence != 0, err
-		}) {
-			t.Fatal("test failed to reach the inbox")
-		}
-		select {
-		case <-onboard:
-			t.Fatal("owner received success before the delivery ACK")
-		default:
-		}
-		call(worker, "ctl.receipt."+name, sendResult{testID, "acked"}, "")
-		expectResult(onboard, "onboarded")
-		offboard := sendOwner(enrollmentRequest{Action: "offboard", Name: name})
-		payload = expectProvision("offboard")
-		if payload.JWT != "" || payload.Seed != "" {
-			t.Fatal("offboard unnecessarily included credentials")
-		}
-		if err := service.ApplyRevocations(ctx); err != nil {
-			t.Fatal(err)
-		}
-		expectResult(offboard, "offboarded")
-	})
+			expectProvision := func(action string) provisionRequest {
+				t.Helper()
+				msg, err := requests.NextMsg(5 * time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var payload provisionRequest
+				if err := json.Unmarshal(msg.Data, &payload); err != nil || payload.Action != action || payload.Name != name {
+					t.Fatalf("invalid machine RPC for %s: %v", action, err)
+				}
+				if err := msg.Respond([]byte(`{"state":"ready"}`)); err != nil {
+					t.Fatal(err)
+				}
+				return payload
+			}
+			expectResult := func(replies <-chan *nats.Msg, state string) {
+				t.Helper()
+				var result enrollmentResult
+				reply := <-replies
+				if reply == nil || json.Unmarshal(reply.Data, &result) != nil || result.State != state || result.Step != "complete" {
+					t.Fatalf("unexpected owner enrollment result: %+v", result)
+				}
+				if strings.Contains(string(reply.Data), "seed") || strings.Contains(string(reply.Data), "jwt") {
+					t.Fatal("owner response included credentials")
+				}
+			}
+			onboard := sendOwner(input)
+			payload := expectProvision("onboard")
+			if payload.JWT == "" || payload.Seed == "" || payload.Thread != input.Thread || payload.CLI != input.CLI {
+				t.Fatal("machine RPC missing mapper fields")
+			}
+			worker := fixtureConnect(t, url, name, credentials{JWT: payload.JWT, Seed: payload.Seed})
+			testID := stableID("onboard." + name + "." + input.Thread + "." + payload.JWT)
+			if !awaitEnrollment(ctx, func() (bool, error) {
+				record, _, err := readState[messageRecord](ctx, service.state, "message."+testID)
+				if errors.Is(err, jetstream.ErrKeyNotFound) {
+					return false, nil
+				}
+				return record.Sequence != 0, err
+			}) {
+				t.Fatal("test failed to reach the inbox")
+			}
+			select {
+			case <-onboard:
+				t.Fatal("owner received success before the delivery ACK")
+			default:
+			}
+			call(worker, "ctl.receipt."+name, sendResult{testID, "acked"}, "")
+			expectResult(onboard, "onboarded")
+			retry := sendOwner(input)
+			payload = expectProvision("onboard")
+			retryID := stableID("onboard." + name + "." + input.Thread + "." + payload.JWT)
+			if retryID == testID {
+				t.Fatal("re-enrollment reused a previous delivery witness")
+			}
+			if !awaitEnrollment(ctx, func() (bool, error) {
+				record, _, err := readState[messageRecord](ctx, service.state, "message."+retryID)
+				if errors.Is(err, jetstream.ErrKeyNotFound) {
+					return false, nil
+				}
+				return record.Sequence != 0, err
+			}) {
+				t.Fatal("re-enrollment did not publish a new delivery test")
+			}
+			select {
+			case <-retry:
+				t.Fatal("previous ACK satisfied the new enrollment")
+			default:
+			}
+			reloaded := fixtureConnect(t, url, name, credentials{JWT: payload.JWT, Seed: payload.Seed})
+			call(reloaded, "ctl.receipt."+name, sendResult{retryID, "acked"}, "")
+			expectResult(retry, "onboarded")
+			offboard := sendOwner(enrollmentRequest{Action: "offboard", Name: name})
+			payload = expectProvision("offboard")
+			if payload.JWT != "" || payload.Seed != "" {
+				t.Fatal("offboard unnecessarily included credentials")
+			}
+			if err := service.ApplyRevocations(ctx); err != nil {
+				t.Fatal(err)
+			}
+			expectResult(offboard, "offboarded")
+		})
+	}
 
 	t.Run("MessageSnapshot", func(t *testing.T) {
 		const count = 512
