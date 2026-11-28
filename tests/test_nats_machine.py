@@ -14,7 +14,7 @@ import uuid
 
 from csl_bridge_store import Store, encode
 from csl_nats import ClaudeInbox, Client, receive_loop, start
-from csl_nats_machine import Machine, read_private, write_private
+from csl_nats_machine import Machine, provision_loop, read_private, write_private
 
 
 class MachineTests(unittest.TestCase):
@@ -140,6 +140,48 @@ class MachineTests(unittest.TestCase):
         self.assertTrue(ready.is_set())
         self.assertFalse(self.connector.stop.is_set())
         connection.close.assert_awaited_once()
+
+    def test_provision_subscribes_to_both_independent_brokers(self):
+        self.connector.stop = Event()
+        subject = 'csl.vi.adapter.threadripper.provision'
+
+        async def fixture():
+            callbacks = {}
+            connections = {}
+
+            async def connect(*, servers, **kwargs):
+                server, = servers
+                async def subscribe(subscription, cb):
+                    self.assertEqual(subscription, subject)
+                    callbacks[server] = cb
+                    if len(callbacks) == 2:
+                        subscribed.set()
+                connection = SimpleNamespace(subscribe=subscribe, flush=AsyncMock(), close=AsyncMock())
+                connections[server] = connection
+                return connection
+
+            subscribed = asyncio.Event()
+            servers = ['tls://east:4222', 'tls://north:4222']
+            settings = {'tenant': 'vi', 'cafile': '/fixture/ca', 'servers': servers}
+            with (patch.dict(sys.modules, {'nats': SimpleNamespace(connect=connect),
+                                          'nats.errors': SimpleNamespace(Error=ConnectionError)}),
+                  patch('csl_nats_machine.ssl.create_default_context')):
+                task = asyncio.create_task(provision_loop(self.machine, settings))
+                try:
+                    await asyncio.wait_for(subscribed.wait(), timeout=1)
+                    message = SimpleNamespace(subject=subject, reply='_INBOX.csl.vi.csl-control.provision.fixture',
+                                              data=b'{"action":"offboard","cli":"codex","name":"worker"}',
+                                              respond=AsyncMock())
+                    await callbacks[servers[0]](message)
+                    message.respond.assert_awaited_once()
+                    self.assertEqual(set(callbacks), set(servers))
+                finally:
+                    self.connector.stop.set()
+                    await asyncio.wait_for(task, timeout=1)
+                for connection in connections.values():
+                    connection.close.assert_awaited_once()
+
+        asyncio.run(fixture())
 
     def test_claude_hooks_are_session_scoped_and_offboard_preserves_other_hooks(self):
         settings = self.profile / 'settings.json'
