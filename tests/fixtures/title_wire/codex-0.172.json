@@ -1,0 +1,118 @@
+{
+  "provenance": "Native Codex 0.172.0 wire shape; all text, paths and IDs replaced.",
+  "records": [
+    {
+      "type": "session_meta",
+      "payload": {
+        "id": "00000000-0000-4000-8000-000000000006",
+        "cli_version": "0.172.0",
+        "cwd": "/synthetic/project"
+      }
+    },
+    {
+      "type": "response_item",
+      "payload": {
+        "type": "message",
+        "role": "developer",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "[redacted developer content]"
+          }
+        ]
+      }
+    },
+    {
+      "type": "response_item",
+      "payload": {
+        "type": "message",
+        "role": "developer",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "[redacted developer content]"
+          },
+          {
+            "type": "input_text",
+            "text": "[redacted developer content]"
+          },
+          {
+            "type": "input_text",
+            "text": "[redacted developer content]"
+          },
+          {
+            "type": "input_text",
+            "text": "[redacted developer content]"
+          },
+          {
+            "type": "input_text",
+            "text": "[redacted developer content]"
+          }
+        ]
+      }
+    },
+    {
+      "type": "response_item",
+      "payload": {
+        "type": "message",
+        "role": "developer",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "[redacted developer content]"
+          }
+        ]
+      }
+    },
+    {
+      "type": "response_item",
+      "payload": {
+        "type": "message",
+        "role": "developer",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "[redacted developer content]"
+          }
+        ]
+      }
+    },
+    {
+      "type": "response_item",
+      "payload": {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "# AGENTS.md instructions\n[redacted injected content]"
+          },
+          {
+            "type": "input_text",
+            "text": "<environment_context>\n[redacted injected content]"
+          }
+        ]
+      }
+    },
+    {
+      "type": "response_item",
+      "payload": {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "Respond to greeting"
+          }
+        ]
+      }
+    }
+  ],
+  "index": [
+    {
+      "id": "00000000-0000-4000-8000-000000000006",
+      "thread_name": "Respond to greeting",
+      "updated_at": "2026-11-28T00:00:00Z"
+    }
+  ]
+}

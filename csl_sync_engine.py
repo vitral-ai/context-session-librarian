@@ -486,6 +486,8 @@ class Collector:
             snapshot = {'files': planned, 'view': {'generation': local['view']['generation'], 'last_seq': last_seq}, 'package': package}
             path = '/sessions/' + segment(provider) + '/' + segment(native_id)
             body = {k: metadata.get(k) for k in ['title','cwd','repository','created_at','updated_at','model','record_count','byte_count','parent','origin','state']}
+            if metadata.get('title_policy_version') == 1:
+                body['title_policy_version'] = 1
             binding_revision = ''
             if self.state.get('settings', {}).get('kind') == 'workload':
                 host_id = metadata.get('host_id')

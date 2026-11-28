@@ -49,6 +49,7 @@ class CachedProviders:
         self.root = private_directory(Path(state_root) / 'provider-cache')
         self.entries, self.hashes, self.reused, self.listed = {}, {}, set(), {}
         self.identities = {}
+        self.title_indexes = {}
 
     def sources(self, provider, path, home, entry=None):
         paths = [path]
@@ -256,7 +257,7 @@ class CachedProviders:
                 paths = self.sources(provider, path, home, entry)
                 stamp = self.fingerprint(paths, home)
                 elapsed = self.clock() - entry['checked_at'] if entry else -1
-                reusable = bool(entry and entry.get('schema') == 2 and entry.get('title_version') == 2 and entry.get('index_valid', True))
+                reusable = bool(entry and entry.get('schema') == 2 and entry.get('title_version') == 3 and entry.get('index_valid', True))
                 reuse = bool(reusable and entry.get('fingerprint') == stamp and
                              0 <= elapsed < self.verify_seconds)
                 if not reuse and reusable and entry.get('fingerprint') == stamp:
@@ -267,6 +268,15 @@ class CachedProviders:
                         reuse = True
                 if not reuse:
                     entry = self.prepare(provider, path, home, paths, stamp, directory, entry)
+                    private_json(info_path, entry)
+                if provider == 'codex':
+                    index_stamp, names = self.thread_titles(home)
+                    entry['title_index_stamp'] = index_stamp
+                    title = names.get(entry['metadata']['native_id'], (None, entry['transcript_title']))[1]
+                    if entry['metadata']['title'] != title:
+                        entry['metadata']['title'] = title
+                        if entry['package'].get('available'):
+                            entry['package']['manifest']['sessions'][0]['title'] = title
                     private_json(info_path, entry)
                 paths = [home / row[0] for row in entry['fingerprint']]
                 sid = entry['metadata']['native_id']
@@ -298,6 +308,19 @@ class CachedProviders:
                 self.reused.discard(key)
         return sorted(rows, key=lambda r: (r.get('updated_at') or '', r['native_id']), reverse=True)
 
+    def thread_stamp(self, home):
+        path = home / 'session_index.jsonl'
+        try: return self.fingerprint([path], home) if path.exists() else []
+        except OSError: return []
+
+    def thread_titles(self, home):
+        stamp = self.thread_stamp(home)
+        cached = self.title_indexes.get(home)
+        if cached is None or cached[0] != stamp:
+            cached = (stamp, self.module._thread_titles(home))
+            self.title_indexes[home] = cached
+        return cached
+
     def changed(self):
         """A cheap wake hint, never evidence of integrity or completeness."""
         for provider, (home, previous_paths) in self.listed.items():
@@ -306,6 +329,7 @@ class CachedProviders:
             for (p, _), (_, entry, paths, root) in self.entries.items():
                 if p != provider or root != home: continue
                 try:
+                    if provider == 'codex' and self.thread_stamp(home) != entry.get('title_index_stamp'): return True
                     actual = self.sources(provider, paths[0], home, entry)
                     if self.fingerprint(actual, home) != entry['fingerprint']: return True
                 except (OSError, SyncError, ValueError): return True
@@ -403,7 +427,7 @@ class CachedProviders:
                 reason = 'history_base_attached_thread_unverified'
             package = ({'available': False, 'reason': reason, 'descriptor_version': 1, 'manifest': None, 'members': []}
                        if reason else self.module._package_mapping(provider, metadata['native_id'], frozen.suffix, metadata, inventory, nodes=nodes))
-            return {'schema': 2, 'title_version': 2, 'metadata': metadata, 'inventory': inventory, 'package': package,
+            return {'schema': 2, 'title_version': 3, 'transcript_title': metadata['title'], 'metadata': metadata, 'inventory': inventory, 'package': package,
                     'index_valid': True,
                     'view_binding': binding,
                     'graph_rollouts': [n.rollout_id for n in nodes[:-1]] if nodes else [],
