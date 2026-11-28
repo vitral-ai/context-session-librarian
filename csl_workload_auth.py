@@ -26,10 +26,19 @@ REPLAY_SECONDS = 30
 TERMINAL = {'invalid_grant', 'session_revoked', 'access_denied'}
 JOURNAL_FIELDS = {'version', 'binding', 'thumbprint', 'phase', 'boot', 'deadline', 'device_code', 'nonce',
     'interval', 'next_poll', 'account_id', 'device_id', 'access_token', 'refresh_token', 'expires_boot',
-    'expires_wall', 'request_started', 'replay_used', 'fields', 'managed_assignment', 'managed_issuer'}
+    'expires_wall', 'request_started', 'replay_used', 'fields', 'managed_assignment', 'managed_issuer', 'session_id'}
 
 POOL_ISSUER = 'vitral-pool-controller'
 CONNECT_ISSUER = 'vitral-connect-enrollment'
+
+
+def session_id(value):
+    return isinstance(value, str) and re.fullmatch(r'ses_[A-Za-z0-9_-]{1,124}', value) is not None
+
+
+def pool_device(value, binding):
+    return (isinstance(value, str) and re.fullmatch(r'pooldev_[a-f0-9]{64}', value) is not None
+            and 'managed_assignment' in binding and binding.get('managed_issuer', POOL_ISSUER) == POOL_ISSUER)
 
 
 def managed_binding(value):
@@ -154,7 +163,8 @@ class WorkloadTokens:
             if phase in ('ready', 'refresh_inflight'):
                 token_text(value.get('access_token')); unb64(value.get('refresh_token'), 32)
                 if (not isinstance(value.get('account_id'), str) or not re.fullmatch(r'[a-f0-9]{24}', value['account_id'])
-                        or not isinstance(value.get('device_id'), str) or not re.fullmatch(r'ses_[A-Za-z0-9_-]{1,124}', value['device_id'])):
+                        or not (session_id(value.get('device_id')) or pool_device(value.get('device_id'), value))
+                        or not session_id(value.get('session_id', value.get('device_id')))):
                     raise ValueError()
                 for field in ('expires_boot', 'expires_wall'): number(value.get(field), 10**12)
             if phase == 'refresh_inflight':
@@ -307,20 +317,27 @@ class WorkloadTokens:
         access = token_text(response.get('access_token'))
         refresh = response.get('refresh_token'); unb64(refresh, 32)
         lifetime = number(response.get('expires_in'), 3600)
-        account, device = response.get('account'), response.get('device_id')
+        account, device, sid = response.get('account'), response.get('device_id'), response.get('session_id')
+        stable_pool = pool_device(device, value)
         if (not isinstance(account, dict) or not isinstance(account.get('id'), str)
                 or not re.fullmatch(r'[a-f0-9]{24}', account['id']) or not isinstance(device, str)
-                or not re.fullmatch(r'ses_[A-Za-z0-9_-]{1,124}', device)
-                or response.get('session_id') != device or response.get('scope') not in (SCOPES, 'offline_access session_sync')):
+                or not (session_id(device) or stable_pool) or not session_id(sid)
+                or (not stable_pool and sid != device) or response.get('scope') not in (SCOPES, 'offline_access session_sync')):
             raise SyncError('workload_auth_response_refused')
-        if value.get('account_id', account['id']) != account['id'] or value.get('device_id', device) != device:
+        if (value.get('account_id', account['id']) != account['id'] or value.get('device_id', device) != device
+                or value.get('session_id', sid) != sid):
             raise SyncError('workload_identity_binding_changed')
         claims = jwt_payload(access)
         if (claims.get('iss') != self.origin.issuer or claims.get('client_id') != CLIENT_ID
-                or claims.get('sub') != account['id'] or claims.get('sid') != device or claims.get('device_id') != device
+                or claims.get('sub') != account['id'] or claims.get('sid') != sid or claims.get('device_id') != device
                 or claims.get('aud') != [AUDIENCE] or claims.get('scope') not in (SCOPES, 'offline_access session_sync')
                 or claims.get('cnf') != {'jkt': value['thumbprint']} or claims.get('token_use') != 'native_access'):
             raise SyncError('workload_identity_binding_changed')
+        if stable_pool:
+            assignment = value['managed_assignment']
+            if claims.get('managed_assignment') != {'environment_id': assignment['environment_id'],
+                                                     'generation': str(assignment['generation'])}:
+                raise SyncError('workload_identity_binding_changed')
         wall = self.wall_clock()
         expires_at = number(claims.get('exp'), 10**12)
         if expires_at <= wall or expires_at > wall+lifetime+30:
@@ -330,7 +347,7 @@ class WorkloadTokens:
         self._public(value); self._check(write_deadline)
         if expires_at <= self.wall_clock(): raise SyncError('workload_auth_deadline')
         result = {'version': 1, 'binding': self.binding, 'thumbprint': value['thumbprint'], 'phase': 'ready',
-            'account_id': account['id'], 'device_id': device, 'access_token': access, 'refresh_token': refresh,
+            'account_id': account['id'], 'device_id': device, 'session_id': sid, 'access_token': access, 'refresh_token': refresh,
             'boot': self.boot(), 'expires_boot': expires_boot, 'expires_wall': expires_at}
         for field in ('managed_assignment', 'managed_issuer'):
             if field in value:
@@ -341,7 +358,7 @@ class WorkloadTokens:
 
     def _terminal(self, value, phase='revoked'):
         result = {key: value[key] for key in ('version', 'binding', 'thumbprint', 'account_id', 'device_id',
-                                             'managed_assignment', 'managed_issuer') if key in value}
+                                             'managed_assignment', 'managed_issuer', 'session_id') if key in value}
         result['phase'] = phase
         self._write(result)
 

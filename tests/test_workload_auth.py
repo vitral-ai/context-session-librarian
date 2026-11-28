@@ -136,6 +136,62 @@ class WorkloadAuthTests(unittest.TestCase):
         } | overrides
         return '.'.join((b64(canonical({'alg': 'RS256'})), b64(canonical(claims)), b64(b'test-signature')))
 
+    def stable_pool(self, generation=4):
+        device = 'pooldev_' + 'a'*64
+        self.issuer.mutate = lambda c: c.update(device_id=device, managed_assignment={
+            'environment_id': '87654321-1234-4321-8432-123456789abc', 'generation': str(generation)})
+        self.issuer.mutate_response = lambda r: r.update(device_id=device)
+        return device
+
+    def test_pool_device_survives_new_assignment_with_fresh_credentials(self):
+        device = self.stable_pool()
+        client = self.client(); client.enroll_managed(self.assignment())
+        self.assertEqual(client.status()['device_id'], device)
+        self.assertEqual(self.journal()['session_id'], DEVICE)
+        client.access_token(force_refresh=True)
+        self.assertEqual(self.journal()['device_id'], device)
+        # Pool replacement has a new private auth root and key, not a copied journal.
+        self.root = self.root/'replacement'
+        self.root.mkdir()
+        self.key = Key(); self.key.raw = b'z'*32
+        self.issuer.key = self.key
+        self.stable_pool(5)
+        old_mutate = self.issuer.mutate
+        self.issuer.mutate = lambda c: (old_mutate(c), c.update(sid='ses_new-generation'))
+        self.issuer.mutate_response = lambda r: r.update(device_id=device, session_id='ses_new-generation')
+        self.client().enroll_managed(self.assignment(generation=5))
+        self.assertEqual(self.journal()['device_id'], device)
+        self.assertEqual(self.journal()['session_id'], 'ses_new-generation')
+
+    def test_stable_pool_refresh_cannot_change_credential_session(self):
+        self.stable_pool()
+        client = self.client(); client.enroll_managed(self.assignment())
+        old = self.issuer.mutate
+        self.issuer.mutate = lambda c: (old(c), c.update(sid='ses_other'))
+        self.issuer.mutate_response = lambda r: r.update(device_id='pooldev_'+'a'*64, session_id='ses_other')
+        with self.assertRaisesRegex(SyncError, 'refresh_outcome_unknown'):
+            client.access_token(force_refresh=True)
+        self.assertEqual(self.journal()['phase'], 'refresh_inflight')
+
+    def test_stable_pool_requires_exact_signed_assignment(self):
+        for assignment in (None, {'environment_id': '87654321-1234-4321-8432-123456789abc', 'generation': '5'},
+                           {'environment_id': '87654321-1234-4321-8432-123456789abc', 'generation': 4}):
+            with self.subTest(assignment=assignment):
+                self.stable_pool()
+                self.issuer.mutate = lambda c: c.update(device_id='pooldev_'+'a'*64, managed_assignment=assignment)
+                with self.assertRaisesRegex(SyncError, 'workload_identity_binding_changed'):
+                    self.client().enroll_managed(self.assignment())
+                self.assertFalse((self.root/'auth/workload-auth.json').exists())
+
+    def test_stable_pool_device_refuses_person_approval_and_connect(self):
+        self.stable_pool()
+        client = self.client(); client.begin(); self.clock.advance(5)
+        with self.assertRaisesRegex(SyncError, 'workload_auth_response_refused'):
+            client.poll()
+        (self.root/'auth/workload-auth.json').unlink()
+        with self.assertRaisesRegex(SyncError, 'workload_auth_response_refused'):
+            self.client().enroll_connect(self.assignment(iss=CONNECT_ISSUER))
+
     def test_managed_enrollment_uses_bound_proof_and_existing_refresh(self):
         client = self.client()
         self.assertEqual(client.managed_identity(), {'workload_jkt': b64(self.key.public()[1]), 'state': 'signed_out'})
