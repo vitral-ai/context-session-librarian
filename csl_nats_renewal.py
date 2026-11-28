@@ -41,6 +41,28 @@ def current_claims(path):
         raise BridgeError('Invalid NATS credentials file') from None
 
 
+def enrollment_ack_proof(path, message_id):
+    import nkeys
+    from csl_bridge_store import identifier
+    from csl_nats import private_file
+
+    try:
+        with private_file(path).open(encoding='ascii') as stream:
+            text = stream.read(16385)
+        if len(text) > 16384:
+            raise ValueError
+        lines = text.splitlines()
+        seed = lines[lines.index(SEED_START) + 1]
+        key = nkeys.from_seed(seed.encode('ascii'))
+        try:
+            signature = key.sign(f'csl-onboard:{identifier(message_id)}'.encode('ascii'))
+        finally:
+            key.wipe()
+        return base64.b64encode(signature).decode('ascii')
+    except Exception:
+        raise BridgeError('Could not sign enrollment ACK with the installed credential') from None
+
+
 def account(claim):
     return claim.get('nats', {}).get('issuer_account') or claim['iss']
 

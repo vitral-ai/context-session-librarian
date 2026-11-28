@@ -244,6 +244,20 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.rows()[0]['ack_state'], 'acked')
         self.deliver.assert_called_once()
 
+    async def test_enrollment_proof_survives_ack_retry(self):
+        envelope = dict(json.loads(self.message.data), kind='system', body='CSL onboarding delivery test.')
+        self.message.data = encode(dict(envelope, **{'from': 'csl-control'})).encode()
+        self.client.receipt = AsyncMock(side_effect=['delivered', TimeoutError, 'acked'])
+        with self.assertRaises(TimeoutError):
+            await receive_one(self.client, self.ledger, self.message, self.deliver)
+        self.assertEqual(self.rows()[0]['ack_state'], 'broker_acked')
+        reopened = Store(self.home)
+        self.addCleanup(reopened.close)
+        await recover_acks(self.client, Ledger(reopened, 'vi', 'alice', self.thread), (TimeoutError,))
+        self.client.receipt.assert_awaited_with(self.id, 'acked', enrollment_test=True)
+        self.assertEqual(self.rows()[0]['ack_state'], 'acked')
+        self.deliver.assert_called_once()
+
     async def test_failover_needs_a_fresh_broker_delivery_for_ack(self):
         self.message.ack_sync.side_effect = TimeoutError
         with self.assertRaises(TimeoutError):

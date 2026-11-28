@@ -6,12 +6,13 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+import uuid
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from csl_bridge_store import BridgeError
-from csl_nats_renewal import JWT_START, SEED_START, current_claims, renew_if_due
+from csl_nats_renewal import JWT_START, SEED_START, current_claims, enrollment_ack_proof, renew_if_due
 
 try:
     import nkeys
@@ -54,6 +55,20 @@ class RenewalTests(unittest.IsolatedAsyncioTestCase):
         self.path.write_text(f'{JWT_START}\n{token(exp=self.now + 86400)}\n')
         self.assertFalse(await renew_if_due(self.client, self.path))
         self.client.request.assert_not_awaited()
+
+    @unittest.skipIf(nkeys is None, 'nkeys is not installed')
+    async def test_enrollment_ack_signs_the_exact_message_with_installed_key(self):
+        proof_id = str(uuid.uuid4())
+        credentials = self.replacement()
+        self.path.write_text(f"{JWT_START}\n{credentials['jwt']}\n{SEED_START}\n{credentials['seed']}\n")
+        proof = base64.b64decode(enrollment_ack_proof(self.path, proof_id), validate=True)
+        key = nkeys.from_seed(credentials['seed'].encode('ascii'))
+        try:
+            self.assertTrue(key.verify(f'csl-onboard:{proof_id}'.encode('ascii'), proof))
+            with self.assertRaises(nkeys.ErrInvalidSignature):
+                key.verify(f'csl-onboard:{uuid.uuid4()}'.encode('ascii'), proof)
+        finally:
+            key.wipe()
 
     @unittest.skipIf(nkeys is None, 'nkeys is not installed')
     async def test_renewal_replaces_private_file_and_skips_second_call(self):
