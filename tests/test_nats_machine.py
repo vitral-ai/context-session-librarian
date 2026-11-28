@@ -82,7 +82,9 @@ class MachineTests(unittest.TestCase):
 
     def test_pending_replay_failure_leaves_healthy_receiver_available(self):
         self.assertEqual(self.apply('onboard', 'codex')['state'], 'ready')
-        self.machine.save_change('offboard', 'worker', read_private(self.config)['agents']['worker'])
+        endpoint = read_private(self.config)['agents']['worker']
+        self.machine.save_change('offboard', 'worker', endpoint)
+        Path(endpoint['credentials']).unlink()
         healthy_thread = str(uuid.uuid4())
         credentials = self.root / 'creds' / 'healthy.creds'
         write_private(credentials, 'fixture healthy credential')

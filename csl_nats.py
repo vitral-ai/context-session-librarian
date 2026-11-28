@@ -84,7 +84,7 @@ def private_file(path):
     return path
 
 
-def config(path):
+def config(path, *, load_agents=True, excluded_agents=()):
     try:
         settings = json.loads(private_file(path).read_text(encoding='utf-8'))
         if set(settings) != {'tenant', 'servers', 'cafile', 'connector_home', 'agents'}:
@@ -98,6 +98,8 @@ def config(path):
                     url.query or url.fragment or (url.scheme == 'tls' and url.path not in ('', '/'))):
                 raise ValueError
         settings['connector_home'] = Path(settings['connector_home']).expanduser().absolute()
+        settings['agents'] = {agent: endpoint for agent, endpoint in settings['agents'].items()
+                              if load_agents and agent not in excluded_agents}
         for agent, endpoint in settings['agents'].items():
             agent_name(agent, registration=True)
             fields = {'credentials', 'session'}
@@ -842,7 +844,8 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
 
 def start(connector, config_path):
     config_path = Path(config_path).expanduser().absolute()
-    settings = config(config_path)
+    machine_config = os.environ.get('CSL_NATS_MACHINE_CONFIG')
+    settings = config(config_path, load_agents=not machine_config)
     if connector.client_only or settings['connector_home'] != connector.store.home:
         raise BridgeError('NATS adapter requires the configured native Codex connector home')
     try:
@@ -852,13 +855,10 @@ def start(connector, config_path):
     from csl_nats_machine import Machine, Receivers, provision_loop
 
     receivers = Receivers(connector, config_path)
-    machine_config = os.environ.get('CSL_NATS_MACHINE_CONFIG')
     machine = Machine(receivers, machine_config) if machine_config else None
     if machine:
         failed = machine.resume_pending()
-        settings = config(config_path)
-        for agent in failed:
-            settings['agents'].pop(agent, None)
+        settings = config(config_path, excluded_agents=failed)
     for agent, endpoint in settings['agents'].items():
         if endpoint.get('cli') == 'claude':
             store = Store(endpoint['mailbox_home'])
