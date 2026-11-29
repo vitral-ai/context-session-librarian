@@ -10,6 +10,8 @@ from csl_nats_enrollment import call_owner
 def add_commands(sub):
     admin = sub.add_parser('admin', help='Run an authorized NATS owner operation.')
     operations = admin.add_subparsers(dest='operation', required=True)
+    from csl_nats_drain import add_command as add_drain
+    add_drain(operations)
     delegations = operations.add_parser('delegations', help='Manage the published hierarchy delegation policy.')
     actions = delegations.add_subparsers(dest='delegation_action', required=True)
     for action in ('set', 'show'):
