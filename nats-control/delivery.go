@@ -422,17 +422,17 @@ func (s *Service) historyRecords(ctx context.Context, caller, peer, id string) (
 	if err != nil {
 		return nil, err
 	}
-	machines := make(map[string]string)
-	machine := func(name string) (string, error) {
+	machines := make(map[string]Agent)
+	machine := func(name string) (Agent, error) {
 		if value, ok := machines[name]; ok {
 			return value, nil
 		}
 		agent, _, err := readState[Agent](ctx, s.state, "agent."+name)
 		if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
-			return "", err
+			return Agent{}, err
 		}
-		machines[name] = agent.Machine
-		return agent.Machine, nil
+		machines[name] = agent
+		return agent, nil
 	}
 	add := func(raw *jetstream.RawStreamMsg) error {
 		var entry archiveEntry
@@ -456,7 +456,7 @@ func (s *Service) historyRecords(ctx context.Context, caller, peer, id string) (
 		if err != nil {
 			return err
 		}
-		if from != "" && to != "" && from == entry.FromMachine && to == entry.ToMachine {
+		if from.matchesHistoryMachine(entry.FromMachine) && to.matchesHistoryMachine(entry.ToMachine) {
 			matches = append(matches, historyRecord{historyEntry: entry.historyEntry, archived: true, sequence: raw.Sequence})
 		}
 		return nil
