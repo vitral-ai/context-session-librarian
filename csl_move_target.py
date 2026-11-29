@@ -54,7 +54,7 @@ def import_target(packages, operation, provider, source, cwd, login, *, runtime=
             if (manifest['mode'] != 'raw' or shutil.disk_usage(native_home).free < needed * (2 if same_disk else 1)
                     or shutil.disk_usage(scratch).free < needed):
                 raise BridgeError('Move preflight failed: raw package or available disk space')
-        arguments = SimpleNamespace(bundle=bundle, cwd=Path(cwd), provider=provider,
+        arguments = SimpleNamespace(bundle=bundle, cwd=Path(cwd), provider=provider, db=csl.DEFAULT_DB,
                                     list=False, open=False, name=None, expected_source_ids=[source])
         if before_import is not None:
             before_import()
