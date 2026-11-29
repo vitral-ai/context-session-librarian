@@ -539,8 +539,27 @@ class Client:
         return result
 
     async def consumer_incarnation(self):
-        info = await self.connection.jetstream().consumer_info(STREAM, self.consumer)
-        return str(info.created) if info.created else None
+        from nats.errors import NoRespondersError
+        from nats.js.errors import APIError, ServiceUnavailableError
+
+        # Older nats-py versions discard created when decoding ConsumerInfo.
+        # Keep the broker's exact timestamp, including fractional precision.
+        subject = f'$JS.API.CONSUMER.INFO.{STREAM}.{self.consumer}'
+        try:
+            message = await self.connection.request(subject, b'', timeout=5)
+        except NoRespondersError:
+            raise ServiceUnavailableError from None
+        info = json.loads(message.data)
+        if not isinstance(info, dict):
+            raise BridgeError('Invalid JetStream consumer metadata')
+        if 'error' in info:
+            raise APIError.from_error(info['error'])
+        created = info.get('created')
+        if (info.get('stream_name') != STREAM or info.get('name') != self.consumer
+                or not isinstance(created, str)
+                or not re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z', created)):
+            raise BridgeError('JetStream consumer incarnation could not be verified')
+        return created
 
     async def pull(self):
         from nats.js.errors import NotFoundError
@@ -548,14 +567,13 @@ class Client:
         jetstream = self.connection.jetstream()
         self.consumer_created = None
         try:
-            info = await jetstream.consumer_info(STREAM, self.consumer)
+            self.consumer_created = await self.consumer_incarnation()
         except NotFoundError as error:
             if error.err_code != JS_CONSUMER_NOT_FOUND:
                 raise
             # The control service derives the durable and filter from our authenticated subject.
             await self.request('ctl.ensure_consumer', {})
-            info = await jetstream.consumer_info(STREAM, self.consumer)
-        self.consumer_created = str(info.created) if info.created else None
+            self.consumer_created = await self.consumer_incarnation()
         return await jetstream.pull_subscribe_bind(
             consumer=self.consumer, stream=STREAM, inbox_prefix=(self.inbox + '.').encode(),
         )
