@@ -17,8 +17,8 @@ from unittest.mock import patch
 import urllib.parse
 import urllib.error
 
-from csl_sync_state import SyncError, exclusive
-from csl_workload_auth import CONNECT_ISSUER, DEVICE_GRANT, MANAGED_AUDIENCE, STABLE_MANAGED_AUDIENCE, WorkloadTokens
+from csl_sync_state import SyncError, exclusive, private_json
+from csl_workload_auth import CONNECT_ISSUER, DEVICE_GRANT, MANAGED_AUDIENCE, STABLE_MANAGED_AUDIENCE, WorkloadTokens, jwt_payload
 from csl_sync_http import HTTP
 from csl_workload_http import Origin, WorkloadHTTP
 from csl_workload_identity import AUDIENCE, CLIENT_ID, SCOPES, WorkloadKey, b64, canonical, metadata, public_key
@@ -193,6 +193,57 @@ class WorkloadAuthTests(unittest.TestCase):
         with self.assertRaisesRegex(SyncError, 'workload_assignment_refused'):
             self.client().enroll_connect(self.stable_assignment(iss=CONNECT_ISSUER))
         self.assertEqual(self.issuer.calls, [])
+
+    def test_stable_v2_refuses_legacy_response_without_saving_credentials(self):
+        with self.assertRaisesRegex(SyncError, 'workload_identity_binding_changed'):
+            self.client().enroll_managed(self.stable_assignment())
+        self.assertEqual([kind for kind, _ in self.issuer.effects], ['managed'])
+        self.assertFalse((self.root/'auth/workload-auth.json').exists())
+
+    def test_stable_v2_fresh_response_requires_exact_signed_assignment(self):
+        for binding in (None, {'environment_id': '87654321-1234-4321-8432-123456789abc',
+                               'generation': '5'},
+                        {'environment_id': '11111111-1234-4321-8432-123456789abc', 'generation': '4'}):
+            with self.subTest(binding=binding):
+                self.stable_pool()
+                mutate = self.issuer.mutate
+                self.issuer.mutate = lambda claims: (mutate(claims), claims.update(managed_assignment=binding))
+                with self.assertRaisesRegex(SyncError, 'workload_identity_binding_changed'):
+                    self.client().enroll_managed(self.stable_assignment())
+                self.assertFalse((self.root/'auth/workload-auth.json').exists())
+
+    def test_stable_v2_refuses_retained_legacy_credentials_without_exchange(self):
+        self.client().enroll_managed(self.assignment())
+        path = self.root/'auth/workload-auth.json'
+        original = path.read_bytes()
+        calls = copy.deepcopy(self.issuer.calls)
+        with self.assertRaisesRegex(SyncError, 'workload_identity_binding_changed'):
+            self.client().enroll_managed(self.stable_assignment())
+        self.assertEqual(self.issuer.calls, calls)
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_stable_v2_reuse_checks_signed_assignment(self):
+        self.stable_pool()
+        self.client().enroll_managed(self.stable_assignment())
+        path = self.root/'auth/workload-auth.json'
+        original = self.journal()
+        for binding in (None, {'environment_id': original['managed_assignment']['environment_id'],
+                               'generation': '5'},
+                        {'environment_id': '11111111-1234-4321-8432-123456789abc', 'generation': '4'}):
+            with self.subTest(binding=binding):
+                altered = copy.deepcopy(original)
+                parts = altered['access_token'].split('.')
+                claims = jwt_payload(altered['access_token'])
+                claims['managed_assignment'] = binding
+                parts[1] = b64(canonical(claims))
+                altered['access_token'] = '.'.join(parts)
+                private_json(path, altered)
+                before = path.read_bytes()
+                calls = copy.deepcopy(self.issuer.calls)
+                with self.assertRaisesRegex(SyncError, 'workload_identity_binding_changed'):
+                    self.client().enroll_managed(self.stable_assignment())
+                self.assertEqual(self.issuer.calls, calls)
+                self.assertEqual(path.read_bytes(), before)
 
     def test_pool_device_survives_new_assignment_with_fresh_credentials(self):
         device = self.stable_pool()
