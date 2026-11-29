@@ -13,7 +13,7 @@ from unittest.mock import patch
 from csl_move_operator import execute
 from csl_bridge_store import BridgeError
 from csl_move_host import discard_target
-from csl_move_native import SourceProcess, codex_may_resume, codex_resume_target
+from csl_move_native import SourceProcess, codex_may_resume, codex_resume_target, codex_source_may_be_open
 from csl_move_package import package_path
 from csl_move_target import preflight_target, stage_target
 from csl_nats_machine import read_private, write_private
@@ -26,6 +26,27 @@ TARGET = '65763018-9fda-4c41-a27e-841a64bde823'
 
 @unittest.skipUnless(find_spec('nats'), 'nats-py is required for the direct operator')
 class MoveOperatorTests(unittest.TestCase):
+    def test_ambiguous_process_is_checked_for_the_exact_rollout_descriptor(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            process = root / 'proc' / '123'
+            (process / 'fd').mkdir(parents=True)
+            (process / 'comm').write_text('codex\n')
+            arguments = process / 'cmdline'
+            arguments.write_bytes(b'codex\0resume\0--all\0')
+            rollout = root / f'rollout-{SOURCE}.jsonl'
+            rollout.touch()
+            unrelated = root / f'rollout-{TARGET}.jsonl'
+            unrelated.touch()
+            (process / 'fd' / '3').symlink_to(unrelated)
+            self.assertTrue(codex_source_may_be_open(SOURCE, proc=process.parent))
+            self.assertFalse(codex_source_may_be_open(SOURCE, rollout, proc=process.parent))
+            (process / 'fd' / '4').symlink_to(rollout)
+            self.assertTrue(codex_source_may_be_open(SOURCE, rollout, proc=process.parent))
+            (process / 'fd' / '4').unlink()
+            arguments.write_bytes(b'codex\0-c\0profile=dev\0resume\0' + SOURCE.encode() + b'\0')
+            self.assertTrue(codex_source_may_be_open(SOURCE, rollout, proc=process.parent))
+
     def test_unloaded_source_check_refuses_unknown_resume_forms_without_signalling(self):
         sid = SOURCE.encode('ascii')
         mixed = [b'codex', b'-c', b'profile=dev', b'resume', sid]

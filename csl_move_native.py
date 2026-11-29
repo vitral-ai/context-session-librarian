@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import stat
 
 from csl_bridge_claude_notify import start_ticks, wake_incarnation
 from csl_bridge_store import BridgeError, identifier
@@ -72,16 +73,44 @@ def codex_may_resume(args, session):
     return True
 
 
-def codex_source_may_be_open(session):
+def rollout_open(process, rollout, identity):
+    # Native resume retains an append descriptor. Compare the inode, and also
+    # the pathname in case a writer still holds a replaced or unlinked rollout.
+    for fd in (process / 'fd').iterdir():
+        try:
+            target = os.readlink(fd)
+            info = fd.stat()
+        except FileNotFoundError:
+            continue  # closed while we inspected it
+        if (info.st_dev, info.st_ino) == identity or target.removesuffix(' (deleted)') == str(rollout):
+            return True
+    return False
+
+
+def codex_source_may_be_open(session, rollout=None, *, proc=Path('/proc')):
     session = identifier(session)
-    for process in Path('/proc').iterdir():
+    identity = None
+    if rollout:
+        rollout = Path(rollout)
+        if rollout.is_absolute() and rollout.name.endswith(f'{session}.jsonl'):
+            try:
+                info = rollout.lstat()
+                if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid():
+                    identity = (info.st_dev, info.st_ino)
+            except OSError:
+                pass  # no positive file identity, keep the conservative scan
+    expected = session.encode('ascii')
+    for process in proc.iterdir():
         if not process.name.isdecimal():
             continue
         try:
             if owned_codex(process):
                 args = (process / 'cmdline').read_bytes().rstrip(b'\0').split(b'\0')
-                if codex_may_resume(args, session):
+                if any(expected in token.lower() for token in args[1:]):
                     return True
+                if codex_may_resume(args, session):
+                    if identity is None or rollout_open(process, rollout, identity):
+                        return True
         except (FileNotFoundError, ProcessLookupError):
             continue
         except PermissionError:
