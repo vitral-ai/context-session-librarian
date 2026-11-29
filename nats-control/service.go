@@ -31,6 +31,7 @@ type Config struct {
 	MirrorProbe   func(context.Context) (map[string]uint64, error)
 	VerifyPairs   func(context.Context, []PairReadback) error
 	ProvisionConn *nats.Conn
+	OwnerDelegate string
 }
 
 type Service struct {
@@ -58,6 +59,9 @@ func Open(ctx context.Context, conn *nats.Conn, config Config) (*Service, error)
 	}
 	if config.Logger == nil {
 		config.Logger = slog.Default()
+	}
+	if config.OwnerDelegate != "" && !isRegisteredName(config.OwnerDelegate) {
+		return nil, errors.New("invalid owner delegate")
 	}
 	js, err := jetstream.New(conn)
 	if err != nil {
@@ -134,13 +138,24 @@ func (s *Service) Subscribe() ([]*nats.Subscription, error) {
 		_ = second.Unsubscribe()
 		return nil, err
 	}
+	subscriptions := []*nats.Subscription{first, second, third}
+	if s.config.OwnerDelegate != "" {
+		delegate, err := s.conn.Subscribe(s.subject("delegated."+s.config.OwnerDelegate), s.handleDelegated)
+		if err != nil {
+			for _, sub := range subscriptions {
+				_ = sub.Unsubscribe()
+			}
+			return nil, err
+		}
+		subscriptions = append(subscriptions, delegate)
+	}
 	if err := s.conn.FlushTimeout(5 * time.Second); err != nil {
-		_ = first.Unsubscribe()
-		_ = second.Unsubscribe()
-		_ = third.Unsubscribe()
+		for _, sub := range subscriptions {
+			_ = sub.Unsubscribe()
+		}
 		return nil, err
 	}
-	return []*nats.Subscription{first, second, third}, nil
+	return subscriptions, nil
 }
 
 func (s *Service) handleControl(msg *nats.Msg) {

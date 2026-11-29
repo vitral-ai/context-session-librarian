@@ -40,17 +40,21 @@ type adminRequest struct {
 }
 
 func (s *Service) admin(ctx context.Context, body []byte) (response any, err error) {
+	return s.adminAs(ctx, body, "owner")
+}
+
+func (s *Service) adminAs(ctx context.Context, body []byte, actor string) (response any, err error) {
 	var request adminRequest
 	if err := decode(body, &request); err != nil {
 		return nil, err
 	}
 	defer func() {
-		s.config.Logger.Info("control admin action", "tenant", s.config.Tenant, "actor", "owner",
+		s.config.Logger.Info("control admin action", "tenant", s.config.Tenant, "actor", actor,
 			"action", request.Action, "agent", request.Name, "target_tenant", request.Tenant, "notices_to", request.NoticesTo, "success", err == nil, "at", s.clock().UTC())
 	}()
 	switch request.Action {
 	case "pairs":
-		return s.pairs(ctx, "owner", "", pairRequest{request.PairAction, request.A, request.B, request.Pending})
+		return s.pairsAs(ctx, "owner", "", actor, pairRequest{request.PairAction, request.A, request.B, request.Pending})
 	case "set-coordinators":
 		if request.Coordinators == nil {
 			return nil, invalid("coordinators array is required")

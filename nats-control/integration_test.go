@@ -66,8 +66,9 @@ func TestOperatorMode(t *testing.T) {
 		},
 	}
 	service, err := Open(ctx, control, Config{
-		CreateTenant: provisioner.Create,
-		Tenant:       "vi", Account: public, Signer: account, Domains: []string{"fixture"},
+		CreateTenant:  provisioner.Create,
+		OwnerDelegate: "comms-orchestrator",
+		Tenant:        "vi", Account: public, Signer: account, Domains: []string{"fixture"},
 		Upgrade: "csl self-upgrade",
 		RevokeUsers: func(ctx context.Context, keys []string, at time.Time) error {
 			for _, key := range keys {
@@ -1464,6 +1465,64 @@ func TestOperatorMode(t *testing.T) {
 			expectResult(offboard, "offboarded")
 		})
 	}
+
+	t.Run("ScopedOwnerDelegate", func(t *testing.T) {
+		ordinary := register("comms-orchestrator", "orchestrator")
+		register("delegated-worker-a", "worker")
+		register("delegated-worker-b", "worker")
+		subject := "csl.vi.delegated.comms-orchestrator"
+		prefix := "_INBOX.csl.vi.delegated.comms-orchestrator"
+		cred := fixtureCredentials(t, account, "delegate-key", []string{subject}, []string{prefix + ".>"})
+		delegate, err := nats.Connect(url, nats.UserJWTAndSeed(cred.JWT, cred.Seed), nats.CustomInboxPrefix(prefix))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer delegate.Close()
+		check := func(request map[string]any, expected string) []byte {
+			t.Helper()
+			raw := fixtureRequest(t, ctx, delegate, subject, request)
+			assertResponseCode(t, raw, expected)
+			return raw
+		}
+		check(map[string]any{"action": "create-tenant", "tenant": "forbidden"}, "forbidden")
+		check(map[string]any{"action": "revoke", "name": "delegated-worker-a"}, "forbidden")
+		check(map[string]any{"action": "pairs", "pair_action": "list"}, "forbidden")
+		check(map[string]any{"action": "pairs", "pair_action": "allow", "a": "delegated-worker-a", "b": "delegated-worker-b"}, "")
+		for _, key := range []string{"pair.delegated-worker-a.delegated-worker-b", "pair.delegated-worker-b.delegated-worker-a"} {
+			value, _, err := readState[bool](ctx, service.state, key)
+			if err != nil || !value {
+				t.Fatalf("delegated pair approval failed for %s: %v", key, err)
+			}
+		}
+		assertBrokerDenies := func(conn *nats.Conn, subject string) {
+			t.Helper()
+			rejected := make(chan error, 1)
+			conn.SetErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
+				select {
+				case rejected <- err:
+				default:
+				}
+			})
+			if err := conn.Publish(subject, []byte("{}")); err != nil {
+				t.Fatal(err)
+			}
+			if err := conn.FlushWithContext(ctx); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-rejected:
+				if !strings.Contains(strings.ToLower(err.Error()), "permissions violation") {
+					t.Fatal(err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("broker did not enforce the delegated subject boundary")
+			}
+		}
+		assertBrokerDenies(ordinary, subject)
+		assertBrokerDenies(delegate, "csl.vi.ctl.admin.owner")
+		admin(map[string]any{"action": "settings", "name": "comms-orchestrator", "role": "worker"})
+		check(map[string]any{"action": "pairs", "pair_action": "deny", "a": "delegated-worker-a", "b": "delegated-worker-b"}, "forbidden")
+	})
 
 	t.Run("MessageSnapshot", func(t *testing.T) {
 		const count = 512
