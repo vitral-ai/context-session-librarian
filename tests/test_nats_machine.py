@@ -151,6 +151,26 @@ class MachineTests(unittest.TestCase):
             self.assertFalse(receivers.source_idle('worker', {'session': self.thread}, 'vi'))
             runtime.call.assert_called_with('thread/read', {'threadId': self.thread, 'includeTurns': False})
 
+    def test_codex_move_drains_only_after_native_delivery_is_settled(self):
+        with self.store.transaction() as db:
+            db.execute('INSERT INTO agents VALUES (?,?)', ('worker', self.thread))
+        ledger = Ledger(self.store, 'vi', 'worker', self.thread)
+        message_id = str(uuid.uuid4())
+        request = {'id': message_id, 'op': 'followup', 'target': 'worker'}
+        self.store.reserve('_nats', request)
+        self.assertFalse(drained(ledger, None))
+        self.store.operation(message_id, 'pending', {
+            'state': 'pending', 'request_id': message_id, 'reason': 'agent_not_loaded', 'activated': False,
+        })
+        self.assertTrue(drained(ledger, None))
+        self.store.operation(message_id, 'uncertain', {'state': 'uncertain', 'request_id': message_id})
+        self.assertFalse(drained(ledger, None))
+        ledger.delivered(message_id, 'fixture', str(uuid.uuid4()))
+        ledger.mark(message_id, 'broker_acked', 'fixture')
+        self.assertFalse(drained(ledger, None))
+        ledger.mark(message_id, 'acked', 'fixture')
+        self.assertTrue(drained(ledger, None))
+
     def test_move_drain_requires_confirmed_ack_for_staged_claude_mail(self):
         with self.store.transaction() as db:
             db.execute('INSERT INTO agents VALUES (?,?)', ('worker', self.thread))
