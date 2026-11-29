@@ -57,7 +57,8 @@ async def answer(client, ledger, message, envelope, subject, probe):
         await confirm_acked(client, ledger, check_id, check_step=step)
         return True
     await client.receipt(check_id, 'delivered')
-    ledger.mark(check_id, 'ack_intent', client.broker, subject)
+    ledger.mark(check_id, 'ack_intent', client.broker, subject,
+                consumer=getattr(client, 'consumer_created', None))
     await message.ack_sync(timeout=3)
     ledger.mark(check_id, 'broker_acked', client.broker)
     await confirm_acked(client, ledger, check_id, check_step=step)

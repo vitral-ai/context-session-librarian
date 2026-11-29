@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 from threading import Event, RLock
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import ANY, AsyncMock, Mock, patch
 import uuid
 
 from csl_agents import deliver as deliver_hub
@@ -21,7 +21,7 @@ from csl_bridge_hooks import surface_nats
 from csl_bridge_store import BridgeError, Store, encode, neutralize_headers
 from csl_ci_notice import notice_request
 from codex_sessions import build_parser, main
-from csl_nats import (MAX_DIGEST, NATIVE_PEER, ClaudeInbox, ClaudePending, Client, ControlRejected, Ledger, agent_name, body_text, deliver_codex,
+from csl_nats import (MAX_DIGEST, NATIVE_PEER, ClaudeInbox, ClaudePending, Client, CodexPending, ControlRejected, Ledger, agent_name, body_text, deliver_codex,
                       close_best_effort, codex_woken_ids, delivery_fingerprint, delivery_parts, post_saved, print_unread, raw_fingerprint, receive_one, recover_acks, remember_send,
                       replay_outbox)
 
@@ -41,6 +41,8 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.ledger = Ledger(self.store, 'vi', 'alice', self.thread)
         self.connection = SimpleNamespace(request=AsyncMock())
         self.client = Client(self.connection, 'vi', 'alice', broker='primary')
+        self.client.consumer_created = 'fixture-consumer'
+        self.client.consumer_incarnation = AsyncMock(side_effect=lambda: self.client.consumer_created)
         self.calls = []
 
         async def receipt(message_id, state):
@@ -83,6 +85,182 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.rows(), [])
         self.message.nak.assert_awaited_once_with(delay=60)
         self.message.ack_sync.assert_not_awaited()
+
+    async def test_codex_holds_unloaded_mail_and_retries_after_same_consumer_reconnect(self):
+        pending = CodexPending()
+        self.client.consumer_created = 'fixture-consumer'
+        self.connection.publish = AsyncMock()
+        pending.bind(self.client)
+        self.client.request = AsyncMock(return_value={'expired': [], 'busy': []})
+        probe = Mock(return_value='agent_not_loaded')
+        stop = Event()
+        self.assertFalse(await receive_one(self.client, self.ledger, self.message, self.deliver,
+                                           defer=pending.hold))
+        await pending.settle(self.client, self.ledger, self.deliver, None, probe, (OSError,), stop.is_set)
+        self.deliver.assert_not_called()
+        self.message.nak.assert_not_awaited()
+        self.connection.publish.assert_awaited_once_with(self.message.reply, b'+WPI')
+        self.assertEqual(self.rows(), [])
+
+        async def ack(subject, payload, *, timeout):
+            self.assertEqual((subject, payload), (self.message.reply, b'+ACK'))
+            await self.message.ack_sync(timeout=timeout)
+
+        connection = SimpleNamespace(request=AsyncMock(side_effect=ack), publish=AsyncMock())
+        client = Client(connection, 'vi', 'alice', broker='primary')
+        client.consumer_created = self.client.consumer_created
+        client.consumer_incarnation = self.client.consumer_incarnation
+        client.request, client.receipt = self.client.request, self.client.receipt
+        pending.bind(client)
+        probe.return_value = None
+        await pending.settle(client, self.ledger, self.deliver, None, probe, (OSError,), stop.is_set)
+        self.deliver.assert_called_once()
+        self.assertEqual(self.calls, ['delivered', 'broker ACK', 'acked'])
+        self.assertEqual(pending.messages, {})
+
+    async def test_codex_never_sends_old_progress_to_a_recreated_consumer(self):
+        pending = CodexPending()
+        self.client.consumer_created = 'old-consumer'
+        self.connection.publish = AsyncMock()
+        pending.bind(self.client)
+        await receive_one(self.client, self.ledger, self.message, self.deliver, defer=pending.hold)
+        other = Client(SimpleNamespace(publish=AsyncMock()), 'vi', 'alice', broker='primary')
+        other.consumer_created = 'new-consumer'
+        pending.bind(other)
+        self.assertEqual(pending.messages, {})
+        other.connection.publish.assert_not_awaited()
+
+    async def test_codex_expired_unloaded_delivery_acks_without_rendering(self):
+        pending = CodexPending()
+        self.connection.publish = AsyncMock()
+        pending.bind(self.client)
+        await receive_one(self.client, self.ledger, self.message, self.deliver, defer=pending.hold)
+        self.client.request = AsyncMock(side_effect=[OSError('unavailable'), {'expired': [self.id]}])
+        await pending.settle(self.client, self.ledger, self.deliver, None,
+                             lambda: None, (OSError,), lambda: False)
+        self.connection.request.assert_not_awaited()
+        self.assertIn(self.id, pending.messages)
+        await pending.settle(self.client, self.ledger, self.deliver, None,
+                             lambda: 'agent_not_loaded', (OSError,), lambda: False)
+        self.connection.request.assert_awaited_once_with(self.message.reply, b'+ACK', timeout=3)
+        self.deliver.assert_not_called()
+        self.assertEqual(self.calls, [])
+        self.assertEqual(pending.messages, {})
+
+    async def test_codex_partial_digest_expires_by_exact_member_id(self):
+        original = json.loads(self.message.data)
+        expired_id, live_id = str(uuid.uuid4()), str(uuid.uuid4())
+        expired, live = (dict(original, id=value, body=value) for value in (expired_id, live_id))
+        digest = dict(original, kind='digest', body='', items=[expired, live], **{'from': 'csl-control'})
+        self.message.data = encode(digest).encode()
+        self.client.request = AsyncMock(return_value={'expired': [expired_id], 'busy': []})
+        self.client.receipt = AsyncMock()
+        self.assertTrue(await receive_one(self.client, self.ledger, self.message, self.deliver,
+                                          check_expiry=True, woken_ids=lambda _: [expired_id, live_id, self.id]))
+        self.client.request.assert_awaited_once_with('ctl.delivery_status', {
+            'ids': [expired_id, live_id], 'action': 'admit', 'handoff': ANY,
+        }, timeout=2)
+        self.deliver.assert_called_once_with(dict(digest, items=[live]), delivery_fingerprint(digest))
+        self.assertEqual(self.ledger.receipt_ids(self.id), [live_id, self.id])
+        self.assertTrue(all(call.args[0] != expired_id for call in self.client.receipt.await_args_list))
+
+    async def test_codex_saved_native_receipt_wins_over_expiry_before_ledger_commit(self):
+        envelope = json.loads(self.message.data)
+        message_id = self.id
+        native, _ = self.dual_transport()
+        self.id = message_id
+        self.message.data = encode(envelope).encode()
+        deliver = partial(deliver_codex, native, self.thread, config_path=self.config_path)
+        fingerprint = delivery_fingerprint(envelope)
+        self.ledger.handoff(message_id, fingerprint, [message_id])
+        self.assertEqual(deliver(envelope, fingerprint), self.turn)
+        self.assertEqual(self.rows(), [])
+        self.client.request = AsyncMock(return_value={'expired': [message_id], 'busy': []})
+        self.assertTrue(await receive_one(self.client, self.ledger, self.message, deliver,
+                                          check_expiry=True, native_ready=False,
+                                          recover=partial(deliver, recover_only=True)))
+        self.client.request.assert_not_awaited()
+        native.invoke.assert_called_once()
+        self.assertEqual(self.calls, ['delivered', 'broker ACK', 'acked'])
+        self.assertIsNone(self.ledger.handoff(message_id, fingerprint))
+
+    async def test_admission_reuses_token_through_lost_replies_and_rotates_after_release(self):
+        self.client.request = AsyncMock(side_effect=[
+            OSError('lost admission'), {'expired': [], 'busy': []}, OSError('lost release'),
+            {'expired': [], 'busy': []}, {'expired': [], 'busy': []},
+        ])
+        self.deliver.side_effect = [None, self.turn]
+        original = self.ledger
+        run = partial(receive_one, self.client, original, self.message, self.deliver,
+                      check_expiry=True, uninvoked=lambda _: True, hold=AsyncMock())
+        with self.assertRaises(OSError):
+            await run()
+        self.deliver.assert_not_called()
+        with self.assertRaises(OSError):
+            await run()
+        with self.subTest('resume from durable release intent'):
+            reopened = Store(self.home)
+            self.addCleanup(reopened.close)
+            self.assertFalse(await receive_one(
+                self.client, Ledger(reopened, 'vi', 'alice', self.thread), self.message, self.deliver,
+                check_expiry=True, uninvoked=lambda _: True, hold=AsyncMock(),
+            ))
+        self.assertTrue(await run())
+        bodies = [args.args[1] for args in self.client.request.await_args_list]
+        self.assertEqual([body['action'] for body in bodies],
+                         ['admit', 'admit', 'release', 'release', 'admit'])
+        self.assertEqual(len({body['handoff'] for body in bodies[:4]}), 1)
+        self.assertNotEqual(bodies[0]['handoff'], bodies[-1]['handoff'])
+
+    async def test_unsupported_control_cannot_confirm_release_of_an_existing_admission(self):
+        self.client.request = AsyncMock(side_effect=[
+            {'expired': [], 'busy': []}, ControlRejected('not_found', 'unknown control operation'),
+            {'expired': [], 'busy': []},
+        ])
+        self.deliver.return_value = None
+        run = partial(receive_one, self.client, self.ledger, self.message, self.deliver,
+                      check_expiry=True, uninvoked=lambda _: True, hold=AsyncMock())
+        with self.assertRaises(ControlRejected):
+            await run()
+        fingerprint = delivery_fingerprint(json.loads(self.message.data))
+        handoff = self.ledger.handoff(self.id, fingerprint)
+        self.assertTrue(handoff['releasing'])
+        self.assertFalse(await run())
+        self.assertEqual(self.client.request.await_args_list[-1], self.client.request.await_args_list[-2])
+        self.assertIsNone(self.ledger.handoff(self.id, fingerprint))
+        self.deliver.assert_called_once()
+
+    async def test_claude_ignores_expired_digest_member_and_recovers_staged_member(self):
+        with self.store.transaction() as db:
+            db.execute('INSERT INTO agents VALUES (?,?)', ('alice', self.thread))
+        inbox = ClaudeInbox(self.store, 'vi', 'alice', self.thread)
+        deliver = partial(inbox.stage, config_path=self.config_path)
+        pending = ClaudePending(inbox)
+        env = json.loads(self.message.data)
+        expired_id, staged_id = str(uuid.uuid4()), str(uuid.uuid4())
+        expired = dict(env, id=expired_id, body='old body')
+        staged = dict(env, id=staged_id, body='still staged')
+        deliver(staged, delivery_fingerprint(staged))
+        self.message.data = encode(dict(env, kind='digest', body='', items=[expired, staged],
+                                        **{'from': 'csl-control'})).encode()
+        self.message.in_progress = AsyncMock()
+        self.client.receipt = AsyncMock()
+        self.client.request = AsyncMock(return_value={'expired': [expired_id], 'busy': []})
+        self.assertFalse(await receive_one(self.client, self.ledger, self.message, deliver,
+                                           check_expiry=True, unstaged=inbox.unstaged_ids,
+                                           staged=True, hold=pending.hold))
+        self.client.request.assert_awaited_once_with('ctl.delivery_status', {
+            'ids': [expired_id], 'action': 'admit', 'handoff': ANY,
+        }, timeout=2)
+        output = Mock()
+        inbox.surface(str, output, 10)
+        self.assertIn('still staged', output.call_args.args[0])
+        self.assertNotIn('old body', output.call_args.args[0])
+        self.client.request.side_effect = OSError('unavailable after staging')
+        await pending.settle(self.client, self.ledger, deliver, (OSError,))
+        self.assertEqual(pending.messages, {})
+        self.assertEqual(self.ledger.receipt_ids(self.id), [staged_id, self.id])
+        self.assertEqual(self.client.request.await_count, 1)
 
     async def test_promoted_broker_can_reassign_session_without_rendering_again(self):
         envelope = dict(json.loads(self.message.data), session_id=str(uuid.uuid4()))
@@ -357,6 +535,42 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.connection.request.assert_awaited_once_with(self.message.reply, b'+ACK', timeout=1)
         self.assertEqual(self.rows()[0]['ack_state'], 'acked')
         self.deliver.assert_called_once()
+
+    async def test_raw_ack_waits_for_fresh_delivery_after_consumer_recreation(self):
+        self.message.ack_sync.side_effect = TimeoutError
+        with self.assertRaises(TimeoutError):
+            await receive_one(self.client, self.ledger, self.message, self.deliver)
+        self.client.consumer_incarnation.side_effect = None
+        self.client.consumer_incarnation.return_value = 'recreated-consumer'
+        await recover_acks(self.client, self.ledger, (TimeoutError,))
+        self.assertEqual(self.client.consumer_created, 'recreated-consumer')
+        self.connection.request.assert_not_awaited()
+        self.message.reply = '$JS.ACK.CSL_MSG.agent-alice.1.42.1.1235.0'
+        self.message.ack_sync.side_effect = None
+        await receive_one(self.client, self.ledger, self.message, self.deliver)
+        self.deliver.assert_called_once()
+        self.assertEqual(self.rows()[0]['ack_state'], 'acked')
+
+    async def test_raw_ack_rechecks_incarnation_after_previous_control_receipt(self):
+        other_id = str(uuid.uuid4())
+        second_subject = '$JS.ACK.CSL_MSG.agent-alice.1.43.3.1235.0'
+        for message_id, subject in ((self.id, self.message.reply), (other_id, second_subject)):
+            self.ledger.delivered(message_id, 'fixture', self.turn)
+            self.ledger.mark(message_id, 'ack_intent', self.client.broker, subject,
+                             consumer=self.client.consumer_created)
+        with self.store.transaction() as db:
+            db.execute('UPDATE nats_delivered SET delivered_at=1 WHERE id=?', (self.id,))
+
+        async def control_receipt(*_):
+            self.client.consumer_incarnation.side_effect = None
+            self.client.consumer_incarnation.return_value = 'replacement-after-first-ack'
+
+        self.client.receipt = AsyncMock(side_effect=control_receipt)
+        await recover_acks(self.client, self.ledger, (TimeoutError,))
+        self.connection.request.assert_awaited_once_with(self.message.reply, b'+ACK', timeout=1)
+        self.client.receipt.assert_awaited_once_with(self.id, 'acked')
+        self.assertEqual({row['id']: row['ack_state'] for row in self.rows()},
+                         {self.id: 'acked', other_id: 'ack_intent'})
 
     async def test_enrollment_proof_gates_broker_ack_and_retries_without_second_handoff(self):
         envelope = dict(json.loads(self.message.data), kind='system', body='CSL onboarding delivery test.')
@@ -1330,7 +1544,10 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
             request.assert_not_awaited()
             js.pull_subscribe_bind.assert_awaited_once()
 
-            js.consumer_info.side_effect = NotFoundError(code=404, err_code=10014, description='consumer not found')
+            js.consumer_info.side_effect = [
+                NotFoundError(code=404, err_code=10014, description='consumer not found'),
+                SimpleNamespace(created='new-consumer'),
+            ]
 
             async def bind(**kwargs):
                 request.assert_awaited_once_with('ctl.ensure_consumer', {})
@@ -1340,6 +1557,7 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
 
             js.pull_subscribe_bind.side_effect = bind
             self.assertEqual(await self.client.pull(), 'bound')
+            self.assertEqual(self.client.consumer_created, 'new-consumer')
             js.consumer_info.assert_awaited_with('CSL_MSG', 'agent-alice')
 
     def test_byte_limit(self):
