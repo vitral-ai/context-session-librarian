@@ -107,6 +107,35 @@ class WatchTests(unittest.TestCase):
             watch(self.args,self.state,self.hints)
         self.assertEqual(failed.exception.code,'credential_revoked');pause.assert_not_called()
 
+    def test_watch_cli_returns_terminal_exit_after_one_failed_pass(self):
+        from codex_sessions import main
+        from csl_sync_watch import WATCH_TERMINAL_EXIT
+
+        failure = '{"state":"stopped","error":"refresh_outcome_unknown","retryable":false}'
+        with (patch('csl_sync_watch.run_pass', return_value=(2, '', failure, 123)) as run,
+              patch('csl_sync_watch.time.sleep') as pause,
+              redirect_stderr(io.StringIO()) as stderr,
+              self.assertRaises(SystemExit) as exited):
+            main(['sync', '--home', str(self.state.root), 'watch'])
+        self.assertEqual(exited.exception.code, WATCH_TERMINAL_EXIT)
+        run.assert_called_once()
+        pause.assert_not_called()
+        self.assertEqual(json.loads(stderr.getvalue()), {
+            'state': 'stopped', 'error': 'refresh_outcome_unknown', 'retryable': False,
+        })
+        self.assertEqual(self.state.get('last_error'), 'refresh_outcome_unknown')
+
+    def test_safe_retryable_error_keeps_the_existing_backoff(self):
+        failure = '{"state":"stopped","error":"registry_unavailable","retryable":true}'
+        with (patch('csl_sync_watch.run_pass', return_value=(2, '', failure, 123)) as run,
+              patch('csl_sync_watch.time.sleep', side_effect=KeyboardInterrupt) as pause,
+              redirect_stderr(io.StringIO()) as stderr,
+              self.assertRaises(KeyboardInterrupt)):
+            watch(self.args, self.state, self.hints)
+        run.assert_called_once()
+        pause.assert_called_once_with(1)
+        self.assertEqual(json.loads(stderr.getvalue())['retry_in_seconds'], 1)
+
     def test_invalid_inherited_lock_descriptor_is_rejected(self):
         with patch.dict(os.environ,{LOCK_ENV:'999999'}),self.assertRaises(SyncError) as failed:
             with pass_lock(self.state.root): pass

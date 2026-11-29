@@ -29,6 +29,15 @@ type Agent struct {
 	LastSeen      time.Time `json:"last_seen"`
 	Status        string    `json:"status"`
 	TaskComplete  bool      `json:"task_complete"`
+	TurnState     string    `json:"turn_state,omitempty"`
+	TurnID        string    `json:"turn_id,omitempty"`
+	TurnAt        time.Time `json:"turn_at,omitzero"`
+	TurnRecorded  time.Time `json:"turn_recorded,omitzero"`
+	TeamFreeAt    time.Time `json:"team_free_at,omitzero"`
+	AdapterSeen   time.Time `json:"adapter_seen,omitzero"`
+	TeamLastSent  time.Time `json:"team_last_sent,omitzero"`
+	RebindID      string    `json:"rebind_id,omitempty"`
+	HistoryPins   []string  `json:"history_pins,omitempty"`
 }
 
 func defaultDelivery(role string) string {

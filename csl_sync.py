@@ -19,7 +19,7 @@ from csl_sync_engine import Collector, PROVIDERS, Providers
 from csl_sync_fs import WINDOWS, protect_fd, protect_path, reparse, replace
 from csl_sync_http import HTTP, Registry, checked_url
 from csl_sync_state import State, SyncError, exclusive, now, private_json
-from csl_sync_watch import pass_lock
+from csl_sync_watch import WATCH_TERMINAL_EXIT, pass_lock
 
 WARNING = ('Raw sync uploads the complete transcript bytes and supported companion files, '
            'including any secrets they contain. It does not scrub or encrypt them for the registry. '
@@ -289,6 +289,8 @@ def command(args, csl):
         attesting = args.sync_action in ('attest-installation', 'recover-connect-enrollment')
         if state is not None and args.sync_action not in ('status', 'attest-installation', 'recover-connect-enrollment'): state.set('last_error', error.code)
         print(json.dumps({'state': 'stopped', 'error': error.code, 'retryable': error.retryable}), file=sys.stderr)
+        if args.sync_action == 'watch' and not error.retryable and error.code != 'collector_busy':
+            raise SystemExit(WATCH_TERMINAL_EXIT) from None
         raise SystemExit((75 if error.retryable or error.code == 'collector_busy' else 1) if attesting else 2) from None
     except KeyboardInterrupt:
         print(json.dumps({'state': 'stopped', 'reason': 'interrupted'}), file=sys.stderr)

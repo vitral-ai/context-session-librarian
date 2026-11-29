@@ -52,15 +52,21 @@ type Envelope struct {
 }
 
 type messageRecord struct {
-	Envelope    Envelope  `json:"envelope"`
-	Fingerprint string    `json:"fingerprint,omitempty"`
-	AcceptedAt  time.Time `json:"accepted_at"`
-	ReadyAt     time.Time `json:"ready_at"`
-	Sequence    uint64    `json:"sequence,omitempty"`
-	PublishFrom uint64    `json:"publish_from,omitempty"`
-	HeldUntil   time.Time `json:"held_until,omitzero"`
-	OnboardKey  string    `json:"onboard_key,omitempty"`
-	CheckCaller string    `json:"check_caller,omitempty"`
+	Envelope         Envelope  `json:"envelope"`
+	Fingerprint      string    `json:"fingerprint,omitempty"`
+	AcceptedAt       time.Time `json:"accepted_at"`
+	ReadyAt          time.Time `json:"ready_at"`
+	Sequence         uint64    `json:"sequence,omitempty"`
+	PublishFrom      uint64    `json:"publish_from,omitempty"`
+	HeldUntil        time.Time `json:"held_until,omitzero"`
+	OnboardKey       string    `json:"onboard_key,omitempty"`
+	OnboardAbandoned bool      `json:"onboard_abandoned,omitempty"`
+	CheckCaller      string    `json:"check_caller,omitempty"`
+	TeamSlot         time.Time `json:"team_slot,omitzero"`
+
+	TeamOffline   map[string]time.Time `json:"team_offline,omitempty"`
+	TeamStillOnly bool                 `json:"team_still_only,omitempty"`
+	TeamWait      bool                 `json:"team_wait,omitempty"`
 }
 
 type messageState struct {
@@ -257,8 +263,13 @@ func (s *Service) send(ctx context.Context, caller string, body []byte) (deliver
 	}
 	now := s.clock().UTC()
 	agent.ClientVersion, agent.LastSeen = envelope.ClientVersion, now
+	agent.TeamLastSent = later(agent.TeamLastSent, record.AcceptedAt)
 	if err := writeState(ctx, s.state, "agent."+caller, agent, rev); err != nil {
 		return deliveryReceipt{}, err
+	}
+	if allowed && record.HeldUntil.IsZero() && agent.Role == "worker" && recipient.Role == "orchestrator" &&
+		slices.Contains(agent.Coordinators, envelope.To) {
+		s.trackTeamMessage(ctx, caller, envelope.To, agent, record, now)
 	}
 	if warn {
 		if err := s.warnClient(ctx, caller, now); err != nil {
@@ -426,7 +437,8 @@ func (s *Service) publish(ctx context.Context, envelope Envelope) (uint64, error
 }
 
 func (s *Service) publishRecord(ctx context.Context, record messageRecord, revision uint64) error {
-	if (record.Envelope.Kind == "digest" || !record.HeldUntil.IsZero() || record.CheckCaller != "") && record.PublishFrom == 0 {
+	if (record.Envelope.Kind == "digest" || !record.HeldUntil.IsZero() || record.TeamWait ||
+		!record.TeamSlot.IsZero() || record.OnboardKey != "" || record.CheckCaller != "") && record.PublishFrom == 0 {
 		info, err := s.stream.Info(ctx)
 		if err != nil {
 			return err

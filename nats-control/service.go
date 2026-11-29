@@ -19,19 +19,20 @@ import (
 )
 
 type Config struct {
-	Tenant        string
-	Account       string
-	Signer        nkeys.KeyPair
-	Upgrade       string
-	Logger        *slog.Logger
-	Domains       []string
-	RevokeUsers   func(context.Context, []string, time.Time) error
-	CreateTenant  func(context.Context, TenantRequest) (TenantInfo, error)
-	EraseTenant   string
-	MirrorProbe   func(context.Context) (map[string]uint64, error)
-	VerifyPairs   func(context.Context, []PairReadback) error
-	ProvisionConn *nats.Conn
-	OwnerDelegate string
+	Tenant         string
+	Account        string
+	Signer         nkeys.KeyPair
+	Upgrade        string
+	Logger         *slog.Logger
+	Domains        []string
+	RevokeUsers    func(context.Context, []string, time.Time) error
+	CreateTenant   func(context.Context, TenantRequest) (TenantInfo, error)
+	EraseTenant    string
+	MirrorProbe    func(context.Context) (map[string]uint64, error)
+	VerifyPairs    func(context.Context, []PairReadback) error
+	ProvisionConn  *nats.Conn
+	RebindMachines []string
+	OwnerDelegate  string
 }
 
 type Service struct {
@@ -50,6 +51,7 @@ type Service struct {
 	revocationWake     chan struct{}
 	revocationHelperMu sync.Mutex
 	enrollmentMu       sync.Mutex
+	hierarchyAnnounced uint64
 }
 
 func Open(ctx context.Context, conn *nats.Conn, config Config) (*Service, error) {
@@ -171,12 +173,12 @@ func (s *Service) handleControl(msg *nats.Msg) {
 			Action string `json:"action"`
 		}
 		if json.Unmarshal(msg.Data, &request) == nil {
-			if request.Action == "onboard" || request.Action == "offboard" {
+			if request.Action == "onboard" || request.Action == "offboard" || request.Action == "rebind" {
 				// Delivery receipts must keep flowing while an owner enrollment waits.
 				go func() {
 					ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
 					defer cancel()
-					result, err := s.enrollment(ctx, msg.Data)
+					result, err := s.runEnrollment(ctx, request.Action, msg.Data, "owner")
 					s.config.Logger.Info("control enrollment", "tenant", s.config.Tenant,
 						"action", request.Action, "state", result.State, "step", result.Step)
 					s.respond(msg, request.Action, result, err)
@@ -247,10 +249,16 @@ func (s *Service) control(ctx context.Context, caller, verb string, body []byte)
 		return nil, err
 	}
 	switch verb {
+	case "hierarchy":
+		return s.hierarchy(ctx, body)
 	case "history":
 		return s.history(ctx, caller, body)
+	case "enrollment_witness":
+		return s.enrollmentWitness(ctx, caller, body)
 	case "onboard":
 		return s.requestEnrollment(ctx, caller, agent, body)
+	case "move":
+		return s.requestMove(ctx, caller, agent, body)
 	case "pairs":
 		var request pairRequest
 		if err := decode(body, &request); err != nil {
@@ -265,6 +273,10 @@ func (s *Service) control(ctx context.Context, caller, verb string, body []byte)
 		return s.unread(ctx, caller, body)
 	case "receipt":
 		return s.receipt(ctx, caller, body)
+	case "turn":
+		return s.recordTurn(ctx, caller, body, agent, revision)
+	case "expect":
+		return s.expectWorker(ctx, caller, body, agent)
 	case "check":
 		return s.check(ctx, caller, agent, body)
 	case "check_result":
@@ -327,23 +339,7 @@ func (s *Service) control(ctx context.Context, caller, verb string, body []byte)
 		}
 		return session, nil
 	case "complete":
-		var request struct {
-			Task string `json:"task,omitempty"`
-			With string `json:"with,omitempty"`
-		}
-		if err := decode(body, &request); err != nil {
-			return nil, err
-		}
-		if err := s.completePairs(ctx, caller, request.With); err != nil {
-			return nil, err
-		}
-		agent.TaskComplete = true
-		agent.Status = "idle"
-		agent.LastSeen = s.clock().UTC()
-		if err := writeState(ctx, s.state, "agent."+caller, agent, revision); err != nil {
-			return nil, err
-		}
-		return agent, nil
+		return s.complete(ctx, caller, body, agent, revision)
 	default:
 		return nil, missing("unknown control operation")
 	}
@@ -379,8 +375,11 @@ func (s *Service) clientVersion(ctx context.Context, name, verb string, body []b
 	if verb == "renew" {
 		return s.issue(ctx, name, agent)
 	}
-	request.Status = agent.Status
-	return request, nil
+	return struct {
+		ClientVersion   string `json:"client_version"`
+		Status          string `json:"status"`
+		OrderedComplete bool   `json:"ordered_complete"`
+	}{request.ClientVersion, agent.Status, true}, nil
 }
 
 func (s *Service) checkVersion(ctx context.Context, caller, target, client string) (bool, error) {

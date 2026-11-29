@@ -1165,11 +1165,31 @@ func TestOperatorMode(t *testing.T) {
 		}
 		message := Envelope{V: 1, ID: randomID(), To: "progress-b", Kind: "message",
 			CreatedAt: time.Now(), Urgency: "normal", Body: "progress", ClientVersion: "1.3.0+abc"}
+		assertHistoryStage := func(id, stage string, expected map[string]time.Time) {
+			t.Helper()
+			raw := call(a, "ctl.history.progress-a", map[string]string{"id": id}, "")
+			var history struct{ Messages []historyEntry }
+			if err := json.Unmarshal(raw, &history); err != nil || len(history.Messages) != 1 {
+				t.Fatalf("could not read %s from history: %s", stage, raw)
+			}
+			entry := history.Messages[0]
+			if entry.State != stage || !maps.Equal(entry.Times, expected) {
+				t.Fatalf("history immediately after %s: state=%s times=%v, want %v", stage, entry.State, entry.Times, expected)
+			}
+		}
 		call(a, "send.progress-a", message, "")
 		call(a, "ctl.receipt.progress-a", sendResult{message.ID, "woken"}, "not_found")
 		for _, stage := range []string{"delivered", "woken", "acked"} {
 			advance(time.Second)
-			call(b, "ctl.receipt.progress-b", sendResult{message.ID, stage}, "")
+			raw := call(b, "ctl.receipt.progress-b", sendResult{message.ID, stage}, "")
+			var receipt deliveryReceipt
+			if err := json.Unmarshal(raw, &receipt); err != nil || receipt.State != stage || receipt.Times[stage].IsZero() {
+				t.Fatalf("invalid %s receipt: %s", stage, raw)
+			}
+			// There is no scheduler tick, retry, or sleep between the
+			// receipt response and either history lookup.
+			assertHistoryStage(message.ID, stage, receipt.Times)
+			assertHistoryStage(message.ID[:8], stage, receipt.Times)
 		}
 		call(b, "ctl.receipt.progress-b", sendResult{message.ID, "delivered"}, "")
 		advance(time.Second)
@@ -1327,8 +1347,15 @@ func TestOperatorMode(t *testing.T) {
 			}
 			t.Cleanup(provision.Close)
 			adapter := fixtureConnect(t, url, "fixture-machine", fixtureCredentials(t, account, "fixture-machine",
-				[]string{"_INBOX.csl.vi.csl-control.provision.>"}, []string{"csl.vi.adapter.fixture.provision"}))
+				[]string{"_INBOX.csl.vi.csl-control.provision.>"}, []string{"csl.vi.adapter.fixture.provision", "csl.vi.adapter.destination.provision"}))
 			requests, err := adapter.SubscribeSync("csl.vi.adapter.fixture.provision")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := adapter.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			destination, err := adapter.SubscribeSync("csl.vi.adapter.destination.provision")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1337,7 +1364,16 @@ func TestOperatorMode(t *testing.T) {
 			}
 			service.mu.Lock()
 			service.config.ProvisionConn = provision
+			service.config.RebindMachines = []string{"destination"}
+			verifyPairs := service.config.VerifyPairs
+			service.config.VerifyPairs = func(context.Context, []PairReadback) error { return nil }
 			service.mu.Unlock()
+			defer func() {
+				service.mu.Lock()
+				service.config.VerifyPairs = verifyPairs
+				service.mu.Unlock()
+			}()
+			admin(map[string]any{"action": "settings", "notices_to": "sender"})
 			name := "enrolled-" + cli
 			input := enrollmentRequest{Action: "onboard", Name: name, Machine: "fixture", CLI: cli,
 				Thread: "6f84c0a7-a072-418c-8cb6-0a1fcfa62f95", Coordinator: "sender"}
@@ -1353,7 +1389,7 @@ func TestOperatorMode(t *testing.T) {
 			if _, _, err := readState[Agent](ctx, service.state, "agent."+name); !errors.Is(err, jetstream.ErrKeyNotFound) {
 				t.Fatalf("coordinator request created an agent: %v", err)
 			}
-			sendOwner := func(request enrollmentRequest) <-chan *nats.Msg {
+			sendOwner := func(request any) <-chan *nats.Msg {
 				t.Helper()
 				body, err := json.Marshal(request)
 				if err != nil {
@@ -1366,9 +1402,9 @@ func TestOperatorMode(t *testing.T) {
 				}()
 				return out
 			}
-			expectProvision := func(action string) provisionRequest {
+			expectProvision := func(subscription *nats.Subscription, action string) provisionRequest {
 				t.Helper()
-				msg, err := requests.NextMsg(5 * time.Second)
+				msg, err := subscription.NextMsg(5 * time.Second)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1414,7 +1450,7 @@ func TestOperatorMode(t *testing.T) {
 				return enrollmentTestID(name, input.Thread, claims.Subject)
 			}
 			onboard := sendOwner(input)
-			payload := expectProvision("onboard")
+			payload := expectProvision(requests, "onboard")
 			if payload.JWT == "" || payload.Seed == "" || payload.Thread != input.Thread || payload.CLI != input.CLI {
 				t.Fatal("machine RPC missing mapper fields")
 			}
@@ -1438,7 +1474,7 @@ func TestOperatorMode(t *testing.T) {
 			call(worker, "ctl.receipt."+name, testReceipt(payload, testID), "")
 			expectResult(onboard, "onboarded")
 			retry := sendOwner(input)
-			payload = expectProvision("onboard")
+			payload = expectProvision(requests, "onboard")
 			retryID := witnessID(payload)
 			if retryID == testID {
 				t.Fatal("re-enrollment reused a previous delivery witness")
@@ -1462,8 +1498,201 @@ func TestOperatorMode(t *testing.T) {
 			call(worker, "ctl.receipt."+name, testReceipt(oldPayload, retryID), "forbidden")
 			call(reloaded, "ctl.receipt."+name, testReceipt(payload, retryID), "")
 			expectResult(retry, "onboarded")
+			archiveID := randomID()
+			stamp := time.Now().UTC().Add(-time.Hour)
+			row := hubHistoryRow{ID: archiveID, From: name, To: "sender", FromMachine: "fixture",
+				ToMachine: "fixture", CreatedAt: stamp, State: "delivered", Body: "history before move"}
+			admin(map[string]any{"action": "import-hub-history", "history": &row})
+			admin(map[string]any{"action": "pairs", "pair_action": "allow", "a": name, "b": "sender"})
+			move := rebindRequest{Action: "rebind", ID: randomID(), Name: name, FromMachine: "fixture",
+				Machine: "destination", Thread: randomID()}
+			call(peer, "ctl.move.worker-a", map[string]string{"name": name, "to": move.Machine, "id": move.ID}, "forbidden")
+			var approval enrollmentResult
+			got := call(sender, "ctl.move.sender", map[string]any{"name": name, "to": move.Machine,
+				"id": move.ID, "now_if_idle": true}, "")
+			if err := json.Unmarshal(got, &approval); err != nil || approval.State != "pending_approval" ||
+				approval.ID != move.ID || !strings.HasSuffix(approval.ApprovalLine, move.ID+" --now-if-idle") {
+				t.Fatal("coordinator did not receive the scoped move approval line")
+			}
+			unsupported := move
+			unsupported.ID, unsupported.Machine = randomID(), "unsupported"
+			got = call(owner, "ctl.admin.owner", unsupported, "")
+			var preflight enrollmentResult
+			if err := json.Unmarshal(got, &preflight); err != nil || preflight.ID != unsupported.ID ||
+				preflight.State != "failed" || preflight.Step != "pre_fence" || !preflight.SourceResumeSafe {
+				t.Fatal("unavailable destination did not return a definitive pre-fence result")
+			}
+			// Test a credential issued by the older expiry-only writer.
+			var legacy credentials
+			if cli == "claude" {
+				agent, _, err := readState[Agent](ctx, service.state, "agent."+name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var public string
+				legacy, public, err = issueCredentials(account, service.config.Account, "vi", name, agent, time.Now())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := writeState(ctx, service.state, "credential."+name+"."+public, legacy.ExpiresAt, 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Source JWT issuance precedes this simulated backward clock step.
+			originalClock := service.clock
+			backwardClock := func() time.Time { return time.Now().Add(-time.Hour) }
+			setClock := func(clock func() time.Time) {
+				service.mu.Lock()
+				defer service.mu.Unlock()
+				service.clock = clock
+			}
+			setClock(backwardClock)
+			defer setClock(originalClock)
+			revoke := service.config.RevokeUsers
+			service.config.RevokeUsers = func(context.Context, []string, time.Time) error {
+				return errors.New("injected peer unavailable")
+			}
+			got = call(owner, "ctl.admin.owner", move, "")
+			service.config.RevokeUsers = revoke
+			var pending enrollmentResult
+			if err := json.Unmarshal(got, &pending); err != nil || pending.State != "pending" ||
+				pending.Step != "broker_revocation" || pending.SourceResumeSafe {
+				t.Fatal("failed cutoff was reported as safe to resume")
+			}
+			opKey := "rebind." + move.ID
+			op, _, err := readState[rebindOperation](ctx, service.state, opKey)
+			expectedBatch := 2
+			if legacy.JWT != "" {
+				expectedBatch++
+			}
+			if err != nil || op.Phase != "fence" || len(op.Batch) != expectedBatch || op.Key != "" ||
+				op.Cutoff.Before(time.Now().Add(-time.Minute)) {
+				t.Fatal("failed cutoff did not keep an effective old-key batch")
+			}
+			call(owner, "ctl.admin.owner", map[string]any{"action": "register", "name": name,
+				"role": "worker", "cli": cli, "machine": "fixture"}, "forbidden")
+			moving := make(chan enrollmentResult, 1)
+			go func() {
+				callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+				defer cancel()
+				body, _ := json.Marshal(move)
+				result, _ := service.runEnrollment(callCtx, "rebind", body, "owner")
+				moving <- result
+			}()
+			installed := expectProvision(destination, "onboard")
+			if installed.Thread != move.Thread || installed.CLI != cli {
+				t.Fatal("destination did not receive the requested thread")
+			}
+			assertDenied := func(rawJWT, seed string) {
+				t.Helper()
+				conn, err := nats.Connect(url, nats.UserJWTAndSeed(rawJWT, seed))
+				if err == nil {
+					conn.Close()
+					t.Fatal("credential still connects after fencing")
+				}
+			}
+			for _, old := range []provisionRequest{oldPayload, payload} {
+				assertDenied(old.JWT, old.Seed)
+			}
+			if legacy.JWT != "" {
+				assertDenied(legacy.JWT, legacy.Seed)
+			}
+			witness := func(cred provisionRequest) string {
+				t.Helper()
+				claims, err := jwt.DecodeUserClaims(cred.JWT)
+				if err != nil {
+					t.Fatal(err)
+				}
+				id := enrollmentTestID(name, move.Thread, claims.Subject)
+				if !awaitEnrollment(ctx, func() (bool, error) {
+					record, _, err := readState[messageRecord](ctx, service.state, "message."+id)
+					if errors.Is(err, jetstream.ErrKeyNotFound) {
+						return false, nil
+					}
+					return record.Sequence != 0, err
+				}) {
+					t.Fatal("move witness was not published")
+				}
+				return id
+			}
+			expiredID := witness(installed)
+			if settled := <-moving; settled.State != "pending" || settled.Step != "delivery_ack" {
+				t.Fatalf("unacknowledged move did not remain pending: %+v", settled)
+			}
+			op, opRevision, err := readState[rebindOperation](ctx, service.state, opKey)
+			claims, claimErr := jwt.DecodeUserClaims(installed.JWT)
+			if err != nil || claimErr != nil || op.KeyCutoff.Unix() != claims.IssuedAt || op.KeyExpires.Unix() != claims.Expires {
+				t.Fatal("candidate timestamps do not match its JWT")
+			}
+			oldState := "dropped"
+			if cli == "claude" {
+				// The late signed ACK is durable. Simulate a release write
+				// that committed after expiry and whose response was lost.
+				previous := fixtureConnect(t, url, name, credentials{JWT: installed.JWT, Seed: installed.Seed})
+				call(previous, "ctl.receipt."+name, testReceipt(installed, expiredID), "")
+				op.Phase = "released"
+				op.KeyExpires = time.Now().Add(-time.Second)
+				if err := writeState(ctx, service.state, opKey, op, opRevision); err != nil {
+					t.Fatal(err)
+				}
+				call(owner, "ctl.admin.owner", map[string]any{"action": "register", "name": name,
+					"role": "worker", "cli": cli, "machine": "destination"}, "forbidden")
+				oldState = "acked"
+			}
+			setClock(func() time.Time { return op.KeyExpires.Add(time.Second) })
+			if err := json.Unmarshal(call(owner, "ctl.admin.owner", move, ""), &pending); err != nil ||
+				pending.State != "pending" || pending.Step != "replace_expired_key" {
+				t.Fatal("expired witness did not enter replacement")
+			}
+			setClock(backwardClock)
+			resumed := sendOwner(move)
+			replacement := expectProvision(destination, "onboard")
+			assertDenied(installed.JWT, installed.Seed)
+			movedID := witness(replacement)
+			if movedID == expiredID {
+				t.Fatal("replacement reused expired witness ID")
+			}
+			moved := fixtureConnect(t, url, name, credentials{JWT: replacement.JWT, Seed: replacement.Seed})
+			var superseded sendResult
+			lookup := map[string]string{"id": expiredID}
+			if err := json.Unmarshal(call(moved, "ctl.enrollment_witness."+name, lookup, ""), &superseded); err != nil ||
+				superseded.ID != expiredID || superseded.State != "abandoned" {
+				t.Fatal("receiver cannot distinguish the abandoned witness")
+			}
+			call(sender, "ctl.enrollment_witness.sender", lookup, "not_found")
+			late := call(moved, "ctl.receipt."+name, testReceipt(installed, expiredID), "")
+			if err := json.Unmarshal(late, &superseded); err != nil || superseded.State != oldState {
+				t.Fatal("abandoned witness did not preserve its historical state")
+			}
+			call(moved, "ctl.receipt."+name, testReceipt(installed, movedID), "forbidden")
+			call(moved, "ctl.receipt."+name, testReceipt(replacement, movedID), "")
+			expectResult(resumed, "rebound")
+			committed, _, committedAt, err := service.readRebind(ctx, opKey)
+			if err != nil || !rebindReleased(committed, committedAt) {
+				t.Fatal("successful release has no valid durable timestamp")
+			}
+			setClock(func() time.Time { return committed.KeyExpires.Add(time.Hour) })
+			expectResult(sendOwner(move), "rebound")
+			setClock(originalClock)
+			move.Thread = randomID()
+			call(owner, "ctl.admin.owner", move, "invalid")
+			agent, _, err := readState[Agent](ctx, service.state, "agent."+name)
+			if err != nil || agent.Machine != "destination" || agent.RebindID != committed.Request.ID ||
+				!slices.Equal(agent.Coordinators, []string{"sender"}) || !slices.Equal(agent.HistoryPins, []string{"fixture"}) {
+				t.Fatal("rebind did not preserve the registry and archive pins")
+			}
+			rawHistory := call(moved, "ctl.history."+name, map[string]string{"id": archiveID}, "")
+			var history struct{ Messages []historyEntry }
+			if err := json.Unmarshal(rawHistory, &history); err != nil || len(history.Messages) != 1 ||
+				history.Messages[0].ID != archiveID {
+				t.Fatal("rebind did not preserve original archived history")
+			}
+			allowed, _, pendingPair, err := service.pairAllowed(ctx, name, "sender")
+			if err != nil || !allowed || pendingPair {
+				t.Fatal("rebind did not preserve the original pair grant")
+			}
 			offboard := sendOwner(enrollmentRequest{Action: "offboard", Name: name})
-			payload = expectProvision("offboard")
+			payload = expectProvision(destination, "offboard")
 			if payload.JWT != "" || payload.Seed != "" {
 				t.Fatal("offboard unnecessarily included credentials")
 			}
@@ -1473,6 +1702,110 @@ func TestOperatorMode(t *testing.T) {
 			expectResult(offboard, "offboarded")
 		})
 	}
+
+	t.Run("PublishedHierarchy", func(t *testing.T) {
+		coordinator := register("hierarchy-orch", "orchestrator")
+		worker := register("hierarchy-worker", "worker")
+		updates, err := worker.SubscribeSync("csl.vi.agent.hierarchy-worker.wake")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer updates.Unsubscribe()
+		if err := worker.FlushWithContext(ctx); err != nil {
+			t.Fatal(err)
+		}
+		policy := hierarchyPolicy{Owner: "Luis", Orchestrators: map[string]delegationEntry{
+			"hierarchy-orch": {Lane: "CSL comms", Since: "2026-11-29", Scopes: []string{"Pairs and onboarding"}},
+		}}
+		set := map[string]any{"action": "delegations-set", "delegations": policy}
+		call(worker, "ctl.admin.hierarchy-worker", set, "forbidden")
+		bad := hierarchyPolicy{Owner: "Luis", Orchestrators: map[string]delegationEntry{
+			"hierarchy-worker": {Lane: "CSL comms", Since: "2026-11-29"},
+		}}
+		call(owner, "ctl.admin.owner", map[string]any{"action": "delegations-set", "delegations": bad}, "invalid")
+		admin(set)
+		read := func(revision uint64) hierarchyDocument {
+			var result hierarchyDocument
+			raw := call(worker, "ctl.hierarchy.hierarchy-worker", map[string]uint64{"revision": revision}, "")
+			if err := json.Unmarshal(raw, &result); err != nil || result.Revision == 0 {
+				t.Fatalf("invalid hierarchy response: %s", raw)
+			}
+			return result
+		}
+		hint := func(revision uint64) {
+			t.Helper()
+			message, err := updates.NextMsgWithContext(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var fields map[string]uint64
+			if err := json.Unmarshal(message.Data, &fields); err != nil || fields["hierarchy_revision"] != revision || len(fields) != 1 {
+				t.Fatalf("unexpected hierarchy hint: %s", message.Data)
+			}
+		}
+		first := read(0)
+		for _, expected := range []string{"Luis alone decides", "CSL comms (since 2026-11-29)", "hierarchy-worker (worker, fixture)"} {
+			if !strings.Contains(first.Markdown, expected) {
+				t.Fatalf("hierarchy omitted %q: %s", expected, first.Markdown)
+			}
+		}
+		hint(first.Revision)
+		if same := read(first.Revision); same.Revision != first.Revision || same.Markdown != "" {
+			t.Fatalf("unchanged revision returned the document: %#v", same)
+		}
+		admin(map[string]any{"action": "set-coordinators", "name": "hierarchy-worker", "coordinators": []string{"hierarchy-orch"}})
+		call(coordinator, "ctl.set-reviewer.hierarchy-orch", map[string]string{"name": "hierarchy-worker"}, "")
+		if err := service.Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+		next := read(first.Revision)
+		if next.Revision <= first.Revision || !strings.Contains(next.Markdown, "coordinators hierarchy-orch. Reviewer for hierarchy-orch.") {
+			t.Fatalf("registry change did not advance hierarchy: %#v", next)
+		}
+		hint(next.Revision)
+		admin(set)
+		if same := read(next.Revision); same.Revision != next.Revision || same.Markdown != "" {
+			t.Fatalf("identical policy unexpectedly republished the file: %#v", same)
+		}
+		for i := range 480 {
+			name := fmt.Sprintf("hierarchy-growth-%03d", i)
+			agent := Agent{Role: "worker", CLI: "codex", Machine: strings.Repeat("x", 120), Delivery: "immediate"}
+			if err := writeState(ctx, service.state, "agent."+name, agent, 0); err != nil {
+				t.Fatal(err)
+			}
+		}
+		paged := read(next.Revision)
+		if paged.Revision <= next.Revision || paged.NextOffset == 0 || paged.NextOffset != len(paged.Markdown) {
+			t.Fatalf("roster growth did not publish a new paged revision: %d offset %d", paged.Revision, paged.NextOffset)
+		}
+		follow := func(revision uint64, offset int, expected string) hierarchyDocument {
+			t.Helper()
+			raw := call(worker, "ctl.hierarchy.hierarchy-worker", map[string]any{"revision": revision, "offset": offset}, expected)
+			var page hierarchyDocument
+			if err := json.Unmarshal(raw, &page); err != nil || len(raw) > maxHierarchy {
+				t.Fatalf("invalid encoded page with %d bytes: %v", len(raw), err)
+			}
+			return page
+		}
+		follow(paged.Revision, 10000000, "invalid")
+		joined := paged.Markdown
+		for offset := paged.NextOffset; offset != 0; {
+			page := follow(paged.Revision, offset, "")
+			if page.Revision != paged.Revision || page.Restart || page.Markdown == "" {
+				t.Fatal("failed to continue across hierarchy pages")
+			}
+			joined += page.Markdown
+			offset = page.NextOffset
+		}
+		if len(joined) <= maxHierarchy || !strings.Contains(joined, "hierarchy-growth-479") {
+			t.Fatal("paged hierarchy omitted valid roster growth")
+		}
+		register("hierarchy-after-page", "worker")
+		restart := follow(paged.Revision, paged.NextOffset, "")
+		if !restart.Restart || restart.Revision <= paged.Revision || restart.Markdown != "" {
+			t.Fatalf("changed document did not require restart: %#v", restart)
+		}
+	})
 
 	t.Run("ScopedOwnerDelegate", func(t *testing.T) {
 		ordinary := register("comms-orchestrator", "orchestrator")
@@ -1629,6 +1962,207 @@ func TestOperatorMode(t *testing.T) {
 		if err := json.Unmarshal(raw, &receipt); err != nil || receipt.State != "failed" ||
 			receipt.Step != "agent_not_loaded" || receipt.Times["delivered"].IsZero() {
 			t.Fatalf("failed check did not retain its exact step: %s", raw)
+		}
+	})
+
+	t.Run("TeamStatus", func(t *testing.T) {
+		group := register("team-group", "orchestrator")
+		register("team-live", "orchestrator")
+		admin(map[string]any{"action": "settings", "name": "team-live", "delivery": "immediate"})
+		codex := register("team-codex", "worker")
+		var claudeCred credentials
+		raw := admin(map[string]any{"action": "register", "name": "team-claude", "role": "worker", "cli": "claude", "machine": "fixture"})
+		if err := json.Unmarshal(raw, &claudeCred); err != nil {
+			t.Fatal(err)
+		}
+		claude := fixtureConnect(t, url, "team-claude", claudeCred)
+		for _, worker := range []string{"team-codex", "team-claude"} {
+			admin(map[string]any{"action": "set-coordinators", "name": worker, "coordinators": []string{"team-group", "team-live"}})
+			admin(map[string]any{"action": "pairs", "pair_action": "allow", "a": worker, "b": "team-group"})
+		}
+
+		service.mu.Lock()
+		realClock := service.clock
+		now := later(realClock(), service.lastAccepted).Truncate(15 * time.Minute).Add(15*time.Minute + time.Second)
+		service.clock = func() time.Time { return now }
+		service.mu.Unlock()
+		t.Cleanup(func() {
+			service.mu.Lock()
+			service.clock = realClock
+			service.mu.Unlock()
+		})
+		advance := func(by time.Duration) {
+			service.mu.Lock()
+			now = now.Add(by)
+			service.mu.Unlock()
+		}
+		turn := func(conn *nats.Conn, name, state string, at time.Time) {
+			id := randomID()
+			payload := map[string]any{"id": id, "state": state, "at": at}
+			for range 2 {
+				var reply sendResult
+				if err := json.Unmarshal(call(conn, "ctl.turn."+name, payload, ""), &reply); err != nil || reply != (sendResult{id, state}) {
+					t.Fatalf("unexpected turn acknowledgment: %#v, %v", reply, err)
+				}
+			}
+		}
+		tick := func() {
+			if err := service.Tick(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		read := func(name string, exists bool) (messageRecord, string) {
+			id := stableID("team-status." + name + "." + now.Truncate(15*time.Minute).Format(time.RFC3339))
+			record, _, err := readState[messageRecord](ctx, service.state, "message."+id)
+			if !exists {
+				if !errors.Is(err, jetstream.ErrKeyNotFound) {
+					t.Fatalf("unexpected team section %s: %v", name, err)
+				}
+				return record, ""
+			}
+			if err != nil || record.Sequence == 0 {
+				t.Fatalf("missing team section %s: %v", name, err)
+			}
+			msg, err := service.stream.GetMsg(ctx, record.Sequence)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var envelope Envelope
+			if err := json.Unmarshal(msg.Data, &envelope); err != nil {
+				t.Fatal(err)
+			}
+			if name == "team-live" && (envelope.Kind != "system" || envelope.ID != id) {
+				t.Fatalf("immediate section was not a standalone system message: %#v", envelope)
+			}
+			if name == "team-group" && (envelope.Kind != "digest" || envelope.Items[len(envelope.Items)-1].ID != id) {
+				t.Fatalf("grouped section was not inside its digest: %#v", envelope)
+			}
+			return record, record.Envelope.Body
+		}
+		turn(codex, "team-codex", "idle", now)
+		turn(claude, "team-claude", "idle", now)
+		turn(codex, "team-codex", "running", now.Add(-time.Second))
+		tick()
+		read("team-group", false)
+		advance(15 * time.Minute)
+		turn(codex, "team-codex", "idle", now)
+		turn(claude, "team-claude", "idle", now)
+		tick()
+		first, body := read("team-group", true)
+		if strings.Count(body, "  idle  ") != 2 || !strings.Contains(body, "— 0 working:") {
+			t.Fatalf("expected both new idle workers: %s", body)
+		}
+		read("team-live", true)
+		tick()
+		if again, _ := read("team-group", true); again.Sequence != first.Sequence {
+			t.Fatal("team digest repeated within the same slot")
+		}
+		expect := map[string]any{"agent": "team-claude", "reason": "Waiting for deployment", "until": now.Add(20 * time.Minute)}
+		call(codex, "ctl.expect.team-codex", expect, "forbidden")
+		call(group, "ctl.expect.team-group", expect, "")
+		for _, deadline := range []any{
+			"2099-01-01T00:00:00+00:60", "0001-01-01T00:00:00Z",
+			"2099-01-01T00:00:00+24:00", "2099-01-01T00:00:00,1Z", "", nil,
+		} {
+			call(group, "ctl.expect.team-group", map[string]any{
+				"agent": "team-claude", "reason": "Invalid update", "until": deadline,
+			}, "invalid")
+		}
+		call(group, "ctl.expect.team-group", map[string]any{
+			"agent": "team-claude", "clear": true, "until": nil,
+		}, "invalid")
+		preserved, _, err := readState[teamExpectation](ctx, service.state, teamExpectationKey("team-group", "team-claude"))
+		if err != nil || preserved.Reason != "Waiting for deployment" || !preserved.Until.Equal(now.Add(20*time.Minute)) {
+			t.Fatalf("invalid deadline altered expectation: %#v, %v", preserved, err)
+		}
+		advance(15 * time.Minute)
+		turn(codex, "team-codex", "idle", now)
+		turn(claude, "team-claude", "idle", now)
+		tick()
+		_, body = read("team-group", true)
+		if !strings.Contains(body, "still idle: team-codex") || strings.Contains(body, "team-claude") {
+			t.Fatalf("expect did not hide the worker from the grouped report: %s", body)
+		}
+		_, body = read("team-live", true)
+		if !strings.Contains(body, "team-claude") {
+			t.Fatalf("expect incorrectly hid worker from its other coordinator: %s", body)
+		}
+		call(group, "ctl.expect.team-group", map[string]any{"agent": "team-claude", "clear": true}, "")
+		advance(time.Second)
+		turn(codex, "team-codex", "running", now)
+		question := Envelope{V: 1, ID: randomID(), To: "team-group", Kind: "message", CreatedAt: now, Urgency: "now", Body: "Can you check this " + strings.Repeat("é", 100) + "?", ClientVersion: "1.3.0+abc"}
+		call(codex, "send.team-codex", question, "")
+		waitID := stableID("team.waiting.team-group.team-codex." + question.ID)
+		if _, _, err := readState[messageRecord](ctx, service.state, "message."+waitID); !errors.Is(err, jetstream.ErrKeyNotFound) {
+			t.Fatalf("working worker triggered a waiting notice: %v", err)
+		}
+		advance(time.Second)
+		turn(codex, "team-codex", "idle", now)
+		wait, _, err := readState[messageRecord](ctx, service.state, "message."+waitID)
+		if err != nil || wait.Sequence == 0 || !strings.Contains(wait.Envelope.Body, teamQuote(question.Body, question.ID)) {
+			t.Fatalf("idle event did not publish its waiting notice immediately: %v", err)
+		}
+		unrelated := question
+		unrelated.ID, unrelated.To, unrelated.Body = randomID(), "team-codex", "An unrelated update."
+		call(group, "send.team-group", unrelated, "")
+		turn(claude, "team-claude", "running", now)
+		futureOrder := now.Add(24 * time.Hour)
+		completeID := randomID()
+		completion := map[string]any{"id": completeID, "at": futureOrder}
+		for range 2 {
+			var reply sendResult
+			if err := json.Unmarshal(call(claude, "ctl.complete.team-claude", completion, ""), &reply); err != nil || reply != (sendResult{completeID, "complete"}) {
+				t.Fatalf("unexpected ordered complete acknowledgment: %#v, %v", reply, err)
+			}
+		}
+		turn(claude, "team-claude", "running", futureOrder.Add(-time.Microsecond))
+		advance(time.Second)
+		turn(claude, "team-claude", "idle", futureOrder.Add(time.Microsecond))
+		advance(15*time.Minute - time.Second)
+		turn(codex, "team-codex", "idle", now)
+		turn(claude, "team-claude", "idle", futureOrder.Add(2*time.Microsecond))
+		tick()
+		_, body = read("team-group", true)
+		if !strings.Contains(body, "waiting on you  team-codex") || !strings.Contains(body, "free  team-claude") ||
+			!strings.Contains(body, teamQuote(question.Body, question.ID)) ||
+			strings.Index(body, "waiting on you") > strings.Index(body, "free  team-claude") {
+			t.Fatalf("expected waiting and free: %s", body)
+		}
+		_, body = read("team-live", true)
+		if !strings.Contains(body, "idle  team-codex") || !strings.Contains(body, "free  team-claude") {
+			t.Fatalf("expected a fresh idle line and a free entry: %s", body)
+		}
+		advance(15 * time.Minute)
+		turn(codex, "team-codex", "idle", now)
+		tick()
+		_, body = read("team-group", true)
+		if !strings.Contains(body, "offline  team-claude") || strings.Contains(body, "free  team-claude") {
+			t.Fatalf("expected offline without repeat free: %s", body)
+		}
+		reply := unrelated
+		reply.ID, reply.Kind, reply.ReplyTo = randomID(), "reply", &question.ID
+		call(group, "send.team-group", reply, "")
+		advance(15 * time.Minute)
+		turn(codex, "team-codex", "idle", now)
+		tick()
+		read("team-group", false)
+		persisted, _, err := readState[messageRecord](ctx, service.state, "message."+waitID)
+		if err != nil || persisted.Sequence != wait.Sequence {
+			t.Fatalf("waiting notice was duplicated: %v", err)
+		}
+		advance(15 * time.Minute)
+		turn(codex, "team-codex", "idle", now)
+		tick()
+		_, body = read("team-group", true)
+		if strings.Contains(body, "waiting on you") || strings.Contains(body, "offline  team-claude") ||
+			!strings.Contains(body, "still idle: team-codex") || !strings.Contains(body, teamQuote(question.Body, question.ID)) {
+			t.Fatalf("expected a quoted hourly still-idle line only: %s", body)
+		}
+		turn(claude, "team-claude", "running", futureOrder.Add(3*time.Microsecond))
+		call(claude, "ctl.complete.team-claude", completion, "")
+		agent, _, err := readState[Agent](ctx, service.state, "agent.team-claude")
+		if err != nil || agent.TurnState != "running" || !agent.TeamFreeAt.IsZero() || !agent.TurnRecorded.Equal(now) {
+			t.Fatalf("new running did not clear free or a replay reverted it: %#v, %v", agent, err)
 		}
 	})
 

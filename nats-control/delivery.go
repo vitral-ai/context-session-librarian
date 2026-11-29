@@ -422,17 +422,17 @@ func (s *Service) historyRecords(ctx context.Context, caller, peer, id string) (
 	if err != nil {
 		return nil, err
 	}
-	machines := make(map[string]string)
-	machine := func(name string) (string, error) {
+	machines := make(map[string]Agent)
+	machine := func(name string) (Agent, error) {
 		if value, ok := machines[name]; ok {
 			return value, nil
 		}
 		agent, _, err := readState[Agent](ctx, s.state, "agent."+name)
 		if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
-			return "", err
+			return Agent{}, err
 		}
-		machines[name] = agent.Machine
-		return agent.Machine, nil
+		machines[name] = agent
+		return agent, nil
 	}
 	add := func(raw *jetstream.RawStreamMsg) error {
 		var entry archiveEntry
@@ -456,7 +456,7 @@ func (s *Service) historyRecords(ctx context.Context, caller, peer, id string) (
 		if err != nil {
 			return err
 		}
-		if from != "" && to != "" && from == entry.FromMachine && to == entry.ToMachine {
+		if from.matchesHistoryMachine(entry.FromMachine) && to.matchesHistoryMachine(entry.ToMachine) {
 			matches = append(matches, historyRecord{historyEntry: entry.historyEntry, archived: true, sequence: raw.Sequence})
 		}
 		return nil
@@ -619,6 +619,12 @@ func (s *Service) recordServiceMessage(ctx context.Context, envelope Envelope) e
 	if record.Sequence != 0 {
 		return nil
 	}
+	if record.PublishFrom != 0 {
+		sequence, err := s.recoverPublication(ctx, messageEntry{record, revision})
+		if err != nil || sequence != 0 {
+			return err
+		}
+	}
 	if err := s.ensureMessageState(ctx, record); err != nil {
 		return err
 	}
@@ -778,6 +784,12 @@ func (s *Service) deliveryTick(ctx context.Context) error {
 			}
 		}
 		if entry.record.ReadyAt.Equal(entry.record.AcceptedAt) {
+			if entry.record.TeamWait || !entry.record.TeamSlot.IsZero() {
+				if err := s.recordServiceMessage(ctx, env); err != nil {
+					return err
+				}
+				continue
+			}
 			if err := s.publishRecord(ctx, entry.record, entry.revision); err != nil {
 				return err
 			}
@@ -788,6 +800,11 @@ func (s *Service) deliveryTick(ctx context.Context) error {
 		}
 		groups[env.To] = append(groups[env.To], entry)
 	}
+	teamRecipients, err := s.teamStatus(ctx, entries, groups, now)
+	if err != nil {
+		return err
+	}
+	dueRecipients = append(dueRecipients, teamRecipients...)
 	for _, name := range dueRecipients {
 		if err := s.flushGroup(ctx, name, groups[name], now); err != nil {
 			return err
@@ -796,7 +813,7 @@ func (s *Service) deliveryTick(ctx context.Context) error {
 	if err := s.sendReminders(ctx, now); err != nil {
 		return err
 	}
-	return errors.Join(heldErr, s.advanceWatches(ctx, entries, now), s.pruneFiles(ctx, entries), s.noticeQueued(ctx, entries, now))
+	return errors.Join(heldErr, s.advanceWatches(ctx, entries, now), s.pruneFiles(ctx, entries), s.noticeQueued(ctx, entries, now), s.refreshHierarchy(ctx))
 }
 
 // The publish intent records the earliest possible stream sequence. A

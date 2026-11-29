@@ -10,7 +10,7 @@ import uuid
 from csl_bridge_rpc import Runtime, RuntimeRejected, RuntimeUnavailable
 from csl_bridge_store import (BridgeError, MAX_WIRE, NOTICE, SESSION_OPS, Store, contains_findings, decode, encode,
                               compact_message, frame_message, identifier, name, validate)
-from csl_bridge_transport import exchange
+from csl_bridge_transport import HelperProcesses, exchange
 
 
 def event_id(value):
@@ -116,13 +116,16 @@ class Connector:
         self.agents, self.peers = self.store.agents(), self.configured_peers()
         self.factory = runtime_factory
         self.runtime = None
+        self.nats_receivers = None
         self.attached_threads = None
         self.stop = threading.Event()
         self.changed = threading.Condition()
         self.locks = {agent: threading.RLock() for agent in self.agents}
         self.waiters = {agent: 0 for agent in self.agents}
         self.turns, self.answers = {}, {}
+        self.nats_turn_routes = {}
         self.threads = []
+        self.helpers = HelperProcesses()
         self.server = None
         self.light_lock = threading.Lock()
         self.watched_peers = set()
@@ -155,8 +158,6 @@ class Connector:
         return thread
 
     def start(self):
-        if not self.client_only:
-            self.spawn(self.runtime_loop)
         from csl_agents import config, hub_config_path, loop
         if (hub_path := hub_config_path()) and hub_path.exists():
             settings = config(hub_path)
@@ -168,6 +169,8 @@ class Connector:
         if nats_config:
             from csl_nats import start as start_nats
             start_nats(self, nats_config)
+        if not self.client_only:
+            self.spawn(self.runtime_loop)
         for peer in list(self.peers):
             ops = self.peers[peer].get('allow_ops', [])
             mail_only = 'mail' in ops and 'watch' not in ops
@@ -270,6 +273,52 @@ class Connector:
                 self.changed.notify_all()
         return added
 
+    def record_nats_turn(self, agent, thread, state, native_id=None, *, snapshot=False):
+        tenant = self.nats_turn_routes.get((agent, thread))
+        if tenant is None:
+            return
+        from csl_nats_turns import observe
+        try:
+            with self.store.transaction() as db:
+                observe(db, (tenant, agent, thread), state, native_id, snapshot=snapshot)
+        except (sqlite3.Error, OSError):
+            logging.getLogger(__name__).warning('NATS turn event unavailable for %s', agent)
+            return False
+        return True
+
+    def reconcile_nats_turns(self, runtime, observed):
+        routes = {route for route in self.nats_turn_routes.copy() if route[1] in self.attached_threads}
+        observed.intersection_update(routes)
+        for agent, thread in sorted(routes - observed):
+            with self.locks[agent]:
+                if self.agents.get(agent) != thread:
+                    continue
+                try:
+                    native = runtime.call('thread/read', {'threadId': thread, 'includeTurns': False},
+                                          timeout=2)['thread']
+                    state = native['status']['type']
+                    if state == 'active':
+                        native_id = None
+                        # Legacy app servers can replay the entire rollout even
+                        # for one turn shell. Their live status already proves activity.
+                        if native.get('historyMode') == 'paginated':
+                            turns = runtime.call('thread/turns/list', {
+                                'threadId': thread, 'limit': 1, 'itemsView': 'notLoaded', 'sortDirection': 'desc',
+                            }, timeout=2)['data']
+                            if not turns or turns[0]['status'] != 'inProgress':
+                                continue
+                            native_id = turns[0]['id']
+                            self.turns[thread] = native_id
+                        ok = self.record_nats_turn(agent, thread, 'running', native_id, snapshot=True)
+                    elif state == 'idle':
+                        ok = self.record_nats_turn(agent, thread, 'idle', snapshot=True)
+                    else:
+                        continue
+                except (RuntimeRejected, RuntimeUnavailable):
+                    continue
+                if ok:
+                    observed.add((agent, thread))
+
     def runtime_loop(self):
         from csl_bridge_event_state import EventConflict
         while not self.stop.is_set():
@@ -281,12 +330,15 @@ class Connector:
                 self.refresh_loaded(runtime)
                 self.runtime = runtime
                 self.turns.clear()
+                observed_nats_turns = set()
+                self.reconcile_nats_turns(runtime, observed_nats_turns)
                 self.reconcile()
                 next_loaded_check = time.monotonic() + 2
                 while not self.stop.is_set() and runtime.connected:
                     if time.monotonic() >= next_loaded_check:
                         if self.refresh_loaded(runtime):
                             self.reconcile()
+                        self.reconcile_nats_turns(runtime, observed_nats_turns)
                         next_loaded_check = time.monotonic() + 2
                     try:
                         msg = runtime.events.get(timeout=.5)
@@ -306,15 +358,20 @@ class Connector:
                         if self.agents.get(agent) != thread:
                             continue
                         if method == 'turn/started':
-                            self.turns[thread] = params['turn']['id']
+                            tid = params['turn']['id']
+                            self.turns[thread] = tid
+                            self.record_nats_turn(agent, thread, 'running', tid)
                             self.flush(agent)
                         elif method == 'item/completed' and params.get('item', {}).get('type') == 'agentMessage':
                             item = params['item']
                             self.answers[(thread, params['turnId'])] = item.get('text', '')[:12000]
                         elif method == 'turn/completed':
                             tid = params['turn']['id']
-                            if self.turns.get(thread) == tid:
+                            active = self.turns.get(thread)
+                            if active == tid:
                                 self.turns.pop(thread, None)
+                            if active is None or active == tid:
+                                self.record_nats_turn(agent, thread, 'idle', tid)
                             self.completed(agent, tid, params['turn']['status'])
             except (BridgeError, EventConflict, RuntimeUnavailable, RuntimeRejected, OSError, KeyError, sqlite3.Error):
                 pass
@@ -656,7 +713,7 @@ class Connector:
                 cursor = self.store.rows('SELECT value FROM cursors WHERE peer=?', (peer,))
                 after = cursor[0]['value'] if cursor else 0
                 result = exchange(self.peers[peer], self.identity,
-                    {'version': 1, 'op': 'watch', 'id': str(uuid.uuid4()), 'after': after})
+                    {'version': 1, 'op': 'watch', 'id': str(uuid.uuid4()), 'after': after}, helpers=self.helpers)
                 for row in result['events']:
                     self.accept_event(peer, row)
                 retry = 1
@@ -767,6 +824,13 @@ class Connector:
         if not isinstance(request, dict) or not isinstance(request.get('local_op'), str):
             raise BridgeError('Invalid local operation')
         op = request['local_op']
+        if op in ('_move_pause', '_move_resume', '_move_commit') and set(request) == {'local_op', 'agent', 'session', 'operation'}:
+            if self.nats_receivers is None:
+                raise BridgeError('NATS adapter is not configured')
+            if op == '_move_commit':
+                return self.nats_receivers.move_commit(request['agent'], request['session'], request['operation'])
+            return self.nats_receivers.move_pause(request['agent'], request['session'], request['operation'],
+                                                 resume=op == '_move_resume')
         if op == '_hub_delivery' and set(request) == {'local_op', 'packet'}:
             from csl_agents import deliver
             return deliver(self, request['packet'])
@@ -798,7 +862,7 @@ class Connector:
                 if previous and self.peers[peer]['transport'] != 'light':
                     return previous['result'] or {'state': previous['state'], 'request_id': body['id']}
             try:
-                result = exchange(self.peers[peer], self.identity, body)
+                result = exchange(self.peers[peer], self.identity, body, helpers=self.helpers)
             except BridgeError:
                 result = {'state': 'uncertain', 'request_id': body['id']}
             if body['op'] in ('followup', 'send_message', 'interrupt'):
@@ -875,6 +939,7 @@ class Connector:
             return
         self._closed = True
         self.stop.set()
+        self.helpers.close()
         with self.changed:
             self.changed.notify_all()
         if self.server:
@@ -882,8 +947,12 @@ class Connector:
             self.server.server_close()
         if self.runtime:
             self.runtime.close()
+        deadline = time.monotonic() + 2
         for thread in self.threads:
-            thread.join(timeout=2)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            thread.join(timeout=remaining)
         if self.server:
             (self.store.home / 'connector.sock').unlink(missing_ok=True)
         fcntl.flock(self.owner_lock, fcntl.LOCK_UN)

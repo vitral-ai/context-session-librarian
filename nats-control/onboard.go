@@ -29,9 +29,12 @@ type enrollmentRequest struct {
 }
 
 type enrollmentResult struct {
-	State        string `json:"state"`
-	Step         string `json:"step"`
-	ApprovalLine string `json:"approval_line,omitempty"`
+	ID               string `json:"id,omitempty"`
+	SourceResumeSafe bool   `json:"source_resume_safe,omitempty"`
+	State            string `json:"state"`
+	Step             string `json:"step"`
+	ApprovalLine     string `json:"approval_line,omitempty"`
+	Hierarchy        string `json:"hierarchy,omitempty"`
 }
 
 type provisionRequest struct {
@@ -197,7 +200,7 @@ func (s *Service) enrollmentAs(ctx context.Context, body []byte, actor string) (
 	}) {
 		return failed("delivery_ack"), nil
 	}
-	return enrollmentResult{State: "onboarded", Step: "complete"}, nil
+	return enrollmentResult{State: "onboarded", Step: "complete", Hierarchy: "~/agent-notes/AGENTS-HIERARCHY.md"}, nil
 }
 
 func enrollmentTestID(name, thread, key string) string {
@@ -216,6 +219,37 @@ func (s *Service) publishEnrollmentTest(ctx context.Context, id, name, key strin
 		return err
 	}
 	return s.publishRecord(ctx, record, revision)
+}
+
+func (s *Service) enrollmentWitness(ctx context.Context, caller string, body []byte) (any, error) {
+	var request struct {
+		ID string `json:"id"`
+	}
+	if err := decode(body, &request); err != nil {
+		return nil, err
+	}
+	if !messageID.MatchString(request.ID) {
+		return nil, invalid("invalid enrollment witness ID")
+	}
+	record, _, err := readState[messageRecord](ctx, s.state, "message."+request.ID)
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		return nil, missing("enrollment witness unavailable")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if record.OnboardKey == "" || record.Envelope.To != caller {
+		return nil, missing("enrollment witness unavailable")
+	}
+	state, _, err := readState[messageState](ctx, s.state, "msg."+request.ID)
+	if err != nil {
+		return nil, err
+	}
+	result := "active"
+	if record.OnboardAbandoned || state.State == "dropped" {
+		result = "abandoned"
+	}
+	return sendResult{ID: request.ID, State: result}, nil
 }
 
 func verifyEnrollmentACK(record messageRecord, proof string) bool {
