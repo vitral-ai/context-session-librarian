@@ -170,6 +170,8 @@ def stage_locked(manifest, packages, operation, machine, provider, source, cwd, 
         write_private(manifest, encode(state))
     if state['request'] != pinned:
         raise BridgeError('Move target operation is already bound to different inputs')
+    if state['phase'] == 'discarded':
+        raise BridgeError('Move target was discarded')
     if state['phase'] == 'importing':
         raise BridgeError('Move target import outcome unconfirmed')
     target = identifier(state['target'])

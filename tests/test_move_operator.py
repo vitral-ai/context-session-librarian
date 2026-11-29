@@ -3,12 +3,17 @@ from importlib.util import find_spec
 from io import StringIO
 import json
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from csl_move_operator import execute
+from csl_bridge_store import BridgeError
+from csl_move_host import discard_target
+from csl_move_package import package_path
+from csl_nats_machine import read_private, write_private
 
 
 OPERATION = '1ecb0e3c-3b14-4cc8-97ef-bf6b6bfa0bbf'
@@ -73,3 +78,22 @@ class MoveOperatorTests(unittest.TestCase):
                 self.assertEqual(bodies, [{'action': 'rebind', 'id': OPERATION, 'name': 'worker',
                                           'from_machine': 'laptop', 'machine': 'threadripper',
                                           'thread': TARGET}] * 2)
+
+    def test_pre_fence_discard_is_pinned_to_the_target_operation(self):
+        with TemporaryDirectory() as directory:
+            manifest = package_path(directory, 'incoming', OPERATION).with_suffix('.target.json')
+            request = {'machine': 'threadripper', 'provider': 'codex', 'source': SOURCE, 'cwd': '/project'}
+            write_private(manifest, json.dumps({'request': request, 'phase': 'starting', 'target': TARGET}))
+            with patch('csl_move_host.subprocess.run',
+                       side_effect=[subprocess.CompletedProcess([], 0), subprocess.CompletedProcess([], 0)]) as tmux:
+                with self.assertRaisesRegex(BridgeError, 'different inputs'):
+                    discard_target(directory, OPERATION, 'threadripper', 'codex', TARGET, '/project')
+                tmux.assert_not_called()
+                args = (directory, OPERATION, 'threadripper', 'codex', SOURCE, '/project')
+                self.assertEqual(discard_target(*args), {'state': 'discarded'})
+                self.assertEqual(discard_target(*args), {'state': 'discarded'})
+                self.assertEqual(read_private(manifest)['phase'], 'discarded')
+                commands = [call.args[0] for call in tmux.call_args_list]
+                socket = ['tmux', '-L', 'csl-move-' + OPERATION]
+                self.assertEqual(commands, [socket + ['has-session', '-t', '=agent'],
+                                            socket + ['kill-session', '-t', '=agent']])

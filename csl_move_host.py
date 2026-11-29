@@ -4,13 +4,36 @@ from pathlib import Path
 import stat
 import subprocess
 
-from csl_bridge_store import BridgeError, identifier, private_directory
+from csl_bridge_store import BridgeError, encode, identifier, private_directory
 from csl_bridge_transport import local_call
-from csl_move_package import package_path
 from csl_move_source import export_source, finish_source, pause_request, verify_source
-from csl_move_target import preflight_target, stage_target
+from csl_move_target import preflight_target, stage_target, target_operation
 from csl_nats import agent_name
-from csl_nats_machine import read_private
+from csl_nats_machine import read_private, write_private
+
+
+def discard_target(root, operation, machine, provider, source, cwd):
+    with target_operation(root, operation) as manifest:
+        if manifest is None:
+            return {'state': 'busy', 'step': 'target_operation'}
+        try:
+            state = read_private(manifest)
+        except FileNotFoundError:
+            return {'state': 'discarded'}
+        if state['request'] != {'machine': machine, 'provider': provider, 'source': source, 'cwd': str(cwd)}:
+            raise BridgeError('Move target operation is already bound to different inputs')
+        if state['phase'] == 'starting' and machine == 'threadripper':
+            tmux = ['tmux', '-L', 'csl-move-' + operation]
+            probe = subprocess.run(tmux + ['has-session', '-t', '=agent'], capture_output=True,
+                                   check=False, timeout=5)
+            if probe.returncode == 0:
+                stopped = subprocess.run(tmux + ['kill-session', '-t', '=agent'], capture_output=True,
+                                         check=False, timeout=5)
+                if stopped.returncode:
+                    return {'state': 'busy', 'step': 'target_discard'}
+        if state['phase'] != 'discarded':
+            write_private(manifest, encode(dict(state, phase='discarded')))
+        return {'state': 'discarded'}
 
 
 def endpoint(root, operation, request):
@@ -35,6 +58,8 @@ def endpoint(root, operation, request):
                 'permission_mode': route.get('permission_mode')}
 
     plan = request['plan']
+    if plan['name'] != name:
+        raise BridgeError('Move request does not match the pinned agent')
     source = identifier(plan['thread'])
     provider = plan['provider']
     if provider not in ('codex', 'claude'):
@@ -56,12 +81,7 @@ def endpoint(root, operation, request):
                                 runtime=runtime, claude_config=route.get('claude_config'),
                                 model=plan.get('model'), permission_mode=plan.get('permission_mode'),
                                 hook_binding=hooks)
-        if host['machine'] == 'threadripper':
-            manifest = package_path(root, 'incoming', operation).with_suffix('.target.json')
-            if manifest.exists() and read_private(manifest)['phase'] == 'starting':
-                subprocess.run(['tmux', '-L', 'csl-move-' + operation, 'kill-session', '-t', '=agent'],
-                               capture_output=True, check=False, timeout=5)
-        return {'state': 'discarded'}
+        return discard_target(root, operation, host['machine'], provider, source, route['cwd'])
 
     binding = adapter['agents'].get(name)
     if action == 'finish' and host['machine'] == plan['from_machine']:
