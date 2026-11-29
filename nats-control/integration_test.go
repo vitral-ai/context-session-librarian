@@ -1610,7 +1610,7 @@ func TestOperatorMode(t *testing.T) {
 		call(group, "ctl.expect.team-group", map[string]any{"agent": "team-claude", "clear": true}, "")
 		advance(time.Second)
 		turn(codex, "team-codex", "running", now)
-		question := Envelope{V: 1, ID: randomID(), To: "team-group", Kind: "message", CreatedAt: now, Urgency: "now", Body: "Can you check this? " + strings.Repeat("é", 100), ClientVersion: "1.3.0+abc"}
+		question := Envelope{V: 1, ID: randomID(), To: "team-group", Kind: "message", CreatedAt: now, Urgency: "now", Body: "Can you check this " + strings.Repeat("é", 100) + "?", ClientVersion: "1.3.0+abc"}
 		call(codex, "send.team-codex", question, "")
 		waitID := stableID("team.waiting.team-group.team-codex." + question.ID)
 		if _, _, err := readState[messageRecord](ctx, service.state, "message."+waitID); !errors.Is(err, jetstream.ErrKeyNotFound) {

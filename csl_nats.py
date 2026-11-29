@@ -332,13 +332,20 @@ class ClaudeInbox:
                                (*self.route, encode([item['id'] for item in members])))
         return rows[0]['surfaced'] == len(members)
 
+    def reconcile_turn(self):
+        with self.store.transaction() as db:
+            self.require_session(db)
+            row = db.execute('''SELECT running FROM nats_claude_turns
+                WHERE tenant=? AND agent=? AND session=?''', self.route).fetchone()
+            csl_nats_turns.observe(db, self.route, 'running' if row['running'] else 'idle', snapshot=True)
+
     def surface(self, render, emit, limit, *, event=None, wake_prompt=False, session_reopened=False):
         if event == 'UserPromptSubmit':
             with self.store.transaction() as db:
                 self.require_session(db)
                 db.execute('''UPDATE nats_claude_turns SET running=1
                     WHERE tenant=? AND agent=? AND session=?''', self.route)
-                csl_nats_turns.record(db, self.route, 'running')
+                csl_nats_turns.observe(db, self.route, 'running')
         with self.store.transaction() as db:
             self.require_session(db)
             rows = db.execute('''SELECT seq,body FROM nats_claude_inbox
@@ -381,8 +388,8 @@ class ClaudeInbox:
             if session_reopened or (event == 'Stop' and output is None):
                 transitioned = db.execute('''UPDATE nats_claude_turns SET running=0
                     WHERE tenant=? AND agent=? AND session=? AND running=1''', self.route).rowcount
-                if event == 'Stop' and transitioned:
-                    csl_nats_turns.record(db, self.route, 'idle')
+                if transitioned:
+                    csl_nats_turns.observe(db, self.route, 'idle')
             return output is not None
 
 
@@ -1027,6 +1034,7 @@ def run_receiver(connector, settings, name, endpoint, config_path, stop, ready):
     store = Store(endpoint['mailbox_home'])
     try:
         inbox = ClaudeInbox(store, settings['tenant'], name, thread)
+        inbox.reconcile_turn()
         asyncio.run(receive_loop(connector, settings, name, thread, config_path, inbox, stop=stop, ready=ready))
     finally:
         store.close()

@@ -211,3 +211,18 @@ class ControllerTurnTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.rows('SELECT state FROM nats_turn_events ORDER BY seq'),
                          [{'state': 'running'}, {'state': 'idle'}])
         output.assert_called_once()
+
+    def test_claude_reconciles_legacy_running_state_once_without_clearing_complete(self):
+        from csl_nats import ClaudeInbox
+
+        inbox = ClaudeInbox(self.store, *self.route)
+        inbox.reconcile_turn()
+        self.assertEqual(self.store.rows('SELECT state FROM nats_turn_events'), [])
+        with self.store.transaction() as db:
+            db.execute('UPDATE nats_claude_turns SET running=1')
+        inbox.reconcile_turn()
+        with self.store.transaction() as db:
+            record(db, self.route, 'complete', {})
+        ClaudeInbox(self.store, *self.route).reconcile_turn()
+        self.assertEqual(self.store.rows('SELECT state FROM nats_turn_events ORDER BY seq'),
+                         [{'state': 'running'}, {'state': 'complete'}])
