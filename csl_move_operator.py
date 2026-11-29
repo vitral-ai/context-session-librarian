@@ -5,7 +5,7 @@ import time
 import uuid
 
 from csl_bridge_store import BridgeError, encode, identifier, private_directory
-from csl_move_flow import coordinate
+from csl_move_flow import MovePreparationError, coordinate, prepare_step
 from csl_move_host import endpoint
 from csl_move_package import call_endpoint, package_path, pull_package, push_package
 from csl_nats import Client, agent_name, close_best_effort, config, private_file, run_cli
@@ -83,8 +83,9 @@ def execute(args):
         raise BridgeError('Move operation ID is already bound to different inputs')
 
     def export(op, request):
-        if host(target, 'target_preflight', request).get('state') != 'ready':
-            raise BridgeError('Move target preflight failed')
+        result = prepare_step('target_preflight', host, target, 'target_preflight', request)
+        if result.get('state') != 'ready':
+            raise MovePreparationError('target_preflight')
         return host(source, 'export', request)
 
     def transfer(op, request, packet):

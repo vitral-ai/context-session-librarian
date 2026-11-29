@@ -7,15 +7,39 @@ from csl_bridge_store import BridgeError, encode, identifier, private_directory
 from csl_nats_machine import read_private, write_private
 
 
+class MovePreparationError(BridgeError):
+    def __init__(self, reason, *, count=None, message=None):
+        super().__init__(message or reason)
+        self.detail = {'reason': reason}
+        if type(count) is int and count > 0:
+            self.detail['count'] = count
+
+
+def prepare_step(reason, callback, *args):
+    try:
+        return callback(*args)
+    except MovePreparationError:
+        raise
+    except (BridgeError, OSError):
+        raise MovePreparationError(reason) from None
+
+
 def coordinate(root, operation, request, *, export, transfer, stage, verify, rebind, rollback, finish):
     def prepare(op, plan):
-        packet = export(op, plan)
+        packet = prepare_step('source_export', export, op, plan)
+        if packet.get('state') == 'failed':
+            reason = packet.get('step')
+            if reason == 'export_secret_findings':
+                raise MovePreparationError(reason, count=packet.get('count'))
+            if reason in ('export_timeout_or_launch', 'export_command', 'source_changed'):
+                raise MovePreparationError(reason)
+            raise MovePreparationError('source_export')
         if packet['state'] != 'exported':
             return packet
-        transfer(op, plan, packet)
-        staged = stage(op, plan)
+        prepare_step('package_transfer', transfer, op, plan, packet)
+        staged = prepare_step('target_stage', stage, op, plan)
         if staged['state'] == 'ready':
-            verify(op, plan)
+            prepare_step('source_verify', verify, op, plan)
         return staged
 
     return move(root, operation, request, prepare=prepare, rebind=rebind, rollback=rollback, finish=finish)
@@ -58,6 +82,9 @@ def run_move(path: Path, operation, request, prepare, rebind, rollback, finish):
             target = identifier(staged['thread'])
             if target == request['thread']:
                 raise BridgeError('Move target reused the source thread ID')
+        except MovePreparationError as error:
+            step = 'export_secret_findings' if error.detail['reason'] == 'export_secret_findings' else 'preflight'
+            save('rollback', failure=step, failure_detail=error.detail)
         except (BridgeError, OSError):
             save('rollback', failure='preflight')
         else:
@@ -86,7 +113,10 @@ def run_move(path: Path, operation, request, prepare, rebind, rollback, finish):
         cleanup = rollback(operation, request)
         if cleanup.get('state') != 'discarded':
             return {**cleanup, 'id': operation, 'state': 'pending'}
-        result = {'id': operation, 'state': 'failed', 'step': journal['failure']}
+        detail = journal.get('failure_detail', {})
+        result = {'id': operation, 'state': 'failed', 'step': journal['failure'],
+                  **{key: value for key, value in detail.items()
+                     if key != 'reason' or value != journal['failure']}}
         save('failed', result=result)
         return result
 
