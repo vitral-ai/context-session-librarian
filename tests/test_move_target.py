@@ -1,7 +1,10 @@
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from threading import Event
 from types import SimpleNamespace
@@ -21,6 +24,55 @@ OPERATION = '1ecb0e3c-3b14-4cc8-97ef-bf6b6bfa0bbf'
 
 
 class MoveTargetTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == 'linux', 'requires a Linux app-server socket')
+    def test_raw_export_import_uses_real_transfer_for_both_providers(self):
+        repo = Path(__file__).resolve().parents[1]
+        for provider in ('codex', 'claude'):
+            with self.subTest(provider=provider), TemporaryDirectory() as directory:
+                root = Path(directory)
+                source_home = root / 'source'
+                target = root / 'target'
+                target.mkdir()
+                login = root / 'login-fixture'
+                login.touch(mode=0o600)
+                package = package_path(root, 'incoming', OPERATION)
+                path = source_home / 'projects/source' / (SOURCE + '.jsonl')
+                records = [{'type': 'user', 'sessionId': SOURCE, 'uuid': OPERATION, 'cwd': '/source',
+                            'message': {'role': 'user', 'content': 'Synthetic move marker'}}]
+                if provider == 'codex':
+                    path = source_home / 'sessions/2026/11/29' / f'rollout-2026-11-29T12-00-00-{SOURCE}.jsonl'
+                    records = [{'type': 'session_meta', 'payload': {'id': SOURCE, 'cwd': '/source',
+                                'history_mode': 'legacy'}}, {'type': 'response_item', 'payload': {
+                                    'type': 'message', 'role': 'user',
+                                    'content': [{'type': 'input_text', 'text': 'Synthetic move marker'}]}}]
+                path.parent.mkdir(parents=True)
+                path.write_text(''.join(json.dumps(row) + '\n' for row in records))
+                env = {'PATH': os.environ['PATH'], 'HOME': str(source_home),
+                       'CODEX_HOME': str(source_home), 'CLAUDE_CONFIG_DIR': str(source_home)}
+                exported = subprocess.run([sys.executable, str(repo / 'csl'), 'export', SOURCE,
+                                           '--provider', provider, '--raw', '--to', str(package)],
+                                          env=env, cwd=repo, capture_output=True, text=True, timeout=20)
+                self.assertEqual(exported.returncode, 0, exported.stderr)
+                env.update(HOME=str(target), CODEX_HOME=str(target), CLAUDE_CONFIG_DIR=str(target))
+                importer = """
+import socket, sys
+from unittest.mock import patch
+from csl_move_target import import_target
+root, operation, provider, source, target, login = sys.argv[1:]
+with socket.socket(socket.AF_UNIX) as app, patch('csl_move_target.shutil.which', return_value='/fixture-cli'):
+    runtime = root + '/app.sock'
+    app.bind(runtime)
+    print(import_target(root, operation, provider, source, target, login, runtime=runtime))
+"""
+                imported = subprocess.run([sys.executable, '-c', importer, directory, OPERATION,
+                                           provider, SOURCE, str(target), str(login)],
+                                          env=env, cwd=repo, capture_output=True, text=True, timeout=20)
+                self.assertEqual(imported.returncode, 0, imported.stderr)
+                native_id = imported.stdout.strip()
+                self.assertNotEqual(native_id, SOURCE)
+                native, = target.rglob('*' + native_id + '.jsonl')
+                self.assertIn('Synthetic move marker', native.read_text())
+
     def test_concurrent_stage_claims_import_once_and_reconciles_the_same_target(self):
         importing = Event()
         release = Event()
