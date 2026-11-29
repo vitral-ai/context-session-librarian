@@ -406,6 +406,40 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.deliver.assert_not_called()
         self.client.receipt.assert_not_awaited()
 
+    async def test_abandoned_claude_witness_is_retired_from_the_reopened_mailbox_before_ack(self):
+        with self.store.transaction() as db:
+            db.execute('INSERT INTO agents VALUES (?,?)', ('alice', self.thread))
+        inbox = ClaudeInbox(self.store, 'vi', 'alice', self.thread)
+        envelope = dict(json.loads(self.message.data), kind='system', body='CSL onboarding delivery test.',
+                        **{'from': 'csl-control'})
+        self.message.data = encode(envelope).encode()
+        self.message.in_progress = AsyncMock()
+        pending = ClaudePending(inbox, retire=inbox.retire)
+        self.client.request = AsyncMock(return_value={'id': self.id, 'state': 'active'})
+        await receive_one(self.client, self.ledger, self.message,
+                          partial(inbox.stage, config_path=self.config_path), staged=True, hold=pending.hold,
+                          retire=inbox.retire)
+        other = dict(envelope, id=str(uuid.uuid4()), kind='message', body='ordinary mail', **{'from': 'bob'})
+        inbox.stage(other, delivery_fingerprint(other), config_path=self.config_path)
+        reopened = Store(self.home)
+        self.addCleanup(reopened.close)
+        inbox = ClaudeInbox(reopened, 'vi', 'alice', self.thread)
+        self.client.request.return_value = {'id': self.id, 'state': 'abandoned'}
+        self.client.receipt = AsyncMock()
+        emitted = []
+
+        async def ack(**_):
+            inbox.surface(lambda value: value, emitted.append, 10)
+            self.assertEqual(len(emitted), 1)
+            self.assertIn('ordinary mail', emitted[0])
+            self.assertNotIn('CSL onboarding delivery test.', emitted[0])
+
+        self.message.ack_sync.side_effect = ack
+        await receive_one(self.client, self.ledger, self.message, self.deliver, staged=True, retire=inbox.retire)
+        self.client.receipt.assert_not_awaited()
+        self.assertEqual(inbox.store.rows('SELECT surfaced,body FROM nats_claude_inbox WHERE id=?', (self.id,)),
+                         [{'surfaced': 0, 'body': ''}])
+
     async def test_uncertain_witness_status_leaves_the_envelope_unacknowledged(self):
         envelope = dict(json.loads(self.message.data), kind='system', body='CSL onboarding delivery test.')
         self.message.data = encode(dict(envelope, **{'from': 'csl-control'})).encode()
