@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import Mock
 
 from csl_bridge_store import BridgeError
-from csl_move_flow import move
+from csl_move_flow import coordinate, move
 
 
 OPERATION = '1ecb0e3c-3b14-4cc8-97ef-bf6b6bfa0bbf'
@@ -60,3 +60,23 @@ class MoveFlowTests(unittest.TestCase):
         self.rebind.assert_not_called()
         self.rollback.assert_not_called()
         self.finish.assert_not_called()
+
+    def test_full_package_and_source_check_finish_before_rebind(self):
+        order = []
+
+        def operation(name, result=None):
+            def run(*_):
+                order.append(name)
+                return result
+            return run
+
+        result = coordinate(self.root, OPERATION, REQUEST,
+                            export=operation('export', {'state': 'exported', 'bundle': 'fixture'}),
+                            transfer=operation('transfer'),
+                            stage=operation('stage', {'state': 'ready', 'thread': TARGET}),
+                            verify=operation('verify source'),
+                            rebind=operation('rebind', self.rebind.return_value),
+                            rollback=self.rollback, finish=operation('stop source'))
+        self.assertEqual(result['state'], 'moved')
+        self.assertEqual(order, ['export', 'transfer', 'stage', 'verify source', 'rebind', 'stop source'])
+        self.rollback.assert_not_called()

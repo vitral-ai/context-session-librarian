@@ -1,14 +1,16 @@
 """Pause an idle source and stage an exact private CSL session export."""
 import os
+from dataclasses import asdict
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 
-from csl_bridge_store import BridgeError, identifier
+from csl_bridge_store import BridgeError, encode, identifier
 from csl_bridge_transport import local_call
-from csl_move_native import source_process
+from csl_move_native import SourceProcess, source_process, stop_source
 from csl_move_package import package_path, package_reader
 from csl_nats import agent_name
+from csl_nats_machine import read_private, write_private
 
 
 def source_stamp(provider, session):
@@ -39,10 +41,26 @@ def export_source(bridge_home, packages, launcher, agent, provider, session, ope
     # The caller owns recovery after a paused export. It must record the phase
     # before rebind and must never resume the receiver on an uncertain outcome.
     bundle = package_path(packages, 'outgoing', operation)
+    manifest = bundle.with_suffix('.source.json')
+    binding = {'agent': agent, 'provider': provider, 'session': session}
+    try:
+        state = read_private(manifest)
+    except FileNotFoundError:
+        if bundle.exists() or bundle.is_symlink():
+            raise BridgeError('Source bundle has no move record to reconcile')
+        source = source_process(provider, session, claude_config=claude_config)
+        state = {'binding': binding, 'stamp': list(source_stamp(provider, session)),
+                 'source_process': asdict(source) if source else None}
+        write_private(manifest, encode(state))
+    else:
+        if state['binding'] != binding:
+            raise BridgeError('Move source operation is already bound to different inputs')
+        if list(source_stamp(provider, session)) != state['stamp']:
+            raise BridgeError('Move source history changed after the snapshot')
     if bundle.exists() or bundle.is_symlink():
-        raise BridgeError('Source bundle already exists; reconcile the saved move operation')
-    source = source_process(provider, session, claude_config=claude_config)
-    stamp = source_stamp(provider, session)
+        with package_reader(bundle):
+            pass
+        return {'state': 'exported', 'bundle': bundle}
     with TemporaryDirectory(prefix='.move-export-', dir=bundle.parent) as directory:
         staged = Path(directory) / bundle.name
         try:
@@ -53,7 +71,7 @@ def export_source(bridge_home, packages, launcher, agent, provider, session, ope
             )
         except (OSError, subprocess.SubprocessError):
             raise BridgeError('Move source export did not finish') from None
-        if completed.returncode or source_stamp(provider, session) != stamp:
+        if completed.returncode or list(source_stamp(provider, session)) != state['stamp']:
             raise BridgeError('Move source export failed or its native transcript changed')
         with package_reader(staged) as (stream, _):
             os.fsync(stream.fileno())
@@ -63,4 +81,22 @@ def export_source(bridge_home, packages, launcher, agent, provider, session, ope
             os.fsync(parent)
         finally:
             os.close(parent)
-    return {'state': 'exported', 'bundle': bundle, 'stamp': stamp, 'source_process': source}
+    return {'state': 'exported', 'bundle': bundle}
+
+
+def verify_source(packages, operation, agent, provider, session):
+    bundle = package_path(packages, 'outgoing', operation)
+    state = read_private(bundle.with_suffix('.source.json'))
+    if state['binding'] != {'agent': agent, 'provider': provider, 'session': session}:
+        raise BridgeError('Move source operation is already bound to different inputs')
+    if list(source_stamp(provider, session)) != state['stamp']:
+        raise BridgeError('Move source history changed after the snapshot')
+
+
+def finish_source(packages, operation, agent, provider, session, *, claude_config=None):
+    bundle = package_path(packages, 'outgoing', operation)
+    state = read_private(bundle.with_suffix('.source.json'))
+    if state['binding'] != {'agent': agent, 'provider': provider, 'session': session}:
+        raise BridgeError('Move source operation is already bound to different inputs')
+    source = SourceProcess(**state['source_process']) if state['source_process'] else None
+    return stop_source(provider, session, source, claude_config=claude_config)

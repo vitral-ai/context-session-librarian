@@ -7,6 +7,20 @@ from csl_bridge_store import BridgeError, encode, identifier, private_directory
 from csl_nats_machine import read_private, write_private
 
 
+def coordinate(root, operation, request, *, export, transfer, stage, verify, rebind, rollback, finish):
+    def prepare(op, plan):
+        packet = export(op, plan)
+        if packet['state'] != 'exported':
+            return packet
+        transfer(op, plan, packet)
+        staged = stage(op, plan)
+        if staged['state'] == 'ready':
+            verify(op, plan)
+        return staged
+
+    return move(root, operation, request, prepare=prepare, rebind=rebind, rollback=rollback, finish=finish)
+
+
 def move(root, operation, request, *, prepare, rebind, rollback, finish):
     operation = identifier(operation)
     root = private_directory(root, create=True)

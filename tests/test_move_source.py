@@ -45,3 +45,22 @@ class MoveSourceTests(unittest.TestCase):
                 else:
                     self.assertEqual(export_source(*args)['bundle'], bundle)
                     self.assertEqual(bundle.read_bytes(), b'fixture')
+
+    def test_retry_reuses_the_private_bundle_only_while_source_stamp_matches(self):
+        def export(argv, **_):
+            package = Path(argv[-1])
+            package.write_bytes(b'fixture')
+            package.chmod(0o600)
+            return SimpleNamespace(returncode=0)
+
+        with (TemporaryDirectory() as directory,
+              patch('csl_move_source.local_call', return_value={'state': 'paused'}),
+              patch('csl_move_source.source_process', return_value=None),
+              patch('csl_move_source.source_stamp', side_effect=[(1,), (1,), (1,), (2,)]),
+              patch('csl_move_source.subprocess.run', side_effect=export) as exporter):
+            args = ('/bridge', directory, '/csl', 'worker', 'codex', SESSION, OPERATION)
+            original = export_source(*args)
+            self.assertEqual(export_source(*args), original)
+            with self.assertRaisesRegex(BridgeError, 'history changed'):
+                export_source(*args)
+            exporter.assert_called_once()
