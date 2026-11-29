@@ -22,6 +22,10 @@ class MachineTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+        environment = patch.dict(os.environ, {'HOME': str(self.root), 'CODEX_HOME': str(self.root / '.codex'),
+                                               'CLAUDE_CONFIG_DIR': str(self.root / '.claude')})
+        environment.start()
+        self.addCleanup(environment.stop)
         self.store = Store(self.root / 'bridge', create=True)
         self.addCleanup(self.store.close)
         self.thread = str(uuid.uuid4())
@@ -63,6 +67,9 @@ class MachineTests(unittest.TestCase):
             self.assertEqual(self.apply('onboard', 'codex'), {'state': 'ready', 'step': 'onboarded'})
             self.assertEqual(self.connector.agents, {'worker': self.thread})
         creds = self.root / 'creds' / 'worker.creds'
+        from csl_nats_hierarchy import has_instructions, instruction_paths
+        for path in instruction_paths():
+            self.assertTrue(has_instructions(path.read_bytes()))
         self.assertEqual(creds.stat().st_mode & 0o777, 0o600)
         self.assertEqual(read_private(self.routes)['senders'], {'worker': str(self.config)})
         for _ in range(2):
@@ -351,6 +358,9 @@ class MachineTests(unittest.TestCase):
         self.assertIn('claude-missing-key', warnings.output[0])
         self.assertIn('claude-mismatch', warnings.output[1])
         self.assertEqual(read_private(self.config), raw)
+        from csl_nats_hierarchy import has_instructions, instruction_paths
+        for path in instruction_paths(self.profile):
+            self.assertTrue(has_instructions(path.read_bytes()))
 
     def test_machine_stop_cancels_pending_progress_without_stopping_siblings(self):
         self.connector.stop = Event()

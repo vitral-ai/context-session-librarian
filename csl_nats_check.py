@@ -10,6 +10,14 @@ WAIT_SECONDS = 20
 
 
 def readiness(connector, agent, endpoint):
+    from csl_nats_hierarchy import has_instructions, instruction_paths, read_instructions
+
+    try:
+        if not all(has_instructions(read_instructions(path)[0])
+                   for path in instruction_paths(endpoint.get('claude_config'))):
+            return 'hierarchy_instructions_missing'
+    except (BridgeError, OSError):
+        return 'hierarchy_instructions_missing'
     session = endpoint['session']
     if endpoint.get('cli') == 'claude':
         from csl_bridge_claude_notify import endpoint as live_endpoint
