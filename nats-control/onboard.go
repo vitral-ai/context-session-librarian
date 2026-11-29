@@ -29,10 +29,12 @@ type enrollmentRequest struct {
 }
 
 type enrollmentResult struct {
-	State        string `json:"state"`
-	Step         string `json:"step"`
-	ApprovalLine string `json:"approval_line,omitempty"`
-	Hierarchy    string `json:"hierarchy,omitempty"`
+	ID               string `json:"id,omitempty"`
+	SourceResumeSafe bool   `json:"source_resume_safe,omitempty"`
+	State            string `json:"state"`
+	Step             string `json:"step"`
+	ApprovalLine     string `json:"approval_line,omitempty"`
+	Hierarchy        string `json:"hierarchy,omitempty"`
 }
 
 type provisionRequest struct {
@@ -127,6 +129,10 @@ func (s *Service) provision(ctx context.Context, machine string, request provisi
 }
 
 func (s *Service) enrollment(ctx context.Context, body []byte) (enrollmentResult, error) {
+	return s.enrollmentAs(ctx, body, "owner")
+}
+
+func (s *Service) enrollmentAs(ctx context.Context, body []byte, actor string) (enrollmentResult, error) {
 	request := enrollmentRequest{}
 	if err := decode(body, &request); err != nil {
 		return enrollmentResult{}, err
@@ -163,7 +169,7 @@ func (s *Service) enrollment(ctx context.Context, body []byte) (enrollmentResult
 		}
 		return enrollmentResult{State: "offboarded", Step: "complete"}, nil
 	}
-	cred, step := s.registerEnrollment(ctx, request)
+	cred, step := s.registerEnrollment(ctx, request, actor)
 	if step != "" {
 		return failed(step), nil
 	}
@@ -215,6 +221,37 @@ func (s *Service) publishEnrollmentTest(ctx context.Context, id, name, key strin
 	return s.publishRecord(ctx, record, revision)
 }
 
+func (s *Service) enrollmentWitness(ctx context.Context, caller string, body []byte) (any, error) {
+	var request struct {
+		ID string `json:"id"`
+	}
+	if err := decode(body, &request); err != nil {
+		return nil, err
+	}
+	if !messageID.MatchString(request.ID) {
+		return nil, invalid("invalid enrollment witness ID")
+	}
+	record, _, err := readState[messageRecord](ctx, s.state, "message."+request.ID)
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		return nil, missing("enrollment witness unavailable")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if record.OnboardKey == "" || record.Envelope.To != caller {
+		return nil, missing("enrollment witness unavailable")
+	}
+	state, _, err := readState[messageState](ctx, s.state, "msg."+request.ID)
+	if err != nil {
+		return nil, err
+	}
+	result := "active"
+	if record.OnboardAbandoned || state.State == "dropped" {
+		result = "abandoned"
+	}
+	return sendResult{ID: request.ID, State: result}, nil
+}
+
 func verifyEnrollmentACK(record messageRecord, proof string) bool {
 	key, err := nkeys.FromPublicKey(record.OnboardKey)
 	if err != nil {
@@ -243,7 +280,7 @@ func awaitEnrollment(ctx context.Context, check func() (bool, error)) bool {
 	}
 }
 
-func (s *Service) registerEnrollment(ctx context.Context, request enrollmentRequest) (credentials, string) {
+func (s *Service) registerEnrollment(ctx context.Context, request enrollmentRequest, actor string) (credentials, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.validateEnrollment(ctx, request); err != nil {
@@ -263,7 +300,7 @@ func (s *Service) registerEnrollment(ctx context.Context, request enrollmentRequ
 		return credentials{}, "register"
 	}
 	for _, peer := range peers {
-		if _, err := s.pairs(ctx, "owner", "", pairRequest{Action: "allow", A: request.Name, B: peer}); err != nil {
+		if _, err := s.pairsAs(ctx, "owner", "", actor, pairRequest{Action: "allow", A: request.Name, B: peer}); err != nil {
 			return credentials{}, "pair_readback"
 		}
 	}

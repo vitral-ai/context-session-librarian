@@ -36,6 +36,8 @@ type Agent struct {
 	TeamFreeAt    time.Time `json:"team_free_at,omitzero"`
 	AdapterSeen   time.Time `json:"adapter_seen,omitzero"`
 	TeamLastSent  time.Time `json:"team_last_sent,omitzero"`
+	RebindID      string    `json:"rebind_id,omitempty"`
+	HistoryPins   []string  `json:"history_pins,omitempty"`
 }
 
 func defaultDelivery(role string) string {

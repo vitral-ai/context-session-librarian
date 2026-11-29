@@ -116,6 +116,8 @@ class ControllerTurnTests(unittest.IsolatedAsyncioTestCase):
         settings = {'tenant': tenant, 'agents': {agent: {'credentials': Path('/fixture/creds')}}}
         with (patch.dict(sys.modules, {'nats.errors': SimpleNamespace(Error=ConnectionError, TimeoutError=TimeoutError)}),
               patch.object(Client, 'connect_active', AsyncMock(return_value=client)) as connect,
+              patch('csl_nats_hierarchy.HierarchySubscription',
+                    return_value=SimpleNamespace(subscribed=True, refresh=AsyncMock())),
               patch('csl_nats_renewal.renew_if_due', AsyncMock(return_value=False)),
               patch('csl_nats.time', wraps=time) as clock):
             clock.monotonic.side_effect = lambda: ticks

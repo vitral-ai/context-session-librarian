@@ -19,18 +19,20 @@ import (
 )
 
 type Config struct {
-	Tenant        string
-	Account       string
-	Signer        nkeys.KeyPair
-	Upgrade       string
-	Logger        *slog.Logger
-	Domains       []string
-	RevokeUsers   func(context.Context, []string, time.Time) error
-	CreateTenant  func(context.Context, TenantRequest) (TenantInfo, error)
-	EraseTenant   string
-	MirrorProbe   func(context.Context) (map[string]uint64, error)
-	VerifyPairs   func(context.Context, []PairReadback) error
-	ProvisionConn *nats.Conn
+	Tenant         string
+	Account        string
+	Signer         nkeys.KeyPair
+	Upgrade        string
+	Logger         *slog.Logger
+	Domains        []string
+	RevokeUsers    func(context.Context, []string, time.Time) error
+	CreateTenant   func(context.Context, TenantRequest) (TenantInfo, error)
+	EraseTenant    string
+	MirrorProbe    func(context.Context) (map[string]uint64, error)
+	VerifyPairs    func(context.Context, []PairReadback) error
+	ProvisionConn  *nats.Conn
+	RebindMachines []string
+	OwnerDelegate  string
 }
 
 type Service struct {
@@ -59,6 +61,9 @@ func Open(ctx context.Context, conn *nats.Conn, config Config) (*Service, error)
 	}
 	if config.Logger == nil {
 		config.Logger = slog.Default()
+	}
+	if config.OwnerDelegate != "" && !isRegisteredName(config.OwnerDelegate) {
+		return nil, errors.New("invalid owner delegate")
 	}
 	js, err := jetstream.New(conn)
 	if err != nil {
@@ -135,13 +140,24 @@ func (s *Service) Subscribe() ([]*nats.Subscription, error) {
 		_ = second.Unsubscribe()
 		return nil, err
 	}
+	subscriptions := []*nats.Subscription{first, second, third}
+	if s.config.OwnerDelegate != "" {
+		delegate, err := s.conn.Subscribe(s.subject("delegated."+s.config.OwnerDelegate), s.handleDelegated)
+		if err != nil {
+			for _, sub := range subscriptions {
+				_ = sub.Unsubscribe()
+			}
+			return nil, err
+		}
+		subscriptions = append(subscriptions, delegate)
+	}
 	if err := s.conn.FlushTimeout(5 * time.Second); err != nil {
-		_ = first.Unsubscribe()
-		_ = second.Unsubscribe()
-		_ = third.Unsubscribe()
+		for _, sub := range subscriptions {
+			_ = sub.Unsubscribe()
+		}
 		return nil, err
 	}
-	return []*nats.Subscription{first, second, third}, nil
+	return subscriptions, nil
 }
 
 func (s *Service) handleControl(msg *nats.Msg) {
@@ -157,12 +173,12 @@ func (s *Service) handleControl(msg *nats.Msg) {
 			Action string `json:"action"`
 		}
 		if json.Unmarshal(msg.Data, &request) == nil {
-			if request.Action == "onboard" || request.Action == "offboard" {
+			if request.Action == "onboard" || request.Action == "offboard" || request.Action == "rebind" {
 				// Delivery receipts must keep flowing while an owner enrollment waits.
 				go func() {
 					ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
 					defer cancel()
-					result, err := s.enrollment(ctx, msg.Data)
+					result, err := s.runEnrollment(ctx, request.Action, msg.Data, "owner")
 					s.config.Logger.Info("control enrollment", "tenant", s.config.Tenant,
 						"action", request.Action, "state", result.State, "step", result.Step)
 					s.respond(msg, request.Action, result, err)
@@ -237,8 +253,12 @@ func (s *Service) control(ctx context.Context, caller, verb string, body []byte)
 		return s.hierarchy(ctx, body)
 	case "history":
 		return s.history(ctx, caller, body)
+	case "enrollment_witness":
+		return s.enrollmentWitness(ctx, caller, body)
 	case "onboard":
 		return s.requestEnrollment(ctx, caller, agent, body)
+	case "move":
+		return s.requestMove(ctx, caller, agent, body)
 	case "pairs":
 		var request pairRequest
 		if err := decode(body, &request); err != nil {
