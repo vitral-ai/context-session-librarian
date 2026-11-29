@@ -253,6 +253,8 @@ func (s *Service) control(ctx context.Context, caller, verb string, body []byte)
 		return s.hierarchy(ctx, body)
 	case "history":
 		return s.history(ctx, caller, body)
+	case "delivery_status":
+		return s.deliveryStatus(ctx, caller, body)
 	case "enrollment_witness":
 		return s.enrollmentWitness(ctx, caller, body)
 	case "onboard":

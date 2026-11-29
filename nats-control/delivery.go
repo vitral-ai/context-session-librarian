@@ -784,7 +784,7 @@ func (s *Service) deliveryTick(ctx context.Context) error {
 			}
 		}
 		if entry.record.ReadyAt.Equal(entry.record.AcceptedAt) {
-			if entry.record.TeamWait || !entry.record.TeamSlot.IsZero() {
+			if env.Kind == "system" || entry.record.TeamWait || !entry.record.TeamSlot.IsZero() {
 				if err := s.recordServiceMessage(ctx, env); err != nil {
 					return err
 				}

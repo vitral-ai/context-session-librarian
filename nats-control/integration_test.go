@@ -434,7 +434,7 @@ func TestOperatorMode(t *testing.T) {
 	config := consumer.CachedInfo().Config
 	if config.Durable != "agent-worker-a" || config.FilterSubject != "csl.vi.agent.worker-a.inbox" ||
 		config.DeliverSubject != "" || config.AckPolicy != jetstream.AckExplicitPolicy ||
-		config.DeliverPolicy != jetstream.DeliverAllPolicy || config.AckWait != 5*time.Minute || config.MaxDeliver != 20 {
+		config.DeliverPolicy != jetstream.DeliverAllPolicy || config.AckWait != 5*time.Minute || config.MaxDeliver != -1 {
 		t.Fatalf("unexpected restored consumer config: %+v", config)
 	}
 	receive := func(kind string) (Envelope, jetstream.Msg) {
@@ -804,7 +804,9 @@ func TestOperatorMode(t *testing.T) {
 		if env.To != "sender" || env.Kind != "system" {
 			continue
 		}
-		if strings.HasPrefix(env.Body, "Message ") && strings.HasSuffix(env.Body, "for 10 min; its adapter may be down.") {
+		if strings.HasPrefix(env.Body, "Message ") &&
+			(strings.HasSuffix(env.Body, "for 10 min; its adapter may be down.") ||
+				strings.HasSuffix(env.Body, "expired undelivered.")) {
 			continue
 		}
 		seen, expected := wantNotices[env.Body]
@@ -1334,6 +1336,140 @@ func TestOperatorMode(t *testing.T) {
 		if err := json.Unmarshal(got, &page); err != nil || len(page.Messages) != 0 {
 			t.Fatalf("strict lower bound: %s", got)
 		}
+	})
+
+	t.Run("UnloadedDelivery", func(t *testing.T) {
+		a := register("expiry-sender", "worker")
+		b := register("expiry-recipient", "worker")
+		admin(map[string]any{"action": "pairs", "pair_action": "allow", "a": "expiry-sender", "b": "expiry-recipient"})
+		service.mu.Lock()
+		originalClock := service.clock
+		now := time.Now().UTC()
+		if !now.After(service.lastAccepted) {
+			now = service.lastAccepted.Add(time.Minute)
+		}
+		service.clock = func() time.Time { return now }
+		service.mu.Unlock()
+		t.Cleanup(func() {
+			service.mu.Lock()
+			service.clock = originalClock
+			service.mu.Unlock()
+		})
+		advance := func(delta time.Duration) {
+			service.mu.Lock()
+			now = now.Add(delta)
+			service.mu.Unlock()
+		}
+		send := func(label string) string {
+			t.Helper()
+			env := Envelope{V: 1, ID: randomID(), To: "expiry-recipient", Kind: "message", Body: label,
+				Urgency: "now", CreatedAt: time.Now().UTC(), ClientVersion: "1.3.0+abc"}
+			call(a, "send.expiry-sender", env, "")
+			return env.ID
+		}
+		status := func(ids, want []string) {
+			t.Helper()
+			raw := call(b, "ctl.delivery_status.expiry-recipient", map[string]any{"ids": ids}, "")
+			var result struct{ Expired []string }
+			if err := json.Unmarshal(raw, &result); err != nil || !slices.Equal(result.Expired, want) {
+				t.Fatalf("delivery status %s, want expired %v", raw, want)
+			}
+		}
+		noticePass := func() {
+			t.Helper()
+			service.mu.Lock()
+			entries, err := service.messages(ctx)
+			if err == nil {
+				err = service.noticeQueued(ctx, entries, now)
+			}
+			service.mu.Unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		readNotice := func(id string) messageRecord {
+			t.Helper()
+			record, _, err := readState[messageRecord](ctx, service.state, "message."+id)
+			if err != nil || record.Sequence == 0 || record.Envelope.To != "expiry-sender" {
+				t.Fatalf("missing published sender notice %s: %v", id, err)
+			}
+			return record
+		}
+
+		first := send("original while recipient is unloaded")
+		stream, err := js.Stream(ctx, "CSL_MSG")
+		if err != nil {
+			t.Fatal(err)
+		}
+		consumer, err := stream.Consumer(ctx, "agent-expiry-recipient")
+		if err != nil {
+			t.Fatal(err)
+		}
+		info, err := consumer.Info(ctx)
+		if err != nil || info.Config.MaxDeliver != -1 {
+			t.Fatalf("created durable lost unlimited delivery: %v", err)
+		}
+		for attempt := uint64(1); attempt <= 21; attempt++ {
+			msg, err := consumer.Next(jetstream.FetchMaxWait(time.Second))
+			if err != nil {
+				t.Fatalf("original unavailable on delivery attempt %d: %v", attempt, err)
+			}
+			meta, err := msg.Metadata()
+			if err != nil || meta.NumDelivered != attempt || msg.Headers().Get("Nats-Msg-Id") != first {
+				t.Fatalf("unexpected original delivery on attempt %d", attempt)
+			}
+			if err := msg.Nak(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		status([]string{first}, nil)
+		call(a, "ctl.delivery_status.expiry-sender", map[string]any{"ids": []string{first}}, "not_found")
+		call(b, "ctl.delivery_status.expiry-recipient", map[string]any{"ids": []string{first, first}}, "invalid")
+		advance(10*time.Minute + time.Second)
+		noticePass()
+		queued := readNotice(stableID("queued-notice." + first))
+		noticePass()
+		if readNotice(stableID("queued-notice."+first)).Sequence != queued.Sequence {
+			t.Fatal("ten-minute notice repeated")
+		}
+
+		advance(2 * time.Hour)
+		later := send("new activity extends the same pair session")
+		advance(2 * time.Hour)
+		status([]string{first, later}, nil)
+		call(a, "ctl.close.expiry-sender", map[string]string{"with": "expiry-recipient"}, "")
+		status([]string{first}, []string{first})
+		advance(time.Second)
+		fresh := send("new pair session")
+		status([]string{first, later, fresh}, []string{first, later})
+		noticePass()
+		once := readNotice(expiredNoticeID(first))
+		if !strings.Contains(once.Envelope.Body, "expired undelivered") {
+			t.Fatal("expiry notice omitted its reason")
+		}
+		noticePass()
+		if readNotice(expiredNoticeID(first)).Sequence != once.Sequence {
+			t.Fatal("terminal notice repeated")
+		}
+		status([]string{first}, []string{first})
+		state, _, err := readState[messageState](ctx, service.state, "msg."+first)
+		if err != nil || state.State != "dropped" || state.Times["expired"].IsZero() || state.Times["queued"].IsZero() {
+			t.Fatalf("durable terminal expiry missing: %#v, %v", state, err)
+		}
+
+		delivered := send("already delivered to native")
+		call(b, "ctl.receipt.expiry-recipient", sendResult{delivered, "delivered"}, "")
+		systemID := randomID()
+		service.mu.Lock()
+		err = service.recordServiceMessage(ctx, serviceEnvelope(systemID, "expiry-recipient", "system", "internal notice", now))
+		service.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		advance(pairIdleLimit + time.Second)
+		status([]string{fresh, delivered, systemID}, []string{fresh})
+		noticePass()
+		readNotice(expiredNoticeID(fresh))
 	})
 
 	for _, cli := range []string{"claude", "codex"} {
