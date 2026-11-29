@@ -1347,8 +1347,15 @@ func TestOperatorMode(t *testing.T) {
 			}
 			t.Cleanup(provision.Close)
 			adapter := fixtureConnect(t, url, "fixture-machine", fixtureCredentials(t, account, "fixture-machine",
-				[]string{"_INBOX.csl.vi.csl-control.provision.>"}, []string{"csl.vi.adapter.fixture.provision"}))
+				[]string{"_INBOX.csl.vi.csl-control.provision.>"}, []string{"csl.vi.adapter.fixture.provision", "csl.vi.adapter.destination.provision"}))
 			requests, err := adapter.SubscribeSync("csl.vi.adapter.fixture.provision")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := adapter.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			destination, err := adapter.SubscribeSync("csl.vi.adapter.destination.provision")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1357,7 +1364,16 @@ func TestOperatorMode(t *testing.T) {
 			}
 			service.mu.Lock()
 			service.config.ProvisionConn = provision
+			service.config.RebindMachines = []string{"destination"}
+			verifyPairs := service.config.VerifyPairs
+			service.config.VerifyPairs = func(context.Context, []PairReadback) error { return nil }
 			service.mu.Unlock()
+			defer func() {
+				service.mu.Lock()
+				service.config.VerifyPairs = verifyPairs
+				service.mu.Unlock()
+			}()
+			admin(map[string]any{"action": "settings", "notices_to": "sender"})
 			name := "enrolled-" + cli
 			input := enrollmentRequest{Action: "onboard", Name: name, Machine: "fixture", CLI: cli,
 				Thread: "6f84c0a7-a072-418c-8cb6-0a1fcfa62f95", Coordinator: "sender"}
@@ -1373,7 +1389,7 @@ func TestOperatorMode(t *testing.T) {
 			if _, _, err := readState[Agent](ctx, service.state, "agent."+name); !errors.Is(err, jetstream.ErrKeyNotFound) {
 				t.Fatalf("coordinator request created an agent: %v", err)
 			}
-			sendOwner := func(request enrollmentRequest) <-chan *nats.Msg {
+			sendOwner := func(request any) <-chan *nats.Msg {
 				t.Helper()
 				body, err := json.Marshal(request)
 				if err != nil {
@@ -1386,9 +1402,9 @@ func TestOperatorMode(t *testing.T) {
 				}()
 				return out
 			}
-			expectProvision := func(action string) provisionRequest {
+			expectProvision := func(subscription *nats.Subscription, action string) provisionRequest {
 				t.Helper()
-				msg, err := requests.NextMsg(5 * time.Second)
+				msg, err := subscription.NextMsg(5 * time.Second)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1434,7 +1450,7 @@ func TestOperatorMode(t *testing.T) {
 				return enrollmentTestID(name, input.Thread, claims.Subject)
 			}
 			onboard := sendOwner(input)
-			payload := expectProvision("onboard")
+			payload := expectProvision(requests, "onboard")
 			if payload.JWT == "" || payload.Seed == "" || payload.Thread != input.Thread || payload.CLI != input.CLI {
 				t.Fatal("machine RPC missing mapper fields")
 			}
@@ -1458,7 +1474,7 @@ func TestOperatorMode(t *testing.T) {
 			call(worker, "ctl.receipt."+name, testReceipt(payload, testID), "")
 			expectResult(onboard, "onboarded")
 			retry := sendOwner(input)
-			payload = expectProvision("onboard")
+			payload = expectProvision(requests, "onboard")
 			retryID := witnessID(payload)
 			if retryID == testID {
 				t.Fatal("re-enrollment reused a previous delivery witness")
@@ -1482,8 +1498,201 @@ func TestOperatorMode(t *testing.T) {
 			call(worker, "ctl.receipt."+name, testReceipt(oldPayload, retryID), "forbidden")
 			call(reloaded, "ctl.receipt."+name, testReceipt(payload, retryID), "")
 			expectResult(retry, "onboarded")
+			archiveID := randomID()
+			stamp := time.Now().UTC().Add(-time.Hour)
+			row := hubHistoryRow{ID: archiveID, From: name, To: "sender", FromMachine: "fixture",
+				ToMachine: "fixture", CreatedAt: stamp, State: "delivered", Body: "history before move"}
+			admin(map[string]any{"action": "import-hub-history", "history": &row})
+			admin(map[string]any{"action": "pairs", "pair_action": "allow", "a": name, "b": "sender"})
+			move := rebindRequest{Action: "rebind", ID: randomID(), Name: name, FromMachine: "fixture",
+				Machine: "destination", Thread: randomID()}
+			call(peer, "ctl.move.worker-a", map[string]string{"name": name, "to": move.Machine, "id": move.ID}, "forbidden")
+			var approval enrollmentResult
+			got := call(sender, "ctl.move.sender", map[string]any{"name": name, "to": move.Machine,
+				"id": move.ID, "now_if_idle": true}, "")
+			if err := json.Unmarshal(got, &approval); err != nil || approval.State != "pending_approval" ||
+				approval.ID != move.ID || !strings.HasSuffix(approval.ApprovalLine, move.ID+" --now-if-idle") {
+				t.Fatal("coordinator did not receive the scoped move approval line")
+			}
+			unsupported := move
+			unsupported.ID, unsupported.Machine = randomID(), "unsupported"
+			got = call(owner, "ctl.admin.owner", unsupported, "")
+			var preflight enrollmentResult
+			if err := json.Unmarshal(got, &preflight); err != nil || preflight.ID != unsupported.ID ||
+				preflight.State != "failed" || preflight.Step != "pre_fence" || !preflight.SourceResumeSafe {
+				t.Fatal("unavailable destination did not return a definitive pre-fence result")
+			}
+			// Test a credential issued by the older expiry-only writer.
+			var legacy credentials
+			if cli == "claude" {
+				agent, _, err := readState[Agent](ctx, service.state, "agent."+name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var public string
+				legacy, public, err = issueCredentials(account, service.config.Account, "vi", name, agent, time.Now())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := writeState(ctx, service.state, "credential."+name+"."+public, legacy.ExpiresAt, 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Source JWT issuance precedes this simulated backward clock step.
+			originalClock := service.clock
+			backwardClock := func() time.Time { return time.Now().Add(-time.Hour) }
+			setClock := func(clock func() time.Time) {
+				service.mu.Lock()
+				defer service.mu.Unlock()
+				service.clock = clock
+			}
+			setClock(backwardClock)
+			defer setClock(originalClock)
+			revoke := service.config.RevokeUsers
+			service.config.RevokeUsers = func(context.Context, []string, time.Time) error {
+				return errors.New("injected peer unavailable")
+			}
+			got = call(owner, "ctl.admin.owner", move, "")
+			service.config.RevokeUsers = revoke
+			var pending enrollmentResult
+			if err := json.Unmarshal(got, &pending); err != nil || pending.State != "pending" ||
+				pending.Step != "broker_revocation" || pending.SourceResumeSafe {
+				t.Fatal("failed cutoff was reported as safe to resume")
+			}
+			opKey := "rebind." + move.ID
+			op, _, err := readState[rebindOperation](ctx, service.state, opKey)
+			expectedBatch := 2
+			if legacy.JWT != "" {
+				expectedBatch++
+			}
+			if err != nil || op.Phase != "fence" || len(op.Batch) != expectedBatch || op.Key != "" ||
+				op.Cutoff.Before(time.Now().Add(-time.Minute)) {
+				t.Fatal("failed cutoff did not keep an effective old-key batch")
+			}
+			call(owner, "ctl.admin.owner", map[string]any{"action": "register", "name": name,
+				"role": "worker", "cli": cli, "machine": "fixture"}, "forbidden")
+			moving := make(chan enrollmentResult, 1)
+			go func() {
+				callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+				defer cancel()
+				body, _ := json.Marshal(move)
+				result, _ := service.runEnrollment(callCtx, "rebind", body, "owner")
+				moving <- result
+			}()
+			installed := expectProvision(destination, "onboard")
+			if installed.Thread != move.Thread || installed.CLI != cli {
+				t.Fatal("destination did not receive the requested thread")
+			}
+			assertDenied := func(rawJWT, seed string) {
+				t.Helper()
+				conn, err := nats.Connect(url, nats.UserJWTAndSeed(rawJWT, seed))
+				if err == nil {
+					conn.Close()
+					t.Fatal("credential still connects after fencing")
+				}
+			}
+			for _, old := range []provisionRequest{oldPayload, payload} {
+				assertDenied(old.JWT, old.Seed)
+			}
+			if legacy.JWT != "" {
+				assertDenied(legacy.JWT, legacy.Seed)
+			}
+			witness := func(cred provisionRequest) string {
+				t.Helper()
+				claims, err := jwt.DecodeUserClaims(cred.JWT)
+				if err != nil {
+					t.Fatal(err)
+				}
+				id := enrollmentTestID(name, move.Thread, claims.Subject)
+				if !awaitEnrollment(ctx, func() (bool, error) {
+					record, _, err := readState[messageRecord](ctx, service.state, "message."+id)
+					if errors.Is(err, jetstream.ErrKeyNotFound) {
+						return false, nil
+					}
+					return record.Sequence != 0, err
+				}) {
+					t.Fatal("move witness was not published")
+				}
+				return id
+			}
+			expiredID := witness(installed)
+			if settled := <-moving; settled.State != "pending" || settled.Step != "delivery_ack" {
+				t.Fatalf("unacknowledged move did not remain pending: %+v", settled)
+			}
+			op, opRevision, err := readState[rebindOperation](ctx, service.state, opKey)
+			claims, claimErr := jwt.DecodeUserClaims(installed.JWT)
+			if err != nil || claimErr != nil || op.KeyCutoff.Unix() != claims.IssuedAt || op.KeyExpires.Unix() != claims.Expires {
+				t.Fatal("candidate timestamps do not match its JWT")
+			}
+			oldState := "dropped"
+			if cli == "claude" {
+				// The late signed ACK is durable. Simulate a release write
+				// that committed after expiry and whose response was lost.
+				previous := fixtureConnect(t, url, name, credentials{JWT: installed.JWT, Seed: installed.Seed})
+				call(previous, "ctl.receipt."+name, testReceipt(installed, expiredID), "")
+				op.Phase = "released"
+				op.KeyExpires = time.Now().Add(-time.Second)
+				if err := writeState(ctx, service.state, opKey, op, opRevision); err != nil {
+					t.Fatal(err)
+				}
+				call(owner, "ctl.admin.owner", map[string]any{"action": "register", "name": name,
+					"role": "worker", "cli": cli, "machine": "destination"}, "forbidden")
+				oldState = "acked"
+			}
+			setClock(func() time.Time { return op.KeyExpires.Add(time.Second) })
+			if err := json.Unmarshal(call(owner, "ctl.admin.owner", move, ""), &pending); err != nil ||
+				pending.State != "pending" || pending.Step != "replace_expired_key" {
+				t.Fatal("expired witness did not enter replacement")
+			}
+			setClock(backwardClock)
+			resumed := sendOwner(move)
+			replacement := expectProvision(destination, "onboard")
+			assertDenied(installed.JWT, installed.Seed)
+			movedID := witness(replacement)
+			if movedID == expiredID {
+				t.Fatal("replacement reused expired witness ID")
+			}
+			moved := fixtureConnect(t, url, name, credentials{JWT: replacement.JWT, Seed: replacement.Seed})
+			var superseded sendResult
+			lookup := map[string]string{"id": expiredID}
+			if err := json.Unmarshal(call(moved, "ctl.enrollment_witness."+name, lookup, ""), &superseded); err != nil ||
+				superseded.ID != expiredID || superseded.State != "abandoned" {
+				t.Fatal("receiver cannot distinguish the abandoned witness")
+			}
+			call(sender, "ctl.enrollment_witness.sender", lookup, "not_found")
+			late := call(moved, "ctl.receipt."+name, testReceipt(installed, expiredID), "")
+			if err := json.Unmarshal(late, &superseded); err != nil || superseded.State != oldState {
+				t.Fatal("abandoned witness did not preserve its historical state")
+			}
+			call(moved, "ctl.receipt."+name, testReceipt(installed, movedID), "forbidden")
+			call(moved, "ctl.receipt."+name, testReceipt(replacement, movedID), "")
+			expectResult(resumed, "rebound")
+			committed, _, committedAt, err := service.readRebind(ctx, opKey)
+			if err != nil || !rebindReleased(committed, committedAt) {
+				t.Fatal("successful release has no valid durable timestamp")
+			}
+			setClock(func() time.Time { return committed.KeyExpires.Add(time.Hour) })
+			expectResult(sendOwner(move), "rebound")
+			setClock(originalClock)
+			move.Thread = randomID()
+			call(owner, "ctl.admin.owner", move, "invalid")
+			agent, _, err := readState[Agent](ctx, service.state, "agent."+name)
+			if err != nil || agent.Machine != "destination" || agent.RebindID != committed.Request.ID ||
+				!slices.Equal(agent.Coordinators, []string{"sender"}) || !slices.Equal(agent.HistoryPins, []string{"fixture"}) {
+				t.Fatal("rebind did not preserve the registry and archive pins")
+			}
+			rawHistory := call(moved, "ctl.history."+name, map[string]string{"id": archiveID}, "")
+			var history struct{ Messages []historyEntry }
+			if err := json.Unmarshal(rawHistory, &history); err != nil || len(history.Messages) != 1 ||
+				history.Messages[0].ID != archiveID {
+				t.Fatal("rebind did not preserve original archived history")
+			}
+			allowed, _, pendingPair, err := service.pairAllowed(ctx, name, "sender")
+			if err != nil || !allowed || pendingPair {
+				t.Fatal("rebind did not preserve the original pair grant")
+			}
 			offboard := sendOwner(enrollmentRequest{Action: "offboard", Name: name})
-			payload = expectProvision("offboard")
+			payload = expectProvision(destination, "offboard")
 			if payload.JWT != "" || payload.Seed != "" {
 				t.Fatal("offboard unnecessarily included credentials")
 			}
