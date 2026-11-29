@@ -175,6 +175,9 @@ func (s *Service) register(ctx context.Context, request adminRequest) (any, erro
 	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
 		return nil, err
 	}
+	if existing.RebindID != "" {
+		return nil, forbidden("agent rebind is in progress")
+	}
 	if request.Coordinators != nil {
 		if err := s.validateCoordinators(ctx, request.Name, *request.Coordinators); err != nil {
 			return nil, err
@@ -219,14 +222,22 @@ func (s *Service) agentConsumerConfig(name string) jetstream.ConsumerConfig {
 }
 
 func (s *Service) issue(ctx context.Context, name string, agent Agent) (any, error) {
+	if agent.RebindID != "" {
+		return nil, forbidden("agent rebind is in progress")
+	}
+	cred, _, err := s.issueForAgent(ctx, name, agent)
+	return cred, err
+}
+
+func (s *Service) issueForAgent(ctx context.Context, name string, agent Agent) (credentials, string, error) {
 	cred, key, err := issueCredentials(s.config.Signer, s.config.Account, s.config.Tenant, name, agent, s.clock(), s.config.Domains...)
 	if err != nil {
-		return nil, err
+		return credentials{}, "", err
 	}
 	if _, err := s.writeExpiring(ctx, "credential."+name+"."+key, cred.ExpiresAt, 0, credentialLifetime); err != nil {
-		return nil, err
+		return credentials{}, "", err
 	}
-	return cred, nil
+	return cred, key, nil
 }
 
 func (s *Service) adminSettings(ctx context.Context, request adminRequest) (any, error) {

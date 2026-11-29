@@ -29,9 +29,11 @@ type enrollmentRequest struct {
 }
 
 type enrollmentResult struct {
-	State        string `json:"state"`
-	Step         string `json:"step"`
-	ApprovalLine string `json:"approval_line,omitempty"`
+	ID               string `json:"id,omitempty"`
+	SourceResumeSafe bool   `json:"source_resume_safe,omitempty"`
+	State            string `json:"state"`
+	Step             string `json:"step"`
+	ApprovalLine     string `json:"approval_line,omitempty"`
 }
 
 type provisionRequest struct {
