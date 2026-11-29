@@ -96,7 +96,7 @@ func (s *Service) markReplyReceived(ctx context.Context, reply Envelope) error {
 
 func (s *Service) noticeQueued(ctx context.Context, entries []messageEntry, now time.Time) error {
 	const delay = 10 * time.Minute
-	candidates := make(map[string]Envelope)
+	candidates := make(map[string]messageRecord)
 	existing := make(map[string]bool)
 	for _, entry := range entries {
 		env := entry.record.Envelope
@@ -104,8 +104,8 @@ func (s *Service) noticeQueued(ctx context.Context, entries []messageEntry, now 
 			existing[env.ID] = true
 		}
 		if (env.Kind == "message" || env.Kind == "reply") && entry.record.HeldUntil.IsZero() &&
-			!now.Before(entry.record.AcceptedAt.Add(delay)) {
-			candidates[env.ID] = env
+			entry.record.Sequence != 0 && !now.Before(entry.record.ReadyAt.Add(delay)) {
+			candidates[env.ID] = entry.record
 		}
 	}
 	for id := range candidates {
@@ -119,9 +119,10 @@ func (s *Service) noticeQueued(ctx context.Context, entries []messageEntry, now 
 	// Read the receipts in one finite snapshot to avoid a broker RPC per
 	// retained message under the scheduling lock.
 	enabled := make(map[string]bool)
+	published := make(map[uint64]time.Time)
 	return s.visitSnapshot(ctx, "msg.*", func(entry jetstream.KeyValueEntry) error {
 		id := strings.TrimPrefix(entry.Key(), "msg.")
-		env, found := candidates[id]
+		record, found := candidates[id]
 		if !found {
 			return nil
 		}
@@ -132,6 +133,23 @@ func (s *Service) noticeQueued(ctx context.Context, entries []messageEntry, now 
 		if state.State != "queued" || now.Before(state.At.Add(delay)) {
 			return nil
 		}
+		// Grouped items share the digest sequence. Its broker timestamp
+		// measures when the adapter could first take the actual delivery.
+		at, checked := published[record.Sequence]
+		if !checked {
+			msg, err := s.stream.GetMsg(ctx, record.Sequence)
+			if err != nil && !errors.Is(err, jetstream.ErrMsgNotFound) {
+				return err
+			}
+			if err == nil {
+				at = msg.Time
+			}
+			published[record.Sequence] = at
+		}
+		if at.IsZero() || now.Before(at.Add(delay)) {
+			return nil
+		}
+		env := record.Envelope
 		for _, agent := range []string{env.From, env.To} {
 			active, checked := enabled[agent]
 			if !checked {
