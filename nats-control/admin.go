@@ -9,6 +9,8 @@ import (
 )
 
 type adminRequest struct {
+	Delegations *hierarchyPolicy `json:"delegations,omitempty"`
+
 	Coordinators  *[]string      `json:"coordinators,omitempty"`
 	PairAction    string         `json:"pair_action,omitempty"`
 	A             string         `json:"a,omitempty"`
@@ -53,6 +55,8 @@ func (s *Service) adminAs(ctx context.Context, body []byte, actor string) (respo
 			"action", request.Action, "agent", request.Name, "target_tenant", request.Tenant, "notices_to", request.NoticesTo, "success", err == nil, "at", s.clock().UTC())
 	}()
 	switch request.Action {
+	case "delegations-show", "delegations-set":
+		return s.delegations(ctx, request.Action, request.Delegations)
 	case "pairs":
 		return s.pairsAs(ctx, "owner", "", actor, pairRequest{request.PairAction, request.A, request.B, request.Pending})
 	case "set-coordinators":

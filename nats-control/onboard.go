@@ -34,6 +34,7 @@ type enrollmentResult struct {
 	State            string `json:"state"`
 	Step             string `json:"step"`
 	ApprovalLine     string `json:"approval_line,omitempty"`
+	Hierarchy        string `json:"hierarchy,omitempty"`
 }
 
 type provisionRequest struct {
@@ -199,7 +200,7 @@ func (s *Service) enrollmentAs(ctx context.Context, body []byte, actor string) (
 	}) {
 		return failed("delivery_ack"), nil
 	}
-	return enrollmentResult{State: "onboarded", Step: "complete"}, nil
+	return enrollmentResult{State: "onboarded", Step: "complete", Hierarchy: "~/agent-notes/AGENTS-HIERARCHY.md"}, nil
 }
 
 func enrollmentTestID(name, thread, key string) string {

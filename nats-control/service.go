@@ -51,6 +51,7 @@ type Service struct {
 	revocationWake     chan struct{}
 	revocationHelperMu sync.Mutex
 	enrollmentMu       sync.Mutex
+	hierarchyAnnounced uint64
 }
 
 func Open(ctx context.Context, conn *nats.Conn, config Config) (*Service, error) {
@@ -248,6 +249,8 @@ func (s *Service) control(ctx context.Context, caller, verb string, body []byte)
 		return nil, err
 	}
 	switch verb {
+	case "hierarchy":
+		return s.hierarchy(ctx, body)
 	case "history":
 		return s.history(ctx, caller, body)
 	case "enrollment_witness":
