@@ -3,8 +3,10 @@ from contextlib import redirect_stdout
 import io
 import os
 from pathlib import Path
+import shlex
 import shutil
 import stat
+import subprocess
 import tempfile
 from types import SimpleNamespace
 from zipfile import BadZipFile, ZipFile
@@ -61,3 +63,37 @@ def import_target(packages, operation, provider, source, cwd, login, *, runtime=
     if target == source:
         raise BridgeError('Move import did not create a distinct target session')
     return target
+
+
+def target_command(provider, target, *, runtime=None, settings=None, model=None, permission_mode=None):
+    target = identifier(target)
+    if provider == 'codex':
+        if runtime is None or not Path(runtime).is_absolute():
+            raise BridgeError('Move requires a local shared app-server socket')
+        return ['codex', 'resume', '--remote', 'unix://' + str(runtime),
+                '--dangerously-bypass-approvals-and-sandbox', '-c', 'approval_policy=never',
+                '-c', 'sandbox_mode=danger-full-access', target]
+    if provider == 'claude':
+        if not model or not permission_mode or settings is None or not Path(settings).is_file():
+            raise BridgeError('Move requires the source Claude model and permission mode and target hook settings')
+        return ['claude', '--resume', target, '--model', model, '--permission-mode', permission_mode,
+                '--settings', str(settings)]
+    raise BridgeError('Unsupported native move provider')
+
+
+def launch_target(machine, provider, target, cwd, operation, **options):
+    operation = identifier(operation)
+    argv = target_command(provider, target, **options)
+    if machine == 'laptop':
+        # Laptop sessions are opened by the owner in a terminal window.
+        return {'state': 'owner_start', 'argv': argv, 'cwd': str(cwd)}
+    if machine != 'threadripper':
+        raise BridgeError('Move target machine has no configured native launcher')
+    socket_name = 'csl-move-' + operation
+    process = subprocess.run(
+        ['tmux', '-L', socket_name, 'new-session', '-d', '-s', 'agent', '-c', str(cwd), shlex.join(argv)],
+        stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=False,
+    )
+    if process.returncode:
+        raise BridgeError('Move target startup unconfirmed; verify native readiness before retry')
+    return {'state': 'started', 'session': target, 'socket': socket_name}

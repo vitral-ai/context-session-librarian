@@ -2,13 +2,14 @@ import hashlib
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
 from csl_bridge_store import BridgeError
 from csl_move_package import package_path
-from csl_move_target import import_target, preflight_target
+from csl_move_target import import_target, launch_target, preflight_target
 from csl_transfer import FORMAT
 
 
@@ -18,6 +19,28 @@ OPERATION = '1ecb0e3c-3b14-4cc8-97ef-bf6b6bfa0bbf'
 
 
 class MoveTargetTests(unittest.TestCase):
+    def test_laptop_requires_owner_terminal_without_starting_tmux(self):
+        with patch('csl_move_target.subprocess.run') as start:
+            result = launch_target('laptop', 'codex', TARGET, '/project', OPERATION, runtime='/bridge/app.sock')
+        self.assertEqual(result['state'], 'owner_start')
+        self.assertEqual(result['argv'], ['codex', 'resume', '--remote', 'unix:///bridge/app.sock',
+                                         '--dangerously-bypass-approvals-and-sandbox', '-c', 'approval_policy=never',
+                                         '-c', 'sandbox_mode=danger-full-access', TARGET])
+        start.assert_not_called()
+
+    def test_threadripper_claude_keeps_source_flags_in_an_owned_tmux_socket(self):
+        with TemporaryDirectory() as directory:
+            settings = Path(directory) / 'local hook settings.json'
+            settings.touch()
+            with patch('csl_move_target.subprocess.run', return_value=SimpleNamespace(returncode=0)) as start:
+                result = launch_target('threadripper', 'claude', TARGET, '/project', OPERATION,
+                                       settings=settings, model='source-model', permission_mode='default')
+            argv = start.call_args.args[0]
+            self.assertEqual(result['socket'], 'csl-move-' + OPERATION)
+            self.assertEqual(argv[:5], ['tmux', '-L', result['socket'], 'new-session', '-d'])
+            self.assertIn(f'--resume {TARGET} --model source-model --permission-mode default --settings', argv[-1])
+            self.assertTrue(argv[-1].endswith("'" + str(settings) + "'"))
+
     def test_missing_login_fails_before_import(self):
         with TemporaryDirectory() as directory, patch('csl_move_target.shutil.which', return_value='/usr/bin/claude'):
             root = Path(directory)
