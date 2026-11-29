@@ -1580,6 +1580,21 @@ func TestOperatorMode(t *testing.T) {
 		expect := map[string]any{"agent": "team-claude", "reason": "Waiting for deployment", "until": now.Add(20 * time.Minute)}
 		call(codex, "ctl.expect.team-codex", expect, "forbidden")
 		call(group, "ctl.expect.team-group", expect, "")
+		for _, deadline := range []any{
+			"2099-01-01T00:00:00+00:60", "0001-01-01T00:00:00Z",
+			"2099-01-01T00:00:00+24:00", "2099-01-01T00:00:00,1Z", "", nil,
+		} {
+			call(group, "ctl.expect.team-group", map[string]any{
+				"agent": "team-claude", "reason": "Invalid update", "until": deadline,
+			}, "invalid")
+		}
+		call(group, "ctl.expect.team-group", map[string]any{
+			"agent": "team-claude", "clear": true, "until": nil,
+		}, "invalid")
+		preserved, _, err := readState[teamExpectation](ctx, service.state, teamExpectationKey("team-group", "team-claude"))
+		if err != nil || preserved.Reason != "Waiting for deployment" || !preserved.Until.Equal(now.Add(20*time.Minute)) {
+			t.Fatalf("invalid deadline altered expectation: %#v, %v", preserved, err)
+		}
 		advance(15 * time.Minute)
 		turn(codex, "team-codex", "idle", now)
 		turn(claude, "team-claude", "idle", now)

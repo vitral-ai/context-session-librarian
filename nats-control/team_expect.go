@@ -2,7 +2,9 @@ package control
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -16,6 +18,8 @@ type teamExpectation struct {
 	SetAt  time.Time `json:"set_at,omitzero"`
 }
 
+var expectationDeadline = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$`)
+
 func teamExpectationKey(coordinator, worker string) string {
 	return "team-expect." + coordinator + "." + worker
 }
@@ -26,10 +30,10 @@ func (e teamExpectation) active(agent Agent, now time.Time) bool {
 
 func (s *Service) expectWorker(ctx context.Context, caller string, body []byte, coordinator Agent) (any, error) {
 	var request struct {
-		Agent  string    `json:"agent"`
-		Reason string    `json:"reason,omitempty"`
-		Until  time.Time `json:"until,omitempty"`
-		Clear  bool      `json:"clear,omitempty"`
+		Agent  string          `json:"agent"`
+		Reason string          `json:"reason,omitempty"`
+		Until  json.RawMessage `json:"until,omitempty"`
+		Clear  bool            `json:"clear,omitempty"`
 	}
 	if err := decode(body, &request); err != nil {
 		return nil, err
@@ -50,12 +54,22 @@ func (s *Service) expectWorker(ctx context.Context, caller string, body []byte, 
 	if err != nil {
 		return nil, err
 	}
-	now := s.acceptanceTime()
 	wasCleared := request.Clear
-	if (wasCleared && (request.Reason != "" || !request.Until.IsZero())) ||
-		(!wasCleared && (strings.TrimSpace(request.Reason) == "" || len(request.Reason) > 512 ||
-			(!request.Until.IsZero() && !request.Until.After(now)))) {
+	reason := strings.TrimSpace(request.Reason)
+	if (wasCleared && (request.Reason != "" || request.Until != nil)) ||
+		(!wasCleared && (reason == "" || len(request.Reason) > 512)) {
 		return nil, invalid("use clear alone or a reason of up to 512 bytes and an optional future until")
+	}
+	var until time.Time
+	if request.Until != nil {
+		var timestamp string
+		if err := json.Unmarshal(request.Until, &timestamp); err != nil || !expectationDeadline.MatchString(timestamp) {
+			return nil, invalid("until must be a future RFC3339 timestamp")
+		}
+		until, err = time.Parse(time.RFC3339, timestamp)
+		if err != nil || !until.After(s.clock()) {
+			return nil, invalid("until must be a future RFC3339 timestamp")
+		}
 	}
 	key := teamExpectationKey(caller, request.Agent)
 	_, revision, err := readState[teamExpectation](ctx, s.state, key)
@@ -64,7 +78,7 @@ func (s *Service) expectWorker(ctx context.Context, caller string, body []byte, 
 	}
 	value := teamExpectation{}
 	if !wasCleared {
-		value = teamExpectation{strings.TrimSpace(request.Reason), request.Until.UTC(), now}
+		value = teamExpectation{reason, until.UTC(), s.acceptanceTime()}
 	}
 	if err := writeState(ctx, s.state, key, value, revision); err != nil {
 		return nil, err
