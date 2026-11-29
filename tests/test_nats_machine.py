@@ -12,8 +12,8 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 import uuid
 
-from csl_bridge_store import BridgeError, Store, encode, frame_message
-from csl_nats import ClaudeInbox, Client, Ledger, drained, receive_loop, start
+from csl_bridge_store import BridgeError, Store, encode
+from csl_nats import ClaudeInbox, Client, Ledger, delivery_fingerprint, drained, message_text, receive_loop, start
 from csl_nats_machine import Machine, ReceiverDrain, ReceiverRun, Receivers, provision_loop, read_private, write_private
 
 
@@ -180,15 +180,20 @@ class MachineTests(unittest.TestCase):
         ledger = Ledger(self.store, 'vi', 'worker', self.thread)
         claude = ClaudeInbox(self.store, 'vi', 'worker', self.thread)
         message, operation = str(uuid.uuid4()), str(uuid.uuid4())
-        body = frame_message('sender', message, None, 'unsurfaced fixture')
+        envelope = {'id': message, 'kind': 'message', 'from': 'sender', 'to': 'worker',
+                    'body': 'unsurfaced fixture'}
+        body = message_text(envelope, self.config)
+        fingerprint = delivery_fingerprint(envelope)
         with self.store.transaction() as db:
             db.execute('''INSERT INTO nats_claude_inbox
                 (tenant,agent,session,id,fingerprint,body) VALUES (?,?,?,?,?,?)''',
-                       (*claude.route, message, 'fixture', encode([body])))
+                       (*claude.route, message, fingerprint, encode([body])))
         self.assertFalse(drained(ledger, claude))
         self.assertTrue(claude.move_guard(operation, pause=True))
         reopened = ClaudeInbox(self.store, 'vi', 'worker', self.thread)
         self.assertFalse(reopened.move_guard(str(uuid.uuid4()), pause=True))
+        self.assertFalse(drained(ledger, reopened, carry_unsurfaced=True))
+        self.assertIsNone(reopened.stage(envelope, fingerprint, config_path=self.config))
         self.assertTrue(drained(ledger, reopened, carry_unsurfaced=True))
         seen = []
         with patch('csl_bridge_claude_notify.wake') as wake:
@@ -205,10 +210,11 @@ class MachineTests(unittest.TestCase):
         ledger.delivered(message, 'fixture', self.thread)
         ledger.mark(message, 'acked', 'fixture')
         self.assertTrue(drained(ledger, reopened, carry_unsurfaced=True))
+        colliding = message[:8] + str(uuid.uuid4())[8:]
         with self.store.transaction() as db:
             db.execute('''INSERT INTO nats_claude_inbox
                 (tenant,agent,session,id,fingerprint,body) VALUES (?,?,?,?,?,?)''',
-                       (*claude.route, str(uuid.uuid4()), 'legacy partial digest', encode([body])))
+                       (*claude.route, colliding, 'legacy partial digest', encode([body])))
         self.assertFalse(drained(ledger, reopened, carry_unsurfaced=True))
 
     def test_claude_move_drain_timeout_reopens_the_original_mailbox(self):

@@ -236,6 +236,8 @@ class ClaudeInbox:
             if 'wake_sent' not in columns:
                 db.execute('ALTER TABLE nats_claude_inbox ADD COLUMN wake_sent INTEGER NOT NULL DEFAULT 0')
                 db.execute('UPDATE nats_claude_inbox SET wake_sent=1 WHERE woke!=0')
+            if 'move_unshown' not in columns:
+                db.execute('ALTER TABLE nats_claude_inbox ADD COLUMN move_unshown INTEGER NOT NULL DEFAULT 0')
             db.execute('''CREATE TABLE IF NOT EXISTS nats_claude_turns (
                 tenant TEXT NOT NULL, agent TEXT NOT NULL, session TEXT NOT NULL,
                 running INTEGER NOT NULL DEFAULT 0, wake_pending INTEGER NOT NULL DEFAULT 0,
@@ -290,13 +292,15 @@ class ClaudeInbox:
     def stage(self, envelope, fingerprint, *, config_path):
         with self.store.transaction() as db:
             self.require_session(db)
-            row = db.execute('''SELECT session,fingerprint,surfaced FROM nats_claude_inbox
+            row = db.execute('''SELECT session,fingerprint,surfaced,body FROM nats_claude_inbox
                 WHERE tenant=? AND agent=? AND id=?''', (*self.route[:2], envelope['id'])).fetchone()
+            is_digest = envelope['kind'] == 'digest'
             if row:
                 if row['session'] != self.route[2] or row['fingerprint'] not in (delivery_fingerprint(envelope), raw_fingerprint(envelope)):
                     raise BridgeError('NATS Claude inbox ID collision')
+                if not is_digest:
+                    self.verify_unshown(db, row, envelope, config_path)
                 return self.route[2] if row['surfaced'] else None
-            is_digest = envelope['kind'] == 'digest'
             digest = db.execute('''SELECT session,fingerprint FROM nats_claude_digests
                 WHERE tenant=? AND agent=? AND id=?''', (*self.route[:2], envelope['id'])).fetchone()
             if digest and (not is_digest or (digest['session'], digest['fingerprint']) != (self.route[2], fingerprint)):
@@ -307,21 +311,30 @@ class ClaudeInbox:
             for item in envelope['items'] if is_digest else [envelope]:
                 member_id = item['id']
                 member_fingerprint = delivery_fingerprint(item)
-                prior = db.execute('''SELECT session,fingerprint,surfaced FROM nats_claude_inbox
+                prior = db.execute('''SELECT session,fingerprint,surfaced,body FROM nats_claude_inbox
                     WHERE tenant=? AND agent=? AND id=?''', (*self.route[:2], member_id)).fetchone()
                 if prior:
                     if prior['session'] != self.route[2] or prior['fingerprint'] not in (member_fingerprint, raw_fingerprint(item)):
                         raise BridgeError('NATS Claude inbox member ID collision')
+                    self.verify_unshown(db, prior, item, config_path)
                     surfaced = surfaced and bool(prior['surfaced'])
                     continue
                 if db.execute('SELECT 1 FROM nats_claude_digests WHERE tenant=? AND agent=? AND id=?',
                               (*self.route[:2], member_id)).fetchone():
                     raise BridgeError('NATS Claude digest ID collision')
                 part = message_text(item, config_path)
-                db.execute('INSERT INTO nats_claude_inbox (tenant,agent,session,id,fingerprint,body) VALUES (?,?,?,?,?,?)',
+                db.execute('''INSERT INTO nats_claude_inbox
+                    (tenant,agent,session,id,fingerprint,body,move_unshown) VALUES (?,?,?,?,?,?,1)''',
                            (*self.route, member_id, member_fingerprint, encode([part])))
                 surfaced = False
             return self.route[2] if surfaced else None
+
+    def verify_unshown(self, db, row, item, config_path):
+        # Replayed exact broker envelopes can establish provenance for older
+        # per-message rows; matching rendered headers alone cannot.
+        if not row['surfaced'] and row['body'] == encode([message_text(item, config_path)]):
+            db.execute('''UPDATE nats_claude_inbox SET move_unshown=1
+                WHERE tenant=? AND agent=? AND session=? AND id=?''', (*self.route, item['id']))
 
     def wake_waiting(self, claude_config):
         from csl_bridge_claude_notify import wake, wake_incarnation
@@ -415,7 +428,8 @@ class ClaudeInbox:
                     break
             if output is not None:
                 emit(output)
-                db.executemany('UPDATE nats_claude_inbox SET surfaced=?,body=?,woke=0 WHERE seq=?', updates)
+                db.executemany('UPDATE nats_claude_inbox SET surfaced=?,body=?,woke=0,move_unshown=0 WHERE seq=?',
+                               updates)
             if event == 'UserPromptSubmit' and wake_prompt:
                 seen_wake = db.execute('''UPDATE nats_claude_turns SET wake_pending=0
                     WHERE tenant=? AND agent=? AND session=? AND wake_pending=1''', self.route).rowcount
@@ -634,27 +648,12 @@ def drained(ledger, claude, *, carry_unsurfaced=False):
     members = ledger.store.rows('''SELECT member_id FROM nats_digest_members m JOIN nats_delivered d
         ON (m.tenant,m.agent,m.digest_id)=(d.tenant,d.agent,d.id)
         WHERE d.tenant=? AND d.agent=? AND d.thread=?''', (*ledger.key, ledger.thread))
-    mailbox = claude.store.rows('''SELECT id,body,surfaced FROM nats_claude_inbox
+    mailbox = claude.store.rows('''SELECT id,move_unshown FROM nats_claude_inbox
         WHERE tenant=? AND agent=? AND session=? AND (surfaced!=0 OR body!='')
-        UNION SELECT id,'',1 FROM nats_claude_digests WHERE tenant=? AND agent=? AND session=? AND ?=0''',
+        UNION SELECT id,0 FROM nats_claude_digests WHERE tenant=? AND agent=? AND session=? AND ?=0''',
                                (*claude.route, *claude.route, carry_unsurfaced))
     acked.update(row['member_id'] for row in members)
-    return all(row['id'] in acked or (carry_unsurfaced and unshown_claude_member(row)) for row in mailbox)
-
-
-def unshown_claude_member(row):
-    if row['surfaced']:
-        return False
-    try:
-        parts = json.loads(row['body'])
-    except (ValueError, TypeError):
-        return False
-    if not isinstance(parts, list) or len(parts) != 1 or not isinstance(parts[0], str):
-        return False
-    # A pre-member-schema digest may have a tail of one unshown item after
-    # partial rendering. Its frame names the item's ID, not the stored digest.
-    header = parts[0].partition('\n')[0]
-    return header.startswith('CSL from ') and header.endswith(f" ({row['id'][:8]}):")
+    return all(row['id'] in acked or (carry_unsurfaced and row['move_unshown']) for row in mailbox)
 
 
 def ci_completion_fingerprint(source, target, body):
