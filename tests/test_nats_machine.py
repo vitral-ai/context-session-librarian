@@ -139,6 +139,18 @@ class MachineTests(unittest.TestCase):
         self.assertEqual(self.store.agents(), {})
         self.assertEqual(receivers.paused('worker')['state'], 'finished')
 
+    def test_move_accepts_only_verified_idle_or_unloaded_codex_source(self):
+        receivers = Receivers(self.connector, self.config)
+        runtime = self.connector.ready.return_value
+        with patch('csl_move_native.source_process', return_value=None) as process:
+            for status, expected in (('idle', True), ('active', False), ('notLoaded', True)):
+                runtime.call.return_value = {'thread': {'id': self.thread, 'status': {'type': status}}}
+                self.assertEqual(receivers.source_idle('worker', {'session': self.thread}, 'vi'), expected)
+            process.assert_called_once_with('codex', self.thread)
+            process.return_value = object()
+            self.assertFalse(receivers.source_idle('worker', {'session': self.thread}, 'vi'))
+            runtime.call.assert_called_with('thread/read', {'threadId': self.thread, 'includeTurns': False})
+
     def test_move_drain_requires_confirmed_ack_for_staged_claude_mail(self):
         with self.store.transaction() as db:
             db.execute('INSERT INTO agents VALUES (?,?)', ('worker', self.thread))

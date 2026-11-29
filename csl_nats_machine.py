@@ -148,8 +148,15 @@ class Receivers:
 
     def source_idle(self, name, endpoint, tenant):
         if endpoint.get('cli') != 'claude':
-            current = self.connector.current(name)
-            return current['thread_id'] == endpoint['session'] and current['status'] == 'idle'
+            from csl_move_native import source_process
+
+            session = endpoint['session']
+            native = self.connector.ready().call('thread/read', {'threadId': session, 'includeTurns': False})
+            thread = native['thread']
+            if thread['id'] != session:
+                return False
+            status = thread['status']['type']
+            return status == 'idle' or (status == 'notLoaded' and source_process('codex', session) is None)
         from csl_bridge_claude_notify import wake_incarnation
         from csl_nats import ClaudeInbox
 
