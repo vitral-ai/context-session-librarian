@@ -788,6 +788,11 @@ func (s *Service) deliveryTick(ctx context.Context) error {
 		}
 		groups[env.To] = append(groups[env.To], entry)
 	}
+	teamRecipients, err := s.teamStatus(ctx, entries, groups, now)
+	if err != nil {
+		return err
+	}
+	dueRecipients = append(dueRecipients, teamRecipients...)
 	for _, name := range dueRecipients {
 		if err := s.flushGroup(ctx, name, groups[name], now); err != nil {
 			return err

@@ -250,6 +250,8 @@ func (s *Service) control(ctx context.Context, caller, verb string, body []byte)
 		return s.unread(ctx, caller, body)
 	case "receipt":
 		return s.receipt(ctx, caller, body)
+	case "turn":
+		return s.recordTurn(ctx, caller, body, agent, revision)
 	case "put", "fetch", "file-acl":
 		return s.file(ctx, caller, verb, body)
 	case "hello", "renew":
@@ -321,6 +323,9 @@ func (s *Service) control(ctx context.Context, caller, verb string, body []byte)
 		agent.TaskComplete = true
 		agent.Status = "idle"
 		agent.LastSeen = s.clock().UTC()
+		if agent.Role == "worker" {
+			agent.TeamFreeAt = agent.LastSeen
+		}
 		if err := writeState(ctx, s.state, "agent."+caller, agent, revision); err != nil {
 			return nil, err
 		}
