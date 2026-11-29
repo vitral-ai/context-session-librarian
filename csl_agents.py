@@ -402,7 +402,8 @@ def _execute(args):
     if args.hub_action == 'list':
         args.hub_action = 'status'
     nats_tool = ((args.hub_action == 'status' and hub_config is None and getattr(args, 'owner', None) is None)
-                 or args.hub_action in ('versions', 'close', 'complete', 'put', 'fetch', 'pairs', 'latest', 'watch'))
+                 or args.hub_action in ('versions', 'close', 'complete', 'put', 'fetch', 'pairs', 'latest', 'watch',
+                                        'expect'))
     dual_tool = args.hub_action in ('history', 'allow', 'deny')
     if nats_tool or dual_tool or args.hub_action == 'status':
         if args.nats_config is not None and hub_config is not None:
@@ -550,6 +551,13 @@ def add_commands(subparsers, _):
     mode.add_argument('--cancel', metavar='ID')
     watch.add_argument('--after', metavar='DURATION')
     watch.add_argument('--note')
+    expect = sub.add_parser('expect', help='Temporarily omit a worker from your team status.')
+    add_options(expect)
+    expect.add_argument('agent')
+    expectation = expect.add_mutually_exclusive_group(required=True)
+    expectation.add_argument('--reason')
+    expectation.add_argument('--clear', action='store_true')
+    expect.add_argument('--until', metavar='RFC3339')
     for action in ('send', 'reply'):
         send = subparsers.add_parser(action, help='Send a durable envelope and wake its registered recipient.')
         send.add_argument('--from', dest='source')
