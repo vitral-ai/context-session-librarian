@@ -13,6 +13,7 @@ from csl_sync_fs import WINDOWS, try_lock
 from csl_sync_state import SyncError, exclusive
 
 LOCK_ENV = 'CSL_SYNC_PASS_LOCK_FD'
+WATCH_TERMINAL_EXIT = 78
 AUTH_ERRORS = {'sign_in_required', 'credential_revoked', 'session_revoked', 'refresh_outcome_unknown'}
 
 
@@ -153,14 +154,19 @@ def run_pass(args, fd):
                 process.kill(); process.communicate()
 
 
-def error_code(stderr):
+def pass_error(stderr):
     for line in reversed(stderr.splitlines()):
         try:
             value = json.loads(line)
-            code = value.get('error')
-            if isinstance(code, str) and re.fullmatch(r'[a-z0-9_]{1,64}', code): return code
-        except (ValueError, AttributeError): pass
-    return None
+        except ValueError:
+            continue
+        if not isinstance(value, dict):
+            continue
+        code = value.get('error')
+        if isinstance(code, str) and re.fullmatch(r'[a-z0-9_]{1,64}', code):
+            terminal = code in AUTH_ERRORS or (value.get('state') == 'stopped' and value.get('retryable') is False)
+            return code, terminal
+    return None, False
 
 
 def watch(args, state, hints):
@@ -187,7 +193,7 @@ def watch(args, state, hints):
                     code, stdout, stderr, pid = run_pass(args, fd)
                 except OSError:
                     code, stdout, stderr, pid = 127, '', '', None
-                detail = error_code(stderr)
+                detail, terminal = pass_error(stderr)
                 # Child diagnostics are intentionally not echoed: native crashes
                 # may emit paths. Only validated CLI summaries and safe codes pass.
                 for line in stdout.splitlines():
@@ -198,13 +204,14 @@ def watch(args, state, hints):
                     except ValueError: pass
                 if code:
                     number = -code if code < 0 else None
+                    if terminal and number is None:
+                        raise SyncError(detail)
                     event = {'state': 'pass_crashed' if number else 'pass_failed', 'pid': pid,
                              'exit_code': 128 + number if number else code,
                              'signal_number': number, 'signal': signal.Signals(number).name if number else None,
                              'error': detail, 'retry_in_seconds': backoff}
                     state.set('last_error', detail or ('pass_signal_' + str(number) if number else 'pass_failed'))
                     print(json.dumps(event), file=sys.stderr, flush=True)
-                    if detail in AUTH_ERRORS: raise SyncError(detail)
                     time.sleep(backoff)
                     backoff = min(backoff * 2, 60)
                     continue
