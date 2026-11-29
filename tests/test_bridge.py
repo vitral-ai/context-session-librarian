@@ -1,6 +1,6 @@
 """Synthetic coordination/security tests. No native daemon, SSH, auth or inference."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stderr
+from contextlib import closing, redirect_stderr
 import io
 import json
 import os
@@ -134,6 +134,58 @@ class BridgeTests(unittest.TestCase):
         workers[2].join.assert_not_called()
         self.assertEqual(clock[0], 12.0)
         self.connector.store.close()
+
+    @unittest.skipUnless(sys.platform == 'linux', 'requires Linux foreground connectors')
+    def test_foreground_standby_waits_and_takes_over_same_home(self):
+        self.connector.close()
+        with closing(Store(self.home)) as store, store.transaction() as db:
+            db.execute('UPDATE config SET value=? WHERE key=?', (encode(None), 'runtime_socket'))
+            db.execute('DELETE FROM peers')
+        executable = Path(__file__).resolve().parents[1] / 'csl'
+        argv = [sys.executable, str(executable), 'bridge', '--home', str(self.home), 'run']
+        env = {key: value for key, value in os.environ.items() if not key.startswith('CSL_')}
+        env['HOME'] = str(self.root)
+
+        def launch(*extra):
+            process = subprocess.Popen([*argv, *extra], env=env, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.PIPE, text=True)
+            def stop():
+                if process.poll() is None:
+                    process.kill()
+                process.wait(timeout=5)
+                process.stderr.close()
+            self.addCleanup(stop)
+            return process
+
+        def socket_ready(process):
+            deadline = time.monotonic() + 5
+            while process.poll() is None and time.monotonic() < deadline:
+                try:
+                    if local_call(self.home, {'local_op': 'agents'}).get('agents'):
+                        return
+                except BridgeError:
+                    time.sleep(.02)
+            detail = process.stderr.read() if process.poll() is not None else 'still running'
+            self.fail('Foreground connector never opened its socket: ' + detail)
+
+        primary = launch()
+        socket_ready(primary)
+        path = self.home / 'connector.sock'
+        inode = path.stat().st_ino
+        self.assertEqual(launch().wait(timeout=5), 1)
+        standby = launch('--wait-for-owner')
+        with self.assertRaises(subprocess.TimeoutExpired):
+            standby.wait(timeout=.25)
+        self.assertEqual(path.stat().st_ino, inode)
+        standby.terminate()
+        self.assertEqual(standby.wait(timeout=5), 0)
+        self.assertEqual(path.stat().st_ino, inode)
+        replacement = launch('--wait-for-owner')
+        primary.terminate()
+        self.assertEqual(primary.wait(timeout=5), 0)
+        socket_ready(replacement)
+        replacement.terminate()
+        self.assertEqual(replacement.wait(timeout=5), 0)
 
     @unittest.skipUnless(sys.platform == 'linux', 'requires an owned executable peer helper')
     def test_close_reaps_the_running_peer_helper_and_fences_new_launches(self):

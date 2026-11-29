@@ -5,6 +5,7 @@ from pathlib import Path
 import signal
 import sqlite3
 import sys
+from threading import Event
 import uuid
 
 from csl_bridge_store import BridgeError, MAX_WIRE, Store, decode, encode, identifier, name
@@ -189,21 +190,32 @@ def run(args):
                 result = {'state': 'rejected', 'reason': 'connector_does_not_accept_inbox_status',
                           'observed_reason': 'invalid_mail_fields'}
         elif args.action == 'run':
-            from csl_bridge_engine import Connector
-            connector = Connector(args.home)
+            from csl_bridge_engine import Connector, claim_connector
+            stop = Event()
+            connector = None
             previous = {}
             def stopping(*_):
-                connector.stop.set()
+                stop.set()
             for sig in (signal.SIGINT, signal.SIGTERM):
                 previous[sig] = signal.signal(sig, stopping)
             try:
+                owner_lock = claim_connector(args.home, stop if args.wait_for_owner else None)
+                if owner_lock is None:
+                    return
+                connector = Connector(args.home, owner_lock=owner_lock, stop=stop)
+                if stop.is_set():
+                    return
+                # Bounded close can leave daemon handlers unwinding. The kernel
+                # releases this non-inheritable descriptor at foreground process exit.
+                os.dup(owner_lock.fileno())
                 connector.start()
                 print(encode({'state': 'running', 'foreground': True, 'runtime': 'tool-client' if connector.client_only else 'existing-only',
                               'notice': 'Existing compatible runtime only. Previously authorized pending followups may resume.'}), flush=True)
                 while not connector.stop.wait(.5):
                     pass
             finally:
-                connector.close()
+                if connector is not None:
+                    connector.close()
                 for sig, old in previous.items():
                     signal.signal(sig, old)
             return
@@ -348,7 +360,9 @@ def add_commands(subparsers, csl):
             mail.add_argument('--after', type=int, default=0)
             mail.add_argument('--limit', type=int, default=20)
             mail.add_argument('--outbox', action='store_true')
-    sub.add_parser('run', help='Run connector in foreground for this session; Ctrl-C stops it, not Codex work.')
+    run_parser = sub.add_parser('run', help='Run connector in foreground for this session; Ctrl-C stops it, not Codex work.')
+    run_parser.add_argument('--wait-for-owner', action='store_true',
+                            help='Wait for exclusive ownership of this bridge home before starting.')
     mcp_config = sub.add_parser('mcp-config', help='Print a reviewable local MCP profile; never applies consent/configuration.')
     mcp_config.add_argument('--agent', required=True, help='Explicit registered local identity bound to the tools.')
     mcp_config.add_argument('--grant-admin', action='store_true', help='Explicit local owner capability for grant mutation scoped to this bound recipient; does not apply configuration or approve execution.')
