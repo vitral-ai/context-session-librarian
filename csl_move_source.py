@@ -2,15 +2,19 @@
 import os
 from dataclasses import asdict
 from pathlib import Path
+import re
 import subprocess
 from tempfile import TemporaryDirectory
 
 from csl_bridge_store import BridgeError, encode, identifier
 from csl_bridge_transport import local_call
+from csl_move_flow import MovePreparationError
 from csl_move_native import SourceProcess, source_process, stop_source
 from csl_move_package import package_path, package_reader
 from csl_nats import agent_name
 from csl_nats_machine import read_private, write_private
+
+SECRET_FINDINGS = re.compile(rb'(?m)^csl export: Possible secrets found(?: \(([1-9][0-9]{0,11})\))?; non-interactive export')
 
 
 def source_stamp(provider, session):
@@ -70,13 +74,19 @@ def export_source(bridge_home, packages, launcher, agent, provider, session, ope
         try:
             completed = subprocess.run(
                 [str(launcher), 'export', session, '--provider', provider, '--raw', '--to', str(staged)],
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                 timeout=900, umask=0o077, check=False,
             )
         except (OSError, subprocess.SubprocessError):
-            raise BridgeError('Move source export did not finish') from None
-        if completed.returncode or list(source_stamp(provider, session)) != state['stamp']:
-            raise BridgeError('Move source export failed or its native transcript changed')
+            raise MovePreparationError('export_timeout_or_launch', message='Move source export did not finish') from None
+        if completed.returncode:
+            findings = SECRET_FINDINGS.search(completed.stderr)
+            if findings:
+                count = int(findings[1]) if findings[1] else None
+                raise MovePreparationError('export_secret_findings', count=count)
+            raise MovePreparationError('export_command', message='Move source export command failed')
+        if list(source_stamp(provider, session)) != state['stamp']:
+            raise MovePreparationError('source_changed', message='Move source native transcript changed')
         with package_reader(staged) as (stream, _):
             os.fsync(stream.fileno())
         os.link(staged, bundle)

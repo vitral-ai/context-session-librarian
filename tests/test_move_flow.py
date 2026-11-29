@@ -88,3 +88,17 @@ class MoveFlowTests(unittest.TestCase):
         self.assertEqual(result['state'], 'moved')
         self.assertEqual(order, ['export', 'transfer', 'stage', 'verify source', 'rebind', 'stop source'])
         self.rollback.assert_not_called()
+
+    def test_scanner_failure_keeps_only_safe_count_after_rollback_and_on_replay(self):
+        expected = {'id': OPERATION, 'state': 'failed', 'step': 'export_secret_findings', 'count': 3}
+        export = Mock(return_value={'state': 'failed', 'step': 'export_secret_findings',
+                                    'count': 3, 'stderr': 'private output'})
+        transfer = Mock()
+        options = dict(export=export, transfer=transfer, stage=Mock(), verify=Mock(),
+                       rebind=self.rebind, rollback=self.rollback, finish=self.finish)
+        self.assertEqual(coordinate(self.root, OPERATION, REQUEST, **options), expected)
+        self.assertEqual(coordinate(self.root, OPERATION, REQUEST, **options), expected)
+        export.assert_called_once()
+        self.rollback.assert_called_once()
+        transfer.assert_not_called()
+        self.rebind.assert_not_called()
