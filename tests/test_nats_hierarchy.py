@@ -49,6 +49,24 @@ class HierarchyTests(unittest.IsolatedAsyncioTestCase):
         self.client.request.assert_awaited_with('ctl.hierarchy', {'revision': 2})
         self.assertEqual(self.path.stat().st_mtime_ns, mtime)
 
+    async def test_recovery_repairs_a_missed_wake_on_the_same_connection(self):
+        self.client.request.side_effect = [
+            {'revision': 1, 'markdown': '# First'},
+            {'revision': 2, 'markdown': '# New without a wake'},
+        ]
+        subscription = HierarchySubscription(self.client, self.document)
+        await subscription.refresh()
+        self.assertFalse(subscription.pending)
+        await subscription.refresh(reconcile=True)
+        self.client.request.assert_awaited_with('ctl.hierarchy', {'revision': 1})
+        self.assertEqual(self.document.current(), 2)
+
+    async def test_entire_encoded_response_is_bounded(self):
+        self.client.request.return_value = {'revision': 1, 'markdown': '\n' * (40 * 1024) + '# Heading'}
+        with self.assertRaisesRegex(BridgeError, '64 KiB'):
+            await HierarchySubscription(self.client, self.document).refresh()
+        self.assertFalse(self.path.exists())
+
     def test_stale_and_other_tenant_responses_cannot_replace_file(self):
         self.document.install(4, '# Current')
         self.document.install(3, '# Earlier')

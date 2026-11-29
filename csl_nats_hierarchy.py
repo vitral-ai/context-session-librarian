@@ -8,7 +8,7 @@ import re
 import stat
 from tempfile import NamedTemporaryFile
 
-from csl_bridge_store import BridgeError
+from csl_bridge_store import BridgeError, encode
 
 MAX_DOCUMENT = 64 * 1024
 MARKER = re.compile(r'\n<!-- CSL hierarchy ([a-z0-9-]+) ([0-9]+) -->\n\Z')
@@ -95,10 +95,10 @@ class HierarchySubscription:
         self.subscription = None
         self.subscribed = False
 
-    async def refresh(self):
+    async def refresh(self, *, reconcile=False):
         from csl_nats import ControlRejected
 
-        if not self.pending:
+        if not (self.pending or reconcile):
             return
         current = self.document.current()
         try:
@@ -108,6 +108,8 @@ class HierarchySubscription:
                 self.pending = False
                 return
             raise
+        if len(encode(response).encode('utf-8')) > MAX_DOCUMENT:
+            raise BridgeError('Hierarchy response exceeds 64 KiB')
         remote = revision(response.get('revision'))
         if remote > current:
             self.document.install(remote, response.get('markdown'))

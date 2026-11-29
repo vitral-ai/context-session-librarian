@@ -926,7 +926,7 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
                     try:
                         if not hierarchy.subscribed:
                             await hierarchy.start()
-                        await hierarchy.refresh()
+                        await hierarchy.refresh(reconcile=True)
                     except errors as error:
                         LOG.debug('NATS hierarchy refresh deferred (%s)', type(error).__name__)
                     next_recovery = time.monotonic() + 15
