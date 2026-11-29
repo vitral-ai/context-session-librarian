@@ -32,6 +32,9 @@ MAX_BODY = 48 * 1024
 MAX_DIGEST = 512 * 1024
 CLAUDE_PENDING_LIMIT = 32
 CLAUDE_PROGRESS_INTERVAL = 60
+CODEX_PENDING_LIMIT = 32
+CODEX_EXPIRY_INTERVAL = 15
+CODEX_PROGRESS_INTERVAL = 60
 CLAUDE_WAKE_TIMEOUT = 60
 MESSAGE_KINDS = ('message', 'reply', 'ci', 'system', 'reminder')
 STREAM = 'CSL_MSG'
@@ -386,6 +389,15 @@ class ClaudeInbox:
                                (*self.route, encode([item['id'] for item in members])))
         return rows[0]['surfaced'] == len(members)
 
+    def unstaged_ids(self, envelope, ids):
+        rows = self.store.rows('''SELECT id FROM nats_claude_inbox
+            WHERE tenant=? AND agent=? AND session=?
+            AND (id=? OR id IN (SELECT value FROM json_each(?)))''',
+                               (*self.route, envelope['id'], encode(ids)))
+        staged = {row['id'] for row in rows}
+        # Older mailbox layouts staged the entire digest under its own ID.
+        return [] if envelope['id'] in staged else [item for item in ids if item not in staged]
+
     def reconcile_turn(self):
         with self.store.transaction() as db:
             self.require_session(db)
@@ -526,17 +538,24 @@ class Client:
             raise BridgeError('Invalid NATS latest response')
         return result
 
+    async def consumer_incarnation(self):
+        info = await self.connection.jetstream().consumer_info(STREAM, self.consumer)
+        return str(info.created) if info.created else None
+
     async def pull(self):
         from nats.js.errors import NotFoundError
 
         jetstream = self.connection.jetstream()
+        self.consumer_created = None
         try:
-            await jetstream.consumer_info(STREAM, self.consumer)
+            info = await jetstream.consumer_info(STREAM, self.consumer)
         except NotFoundError as error:
             if error.err_code != JS_CONSUMER_NOT_FOUND:
                 raise
             # The control service derives the durable and filter from our authenticated subject.
             await self.request('ctl.ensure_consumer', {})
+            info = await jetstream.consumer_info(STREAM, self.consumer)
+        self.consumer_created = str(info.created) if info.created else None
         return await jetstream.pull_subscribe_bind(
             consumer=self.consumer, stream=STREAM, inbox_prefix=(self.inbox + '.').encode(),
         )
@@ -571,9 +590,16 @@ class Ledger:
             db.execute('''CREATE TABLE IF NOT EXISTS nats_digest_members (
                 tenant TEXT NOT NULL, agent TEXT NOT NULL, digest_id TEXT NOT NULL, member_id TEXT NOT NULL,
                 PRIMARY KEY (tenant, agent, digest_id, member_id))''')
+            db.execute('''CREATE TABLE IF NOT EXISTS nats_handoffs (
+                tenant TEXT NOT NULL, agent TEXT NOT NULL, thread TEXT NOT NULL, id TEXT NOT NULL,
+                fingerprint TEXT NOT NULL, token TEXT NOT NULL, ids TEXT NOT NULL,
+                expired TEXT NOT NULL DEFAULT '[]', releasing INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (tenant, agent, thread, id))''')
             columns = {row['name'] for row in db.execute('PRAGMA table_info(nats_delivered)')}
             if 'ack_broker' not in columns:
                 db.execute('ALTER TABLE nats_delivered ADD COLUMN ack_broker TEXT')
+            if 'ack_consumer' not in columns:
+                db.execute('ALTER TABLE nats_delivered ADD COLUMN ack_consumer TEXT')
             if 'member_schema' not in columns:
                 db.execute('ALTER TABLE nats_delivered ADD COLUMN member_schema INTEGER NOT NULL DEFAULT 0')
             if 'enrollment_test' not in columns:
@@ -615,31 +641,61 @@ class Ledger:
                         enrollment_test, check_step))
             db.executemany('INSERT INTO nats_digest_members VALUES (?,?,?,?)',
                            ((*self.key, message_id, member) for member in members))
+            db.execute('DELETE FROM nats_handoffs WHERE tenant=? AND agent=? AND thread=? AND id=?',
+                       (*self.key, self.thread, message_id))
+
+    def handoff(self, message_id, fingerprint, ids=()):
+        scoped = (*self.key, self.thread, message_id)
+        with self.store.transaction() as db:
+            if ids:
+                db.execute('''INSERT OR IGNORE INTO nats_handoffs
+                    (tenant,agent,thread,id,fingerprint,token,ids) VALUES (?,?,?,?,?,?,?)''',
+                           (*scoped, fingerprint, str(uuid.uuid4()), encode(ids)))
+            row = db.execute('''SELECT fingerprint,token,ids,expired,releasing FROM nats_handoffs
+                WHERE tenant=? AND agent=? AND thread=? AND id=?''', scoped).fetchone()
+            if row and row['fingerprint'] != fingerprint:
+                raise BridgeError('NATS handoff does not match its original envelope')
+            return dict(row) if row else None
+
+    def update_handoff(self, message_id, *, expired=(), releasing=False):
+        with self.store.transaction() as db:
+            db.execute('''UPDATE nats_handoffs SET expired=?,releasing=?
+                WHERE tenant=? AND agent=? AND thread=? AND id=?''',
+                       (encode(sorted(expired)), releasing, *self.key, self.thread, message_id))
+
+    def clear_handoff(self, message_id):
+        with self.store.transaction() as db:
+            db.execute('DELETE FROM nats_handoffs WHERE tenant=? AND agent=? AND thread=? AND id=?',
+                       (*self.key, self.thread, message_id))
 
     def receipt_ids(self, message_id):
         rows = self.store.rows('''SELECT member_id FROM nats_digest_members
             WHERE tenant=? AND agent=? AND digest_id=?''', (*self.key, message_id))
         return [*(row['member_id'] for row in rows), message_id]
 
-    def mark(self, message_id, state, broker, subject=None):
+    def mark(self, message_id, state, broker, subject=None, *, consumer=None):
         with self.store.transaction() as db:
-            db.execute('''UPDATE nats_delivered SET ack_state=?,ack_subject=?,ack_broker=?
+            db.execute('''UPDATE nats_delivered SET ack_state=?,ack_subject=?,ack_broker=?,ack_consumer=?
                 WHERE tenant=? AND agent=? AND id=? AND thread=?''',
-                       (state, subject, broker, *self.key, message_id, self.thread))
+                       (state, subject, broker, consumer, *self.key, message_id, self.thread))
 
     def broker_confirmed(self, message_id, broker):
         return bool(self.store.rows('''SELECT 1 FROM nats_delivered
             WHERE tenant=? AND agent=? AND id=? AND thread=? AND ack_broker IS ?
             AND ack_state IN ('broker_acked','acked')''', (*self.key, message_id, self.thread, broker)))
 
-    def pending(self, broker):
+    def pending(self, broker, consumer=None):
         return self.store.rows('''SELECT id,ack_state,ack_subject,ack_broker,enrollment_test,check_step FROM nats_delivered
-            WHERE tenant=? AND agent=? AND thread=? AND ack_state IN ('ack_intent','broker_acked')
-            AND (ack_broker=? OR (ack_state='broker_acked' AND check_step IS NOT NULL))
-            ORDER BY delivered_at LIMIT 32''', (*self.key, self.thread, broker))
+            WHERE tenant=? AND agent=? AND thread=?
+            AND ((ack_state='ack_intent' AND ack_broker=? AND ack_consumer=?)
+                OR (ack_state='broker_acked' AND (ack_broker=? OR check_step IS NOT NULL)))
+            ORDER BY delivered_at LIMIT 32''', (*self.key, self.thread, broker, consumer, broker))
 
 
 def drained(ledger, claude, *, carry_unsurfaced=False):
+    if ledger.store.rows('''SELECT 1 FROM nats_handoffs
+            WHERE tenant=? AND agent=? AND thread=? LIMIT 1''', (*ledger.key, ledger.thread)):
+        return False
     rows = ledger.store.rows('''SELECT id,ack_state FROM nats_delivered
         WHERE tenant=? AND agent=? AND thread=?''', (*ledger.key, ledger.thread))
     if any(row['ack_state'] != 'acked' for row in rows):
@@ -776,7 +832,7 @@ def reserve_digest(store, request, thread, items):
     return request
 
 
-def deliver_codex(connector, thread, envelope, fingerprint, *, config_path):
+def deliver_codex(connector, thread, envelope, fingerprint, *, config_path, recover_only=False):
     target = envelope['to']
     if connector.stop.is_set() or connector.client_only or connector.agents.get(target) != thread:
         return None
@@ -809,10 +865,14 @@ def deliver_codex(connector, thread, envelope, fingerprint, *, config_path):
             if old['peer'] != NATIVE_PEER or old['state'] != 'pending':
                 receipt = Store.native_delivery(old, envelope['id'], thread)
                 return receipt['turn_id'] if receipt else None
+            if recover_only:
+                return None
         else:
             member = digest_member_operation(connector.store, envelope, thread)
             if member:
                 return member.get('turn_id')
+            if recover_only:
+                return None
             if envelope.get('kind') == 'digest':
                 if reserve_digest(connector.store, request, thread, envelope['items']) is None:
                     return None
@@ -828,6 +888,17 @@ def deliver_codex(connector, thread, envelope, fingerprint, *, config_path):
         result = connector.invoke(NATIVE_PEER, request, native_text=text)
         receipt = Store.native_delivery({'state': result['state'], 'result': result}, envelope['id'], thread)
         return receipt['turn_id'] if receipt else None
+
+
+def codex_uninvoked(store, thread, envelope):
+    message_id = envelope['id']
+    operation = store.native_operation(message_id, thread)
+    if operation is None:
+        return digest_member_operation(store, envelope, thread) is None
+    result = operation['result']
+    return operation['state'] == 'pending' and (result is None or (
+        result.get('state') == 'pending' and result.get('request_id') == message_id
+        and result.get('activated') is False))
 
 
 def validate_ack_subject(subject, consumer):
@@ -848,10 +919,23 @@ async def confirm_acked(client, ledger, message_id, *, enrollment_test=False, ch
 
 
 async def recover_acks(client, ledger, expected_errors):
-    for row in ledger.pending(client.broker):
+    saved_consumer = getattr(client, 'consumer_created', None)
+    rows = ledger.pending(client.broker, saved_consumer)
+    raw_available = bool(saved_consumer)
+    for row in rows:
         try:
             if row['ack_state'] == 'ack_intent':
+                if not raw_available:
+                    continue
                 subject = validate_ack_subject(row['ack_subject'], client.consumer)
+                try:
+                    client.consumer_created = await client.consumer_incarnation()
+                    raw_available = client.consumer_created == saved_consumer
+                except expected_errors:
+                    raw_available = False
+                    LOG.debug('Could not verify consumer for pending JetStream ACK')
+                if not raw_available:
+                    continue
                 await client.connection.request(subject, b'+ACK', timeout=1)
                 ledger.mark(row['id'], 'broker_acked', client.broker)
             await confirm_acked(client, ledger, row['id'], enrollment_test=bool(row['enrollment_test']),
@@ -904,8 +988,39 @@ def is_enrollment_test(envelope):
             and envelope['body'] == ENROLLMENT_TEST_BODY)
 
 
+async def expired_delivery_ids(client, ids, *, action=None, token=None):
+    expired = set()
+    for offset in range(0, len(ids), 128):
+        batch = ids[offset:offset + 128]
+        body = {'ids': batch}
+        if action:
+            body.update(action=action, handoff=token)
+        try:
+            result = await client.request('ctl.delivery_status', body, timeout=2)
+        except ControlRejected as error:
+            if action is None and error.code == 'not_found' and str(error) == 'unknown control operation':
+                return expired
+            raise
+        values = result.get('expired')
+        if (not isinstance(values, list) or any(value not in batch for value in values)
+                or len(set(values)) != len(values)):
+            raise BridgeError('Unexpected NATS delivery status')
+        if action and result.get('busy') != []:
+            raise BridgeError('NATS delivery admission is busy or unconfirmed')
+        expired.update(values)
+    return expired
+
+
+async def release_handoff(client, ledger, message_id, handoff):
+    ledger.update_handoff(message_id, releasing=True)
+    await expired_delivery_ids(client, json.loads(handoff['ids']), action='release', token=handoff['token'])
+    ledger.clear_handoff(message_id)
+
+
 async def receive_one(client, ledger, message, deliver, *, retry_delay=60, woken_ids=None,
-                      staged=False, hold=None, retire=None, check_probe=None):
+                      staged=False, hold=None, retire=None, check_probe=None,
+                      defer=None, check_expiry=False, native_ready=True, unstaged=None,
+                      excluded=None, recover=None, uninvoked=None):
     if message.subject != f'{client.root}.agent.{client.agent}.inbox':
         raise BridgeError('Unexpected NATS inbox subject')
     subject = validate_ack_subject(message.reply, client.consumer)
@@ -918,6 +1033,9 @@ async def receive_one(client, ledger, message, deliver, *, retry_delay=60, woken
     enrollment_test = is_enrollment_test(envelope)
     fingerprint = delivery_fingerprint(envelope)
     row = ledger.get(message_id, fingerprint, raw_fingerprint(envelope), members)
+    if row is None and defer:
+        await defer(message, envelope)
+        return False
     if enrollment_test and (row is None or row['ack_state'] != 'acked'):
         if await abandoned_enrollment_witness(client, message_id):
             if retire:
@@ -926,35 +1044,72 @@ async def receive_one(client, ledger, message, deliver, *, retry_delay=60, woken
             if row is not None:
                 ledger.mark(message_id, 'acked', client.broker)
             return True
+    expired = excluded or set()
     if row is None:
-        old_members = ledger.legacy_member_turns(members or [message_id])
+        turn = await asyncio.to_thread(recover, envelope, fingerprint) if recover else None
+        handoff = ledger.handoff(message_id, fingerprint) if check_expiry else None
+        if turn is not None and handoff:
+            expired = set(json.loads(handoff['expired']))
+        if check_expiry and excluded is None:
+            items = envelope['items'] if members else [envelope]
+            eligible = [item['id'] for item in items if item['kind'] in ('message', 'reply')]
+            if unstaged and eligible:
+                eligible = unstaged(envelope, eligible)
+            if turn is None:
+                if handoff and (handoff['releasing'] or (not native_ready and uninvoked
+                                and await asyncio.to_thread(uninvoked, envelope))):
+                    await release_handoff(client, ledger, message_id, handoff)
+                    return False
+                if native_ready and eligible:
+                    handoff = handoff or ledger.handoff(message_id, fingerprint, eligible)
+                    expired = await expired_delivery_ids(client, eligible, action='admit', token=handoff['token'])
+                    ledger.update_handoff(message_id, expired=expired)
+                else:
+                    expired = await expired_delivery_ids(client, eligible)
+        if expired == set(members or [message_id]):
+            await message.ack_sync(timeout=3)
+            ledger.clear_handoff(message_id)
+            return True
+        if not native_ready and turn is None:
+            return False
+        live_members = [member for member in members if member not in expired]
         staged_envelope = envelope
-        if members and len(old_members) < len(members):
-            staged_envelope = dict(envelope, items=[item for item in envelope['items'] if item['id'] not in old_members])
-            turn = await asyncio.to_thread(deliver, staged_envelope, fingerprint)
-        elif old_members:
-            turn = next(iter(old_members.values()))
-        else:
-            turn = await asyncio.to_thread(deliver, envelope, fingerprint)
         if turn is None:
+            old_members = ledger.legacy_member_turns(live_members or [message_id])
+            if live_members and len(old_members) < len(live_members):
+                staged_envelope = dict(envelope, items=[item for item in envelope['items']
+                                                        if item['id'] not in old_members and item['id'] not in expired])
+                turn = await asyncio.to_thread(deliver, staged_envelope, fingerprint)
+            elif old_members:
+                turn = next(iter(old_members.values()))
+            else:
+                turn = await asyncio.to_thread(deliver, envelope, fingerprint)
+        if turn is None:
+            if handoff and uninvoked and await asyncio.to_thread(uninvoked, envelope):
+                await release_handoff(client, ledger, message_id, handoff)
             if hold:
-                await hold(message, staged_envelope, [*members, message_id])
+                if expired:
+                    await hold(message, staged_envelope, [*live_members, message_id], expired=expired)
+                else:
+                    await hold(message, staged_envelope, [*live_members, message_id])
                 return False
             if staged:
-                for receipt_id in [*members, message_id]:
+                for receipt_id in [*live_members, message_id]:
                     await client.receipt(receipt_id, 'delivered')
                 await report_woken(client, woken_ids(envelope))
             await message.nak(delay=retry_delay)
             return False
-        ledger.delivered(message_id, fingerprint, turn, members, enrollment_test=enrollment_test)
+        ledger.delivered(message_id, fingerprint, turn, live_members, enrollment_test=enrollment_test)
     if row is None or row['ack_state'] != 'acked' or row['ack_broker'] != client.broker or client.broker is None:
         for receipt_id in ledger.receipt_ids(message_id):
             await client.receipt(receipt_id, 'delivered')
         if woken_ids:
-            await report_woken(client, woken_ids(envelope))
+            receipt_ids = set(ledger.receipt_ids(message_id))
+            await report_woken(client, [value for value in woken_ids(envelope) if value in receipt_ids])
         if enrollment_test:
             await client.receipt(message_id, 'acked', enrollment_test=True)
-        ledger.mark(message_id, 'ack_intent', client.broker, subject)
+        ledger.mark(message_id, 'ack_intent', client.broker, subject,
+                    consumer=getattr(client, 'consumer_created', None))
         await message.ack_sync(timeout=3)
         ledger.mark(message_id, 'broker_acked', client.broker)
         await confirm_acked(client, ledger, message_id, enrollment_test=enrollment_test)
@@ -968,7 +1123,25 @@ class HeldClaudeMessage:
     message: object
     envelope: dict
     delivery_receipts: list
+    expired: set = field(default_factory=set)
     reported_wakes: set = field(default_factory=set)
+
+
+async def refresh_delivery_progress(messages, interval, expected_errors, *, guard=None):
+    async def progress(message):
+        try:
+            await message.in_progress()
+        except expected_errors:
+            LOG.debug('Could not refresh pending NATS delivery')
+
+    # A slow control RPC must not keep another held delivery from progressing.
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            if not guard or await guard():
+                await asyncio.gather(*(progress(message) for message in messages()))
+        except expected_errors:
+            LOG.debug('Could not verify pending NATS consumer')
 
 
 class ClaudePending:
@@ -977,22 +1150,13 @@ class ClaudePending:
         self.retire = retire
         self.messages = {}
 
-    async def hold(self, message, envelope, receipt_ids):
-        self.messages[envelope['id']] = HeldClaudeMessage(message, envelope, receipt_ids)
+    async def hold(self, message, envelope, receipt_ids, *, expired=None):
+        self.messages[envelope['id']] = HeldClaudeMessage(message, envelope, receipt_ids, expired or set())
         await message.in_progress()
 
     async def refresh(self, expected_errors):
-        async def progress(message):
-            try:
-                await message.in_progress()
-            except expected_errors:
-                LOG.debug('Could not refresh staged Claude delivery')
-
-        # This shares the pull connection and exits when its receiver disconnects.
-        # A slow control RPC must not keep another held delivery from progressing.
-        while True:
-            await asyncio.sleep(CLAUDE_PROGRESS_INTERVAL)
-            await asyncio.gather(*(progress(entry.message) for entry in self.messages.values()))
+        await refresh_delivery_progress(lambda: (entry.message for entry in self.messages.values()),
+                                        CLAUDE_PROGRESS_INTERVAL, expected_errors)
 
     async def settle(self, client, ledger, deliver, expected_errors):
         for message_id, entry in list(self.messages.items()):
@@ -1011,9 +1175,11 @@ class ClaudePending:
                     while entry.delivery_receipts:
                         await client.receipt(entry.delivery_receipts[0], 'delivered')
                         entry.delivery_receipts.pop(0)
+                    ledger.clear_handoff(message_id)
                 if surfaced:
                     settled = await receive_one(client, ledger, entry.message, deliver, woken_ids=self.inbox.woken_ids,
-                                                staged=True, hold=self.hold, retire=self.retire)
+                                                staged=True, hold=self.hold, retire=self.retire,
+                                                excluded=entry.expired)
                     if settled:
                         self.messages.pop(message_id, None)
                     continue
@@ -1028,6 +1194,105 @@ class ClaudePending:
                     # The SDK message cannot be ACKed twice. The durable ledger,
                     # rather than the held object, owns later control-ACK retries.
                     self.messages.pop(message_id, None)
+
+
+@dataclass
+class PendingCodexFrame:
+    subject: str
+    reply: str
+    data: bytes
+    client: Client
+    consumer_created: str | None
+
+    async def require_consumer(self):
+        if not self.consumer_created or await self.client.consumer_incarnation() != self.consumer_created:
+            raise BridgeError('Pending Codex message belongs to a replaced consumer')
+
+    async def in_progress(self):
+        await self.require_consumer()
+        await self.client.connection.publish(self.reply, b'+WPI')
+
+    async def ack_sync(self, *, timeout):
+        await self.require_consumer()
+        await self.client.connection.request(self.reply, b'+ACK', timeout=timeout)
+
+
+class CodexPending:
+    def __init__(self):
+        self.messages = {}
+        self.client = None
+        self.consumer = None
+        self.next_expiry = 0
+
+    def bind(self, client):
+        created = getattr(client, 'consumer_created', None)
+        consumer = (client.broker, created) if client.broker and created else None
+        if self.client is not None and (consumer is None or consumer != self.consumer):
+            # Raw ACK subjects belong to the JetStream consumer incarnation.
+            # The other broker must deliver its own copy before we can settle it.
+            self.messages.clear()
+        self.client = client
+        self.consumer = consumer
+        self.next_expiry = 0
+        for frame in self.messages.values():
+            frame.client = client
+
+    async def current_consumer(self):
+        if not self.messages:
+            return False
+        created = await self.client.consumer_incarnation()
+        consumer = (self.client.broker, created) if self.client.broker and created else None
+        if consumer is None or consumer != self.consumer:
+            self.messages.clear()
+            self.client.consumer_created = created
+            self.consumer = consumer
+            return False
+        return True
+
+    async def hold(self, message, envelope, *_, expired=None):
+        previous = self.messages.get(envelope['id'])
+        if previous is message:
+            return
+        if previous and delivery_fingerprint(json.loads(previous.data)) != delivery_fingerprint(envelope):
+            raise BridgeError('Pending Codex message ID collision; envelope differs')
+        frame = PendingCodexFrame(message.subject, message.reply, message.data, self.client,
+                                  self.consumer[1] if self.consumer else None)
+        self.messages[envelope['id']] = frame
+        await frame.in_progress()
+
+    async def refresh(self, expected_errors):
+        await refresh_delivery_progress(self.messages.values, CODEX_PROGRESS_INTERVAL, expected_errors,
+                                        guard=self.current_consumer)
+
+    async def settle(self, client, ledger, deliver, woken_ids, probe, expected_errors, stopping, *,
+                     recover=None, uninvoked=None):
+        if not self.messages:
+            return
+        native_ready = not await asyncio.to_thread(probe)
+        if not native_ready:
+            now = time.monotonic()
+            if now < self.next_expiry:
+                return
+            self.next_expiry = now + CODEX_EXPIRY_INTERVAL
+        for message_id, frame in list(self.messages.items()):
+            if stopping():
+                return
+            if not await self.current_consumer():
+                return
+            try:
+                if not ledger.broker_confirmed(message_id, client.broker):
+                    settled = await receive_one(client, ledger, frame, deliver, woken_ids=woken_ids,
+                                                hold=self.hold, check_expiry=True, native_ready=native_ready,
+                                                recover=recover, uninvoked=uninvoked)
+                    if not settled:
+                        continue
+                self.messages.pop(message_id, None)
+            except expected_errors:
+                if ledger.broker_confirmed(message_id, client.broker):
+                    self.messages.pop(message_id, None)
+                else:
+                    LOG.debug('Held Codex message %s still pending', message_id)
+                    return
 
 
 async def receive_loop(connector, settings, agent, thread, config_path, claude=None, *,
@@ -1058,6 +1323,10 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
     endpoint = settings['agents'][agent]
     credentials = endpoint['credentials']
     check_probe = partial(readiness, connector, agent, endpoint)
+    codex_pending = CodexPending() if claude is None else None
+    if codex_pending:
+        recover = partial(deliver, recover_only=True)
+        uninvoked = partial(codex_uninvoked, connector.store, thread)
     next_renewal = 0
     prepare_outbox(connector.store)
     while not stopping():
@@ -1071,10 +1340,14 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
             if ready is not None:
                 ready.set()
             pending = ClaudePending(claude, retire=claude.retire) if claude else None
-            if pending:
-                progress = asyncio.create_task(pending.refresh(errors))
+            if codex_pending:
+                codex_pending.bind(client)
+            progress = asyncio.create_task((pending or codex_pending).refresh(errors))
             next_recovery = next_wake = 0
             while not stopping() and not client.connection.is_closed:
+                if codex_pending:
+                    await codex_pending.settle(client, ledger, deliver, woken_ids, check_probe, errors, stopping,
+                                               recover=recover, uninvoked=uninvoked)
                 if time.monotonic() >= next_renewal:
                     next_renewal = time.monotonic() + 300
                     try:
@@ -1100,6 +1373,8 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
                 if pending:
                     await pending.settle(client, ledger, deliver, errors)
                     fetch_size = min(fetch_size, CLAUDE_PENDING_LIMIT - len(pending.messages))
+                elif codex_pending:
+                    fetch_size = min(fetch_size, CODEX_PENDING_LIMIT - len(codex_pending.messages))
                 if drain is not None and (request := drain.request) is not None:
                     fetch_size = 0
                     carry = claude is not None and drain.carry_claude
@@ -1120,7 +1395,10 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
                     try:
                         await receive_one(client, ledger, message, deliver, woken_ids=woken_ids,
                                           staged=claude is not None, hold=pending.hold if pending else None,
-                                          retire=pending.retire if pending else None, check_probe=check_probe)
+                                          retire=pending.retire if pending else None, check_probe=check_probe,
+                                          defer=codex_pending.hold if codex_pending else None,
+                                          check_expiry=claude is not None,
+                                          unstaged=claude.unstaged_ids if claude else None)
                     except errors as error:
                         LOG.warning('NATS inbox %s left unacknowledged (%s)', agent, type(error).__name__)
                 if claude and not stopping() and time.monotonic() >= next_wake:
