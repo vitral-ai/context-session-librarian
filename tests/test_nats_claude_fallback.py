@@ -117,3 +117,25 @@ class ClaudeFallbackTests(unittest.TestCase):
         self.assertEqual(len(self.outputs), 1)
         self.assertIn(self.member['body'], self.outputs[0])
         self.frame.ack_sync.assert_not_awaited()
+
+    def test_reopens_confirmed_broker_ack_without_replaying_native_output(self):
+        record = self.client.receipt.side_effect
+
+        def fail_control_ack(ident, state, **options):
+            if state == 'acked':
+                raise OSError('control unavailable after broker ACK')
+            return record(ident, state, **options)
+
+        self.client.receipt.side_effect = fail_control_ack
+        self.hook()
+        ledger = Ledger(self.connector_store, 'vi', 'worker', self.session)
+        row, = ledger.pending('east', 'first')
+        self.assertEqual(row['ack_state'], 'broker_acked')
+        self.frame.ack_sync.assert_awaited_once()
+
+        self.subscription.fetch.return_value = []
+        self.client.receipt.side_effect = record
+        self.hook()
+        self.assertEqual(len(self.outputs), 1)
+        self.frame.ack_sync.assert_awaited_once()
+        self.assertEqual(ledger.pending('east', 'first'), [])
