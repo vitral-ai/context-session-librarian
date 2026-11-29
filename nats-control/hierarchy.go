@@ -17,6 +17,7 @@ import (
 const (
 	delegationsKey = "policy.delegations"
 	hierarchyKey   = "hierarchy.current"
+	maxHierarchy   = 64 * 1024
 )
 
 type hierarchyPolicy struct {
@@ -72,10 +73,18 @@ func (s *Service) delegations(ctx context.Context, action string, update *hierar
 			return nil, err
 		}
 	}
+	agents, err := s.hierarchyRoster(ctx)
+	if err != nil {
+		return nil, err
+	}
+	markdown := renderHierarchy(*update, agents)
+	if err := validateHierarchySize(markdown, s.conn.MaxPayload()); err != nil {
+		return nil, err
+	}
 	if err := writeState(ctx, s.state, delegationsKey, *update, revision); err != nil {
 		return nil, err
 	}
-	if err := s.refreshHierarchy(ctx); err != nil {
+	if err := s.publishHierarchy(ctx, agents, markdown); err != nil {
 		return nil, err
 	}
 	return *update, nil
@@ -116,8 +125,16 @@ func (s *Service) refreshHierarchy(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	agents, err := s.hierarchyRoster(ctx)
+	if err != nil {
+		return err
+	}
+	return s.publishHierarchy(ctx, agents, renderHierarchy(policy, agents))
+}
+
+func (s *Service) hierarchyRoster(ctx context.Context) (map[string]Agent, error) {
 	agents := map[string]Agent{}
-	err = s.visitSnapshot(ctx, "agent.*", func(entry jetstream.KeyValueEntry) error {
+	err := s.visitSnapshot(ctx, "agent.*", func(entry jetstream.KeyValueEntry) error {
 		var agent Agent
 		if err := json.Unmarshal(entry.Value(), &agent); err != nil {
 			return err
@@ -126,7 +143,7 @@ func (s *Service) refreshHierarchy(ctx context.Context) error {
 		return nil
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := s.visitSnapshot(ctx, "revoked.*", func(entry jetstream.KeyValueEntry) error {
 		var record revocation
@@ -138,20 +155,31 @@ func (s *Service) refreshHierarchy(ctx context.Context) error {
 		}
 		return nil
 	}); err != nil {
+		return nil, err
+	}
+	return agents, nil
+}
+
+func validateHierarchySize(markdown string, maxPayload int64) error {
+	// Use the largest possible revision so every emitted response fits.
+	encoded, err := json.Marshal(hierarchyDocument{^uint64(0), markdown})
+	if err != nil {
 		return err
 	}
-	markdown := renderHierarchy(policy, agents)
+	if int64(len(encoded)) > min(maxHierarchy, maxPayload) {
+		return invalid("generated hierarchy exceeds the encoded response limit")
+	}
+	return nil
+}
+
+func (s *Service) publishHierarchy(ctx context.Context, agents map[string]Agent, markdown string) error {
 	current, revision, err := readState[string](ctx, s.state, hierarchyKey)
 	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
 		return err
 	}
 	if markdown != current {
-		encoded, err := json.Marshal(hierarchyDocument{^uint64(0), markdown})
-		if err != nil {
+		if err := validateHierarchySize(markdown, s.conn.MaxPayload()); err != nil {
 			return err
-		}
-		if int64(len(encoded)) > s.conn.MaxPayload() {
-			return errors.New("generated hierarchy exceeds the broker response limit")
 		}
 		revision, err = s.writeExpiring(ctx, hierarchyKey, markdown, revision, 0)
 		if err != nil {
