@@ -422,7 +422,9 @@ from durable acknowledgements in a new process, with exponential backoff from
 `{"state":"pass_crashed","exit_code":139,"signal":"SIGSEGV",...}`;
 ordinary failures include the exit code and safe error code. Native stderr is
 not echoed as transcript data. Authentication requiring human action stops the
-watcher instead of repeatedly consuming an old refresh token.
+watcher instead of repeatedly consuming an old refresh token. Exit status 78
+means the collector stopped on a non-retryable error. Check the reported error
+and run sign-in again for authentication failures before restarting the unit.
 
 Ctrl-C or SIGTERM shuts down an active worker before releasing the lock. No
 SQLite connection is used across interpreter processes. This isolates native
@@ -453,6 +455,7 @@ Description=Optional CSL session collector
 Type=simple
 ExecStart=/absolute/path/to/csl sync --home /absolute/private/state watch --interval 30
 Restart=on-failure
+RestartPreventExitStatus=78
 RestartSec=30
 KillMode=control-group
 [Install]
