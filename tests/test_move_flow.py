@@ -1,0 +1,90 @@
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import Mock
+
+from csl_bridge_store import BridgeError
+from csl_move_flow import coordinate, move
+
+
+OPERATION = '1ecb0e3c-3b14-4cc8-97ef-bf6b6bfa0bbf'
+SOURCE = 'efc917ed-b52f-4fab-aa2e-4c5a50d1219f'
+TARGET = '65763018-9fda-4c41-a27e-841a64bde823'
+REQUEST = {'name': 'worker', 'thread': SOURCE, 'from_machine': 'laptop', 'machine': 'threadripper'}
+
+
+class MoveFlowTests(unittest.TestCase):
+    def setUp(self):
+        root = TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.root = root.name
+        self.prepare = Mock(return_value={'state': 'ready', 'thread': TARGET})
+        self.rebind = Mock(return_value={'id': OPERATION, 'state': 'rebound', 'step': 'complete'})
+        self.rollback = Mock(return_value={'state': 'discarded'})
+        self.finish = Mock(return_value=None)
+
+    def attempt(self, request=REQUEST):
+        return move(self.root, OPERATION, request, prepare=self.prepare, rebind=self.rebind,
+                    rollback=self.rollback, finish=self.finish)
+
+    def test_lost_rebind_response_keeps_exact_inputs_and_does_not_stop_source(self):
+        bound = self.rebind.return_value
+        self.rebind.side_effect = [TimeoutError, bound]
+        self.assertEqual(self.attempt()['step'], 'rebind_unconfirmed')
+        self.rollback.assert_not_called()
+        self.finish.assert_not_called()
+        with self.assertRaisesRegex(BridgeError, 'different inputs'):
+            self.attempt(dict(REQUEST, name='another-worker'))
+        self.assertEqual(self.attempt(), {'id': OPERATION, 'state': 'moved', 'thread': TARGET})
+        self.assertEqual(self.rebind.call_args_list[0], self.rebind.call_args_list[1])
+        self.assertEqual(self.rebind.call_args.args[0]['thread'], TARGET)
+        self.prepare.assert_called_once()
+        self.finish.assert_called_once()
+        self.assertEqual(self.attempt()['state'], 'moved')
+        self.finish.assert_called_once()
+
+    def test_only_exact_pre_fence_receipt_allows_rollback(self):
+        definitive = {'id': OPERATION, 'state': 'failed', 'step': 'pre_fence', 'source_resume_safe': True}
+        self.rebind.side_effect = [dict(definitive, id=SOURCE), dict(definitive, source_resume_safe=1), definitive]
+        self.rollback.side_effect = [{'state': 'pending', 'step': 'source_resume'}, {'state': 'discarded'}]
+        for _ in range(2):
+            self.assertEqual(self.attempt()['state'], 'pending')
+        self.rollback.assert_not_called()
+        self.assertEqual(self.attempt()['step'], 'source_resume')
+        self.assertEqual(self.attempt(), {'id': OPERATION, 'state': 'failed', 'step': 'pre_fence'})
+        self.assertEqual(self.rebind.call_count, 3)
+        self.finish.assert_not_called()
+
+    def test_target_owner_start_keeps_move_before_fence(self):
+        self.prepare.return_value = {'state': 'owner_start', 'argv': ['claude', '--resume', TARGET]}
+        self.assertEqual(self.attempt()['state'], 'owner_start')
+        self.rebind.assert_not_called()
+        self.rollback.assert_not_called()
+        self.finish.assert_not_called()
+
+    def test_owner_target_cleanup_remains_pending_without_a_confirmation(self):
+        self.rebind.return_value = {'id': OPERATION, 'state': 'failed', 'step': 'pre_fence',
+                                   'source_resume_safe': True}
+        self.rollback.return_value = {'state': 'pending', 'step': 'owner_close_target', 'thread': TARGET}
+        self.assertEqual(self.attempt(), {'id': OPERATION, 'state': 'pending', 'step': 'owner_close_target',
+                                         'thread': TARGET})
+        self.finish.assert_not_called()
+
+    def test_full_package_and_source_check_finish_before_rebind(self):
+        order = []
+
+        def operation(name, result=None):
+            def run(*_):
+                order.append(name)
+                return result
+            return run
+
+        result = coordinate(self.root, OPERATION, REQUEST,
+                            export=operation('export', {'state': 'exported', 'bundle': 'fixture'}),
+                            transfer=operation('transfer'),
+                            stage=operation('stage', {'state': 'ready', 'thread': TARGET}),
+                            verify=operation('verify source'),
+                            rebind=operation('rebind', self.rebind.return_value),
+                            rollback=self.rollback, finish=operation('stop source'))
+        self.assertEqual(result['state'], 'moved')
+        self.assertEqual(order, ['export', 'transfer', 'stage', 'verify source', 'rebind', 'stop source'])
+        self.rollback.assert_not_called()

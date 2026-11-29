@@ -51,7 +51,9 @@ func run() (string, error) {
 	pairPeerDomain := flag.String("pair-peer-domain", "", "JetStream domain of the opposite broker")
 	pairPeerCreds := flag.String("pair-peer-credentials", "", "read-only pair-state peer credential")
 	pairPeerInbox := flag.String("pair-peer-inbox-prefix", "", "scoped peer reply prefix")
+	rebindMachines := flag.String("rebind-machines", "", "comma-separated destination machine handlers verified for rebind")
 	provisionCreds := flag.String("provision-credentials", "", "scoped machine provisioning RPC credential")
+	ownerDelegate := flag.String("owner-delegate", "", "registered orchestrator on the scoped delegated admin subject")
 	flag.Parse()
 	if *broker == "" || *creds == "" || *signerFile == "" {
 		return *tenant, errors.New("nats, credentials and signer-file are required")
@@ -85,7 +87,7 @@ func run() (string, error) {
 		return *tenant, err
 	}
 	defer conn.Close()
-	config := control.Config{Tenant: *tenant, Account: *account, Signer: signer, Upgrade: *upgrade, EraseTenant: *erase}
+	config := control.Config{Tenant: *tenant, Account: *account, Signer: signer, Upgrade: *upgrade, EraseTenant: *erase, OwnerDelegate: *ownerDelegate}
 	if *provisionCreds != "" {
 		if err := verifyCredentialAccount(*provisionCreds, *account); err != nil {
 			return *tenant, err
@@ -102,6 +104,7 @@ func run() (string, error) {
 		}
 		defer provision.Close()
 		config.ProvisionConn = provision
+		config.RebindMachines = strings.Split(*rebindMachines, ",")
 	}
 	if *pairPeerBroker != "" || *pairPeerDomain != "" || *pairPeerCreds != "" || *pairPeerInbox != "" {
 		config.Domains = strings.Split(*domains, ",")

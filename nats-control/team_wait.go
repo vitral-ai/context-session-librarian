@@ -4,15 +4,36 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
 )
 
 type teamMessage struct {
-	ID   string    `json:"id"`
-	At   time.Time `json:"at"`
-	Body string    `json:"body"`
+	ID          string    `json:"id"`
+	At          time.Time `json:"at"`
+	Body        string    `json:"body"`
+	NeedsAnswer *bool     `json:"needs_answer,omitempty"`
+}
+
+func teamNeedsAnswer(body string) bool {
+	body = strings.TrimSpace(body)
+	if strings.HasSuffix(body, "?") {
+		return true
+	}
+	if fields := strings.Fields(body); len(fields) != 0 {
+		switch strings.ToUpper(strings.TrimSuffix(fields[0], ":")) {
+		case "QUESTION", "DECIDE", "NEED":
+			return true
+		}
+	}
+	return false
+}
+
+func newTeamMessage(record messageRecord) teamMessage {
+	needsAnswer := teamNeedsAnswer(record.Envelope.Body)
+	return teamMessage{record.Envelope.ID, record.AcceptedAt, teamPreview(record.Envelope.Body), &needsAnswer}
 }
 
 func teamMessageKey(worker, coordinator string) string {
@@ -32,7 +53,7 @@ func (s *Service) saveAndNotifyTeamWaiting(ctx context.Context, worker, coordina
 		return err
 	}
 	if message.AcceptedAt.After(last.At) {
-		last = teamMessage{message.Envelope.ID, message.AcceptedAt, teamPreview(message.Envelope.Body)}
+		last = newTeamMessage(message)
 		ttl := max(time.Second, last.At.Add(messageAge).Sub(now))
 		if _, err := s.writeExpiring(ctx, key, last, revision, ttl); err != nil {
 			return err
@@ -59,6 +80,21 @@ func (s *Service) notifyIndexedTeamWaiting(ctx context.Context, worker string, a
 func (s *Service) notifyTeamWaiting(ctx context.Context, worker, coordinator string, agent Agent, last teamMessage, now time.Time) error {
 	if last.ID == "" || agent.TurnState != "idle" || !agent.TeamFreeAt.IsZero() ||
 		!now.Before(agent.AdapterSeen.Add(teamOfflineAfter)) {
+		return nil
+	}
+	if last.NeedsAnswer == nil {
+		// Earlier versions indexed the quote only. Classify the original
+		// message so a question mark beyond the quote still counts.
+		original, _, err := readState[messageRecord](ctx, s.state, "message."+last.ID)
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		last = newTeamMessage(original)
+	}
+	if !*last.NeedsAnswer {
 		return nil
 	}
 	status, _, err := readState[messageState](ctx, s.state, "msg."+last.ID)

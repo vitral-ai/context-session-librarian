@@ -12,9 +12,9 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 import uuid
 
-from csl_bridge_store import Store, encode
-from csl_nats import ClaudeInbox, Client, receive_loop, start
-from csl_nats_machine import Machine, provision_loop, read_private, write_private
+from csl_bridge_store import BridgeError, Store, encode
+from csl_nats import ClaudeInbox, Client, Ledger, delivery_fingerprint, drained, message_text, receive_loop, start
+from csl_nats_machine import Machine, ReceiverDrain, ReceiverRun, Receivers, provision_loop, read_private, write_private
 
 
 class MachineTests(unittest.TestCase):
@@ -30,7 +30,7 @@ class MachineTests(unittest.TestCase):
         self.routes = self.root / 'routes.json'
         self.launcher = Path(__file__).resolve().parents[1] / 'csl'
         self.connector = SimpleNamespace(store=self.store, agents={}, locks={}, waiters={}, ready=Mock(),
-                                         client_only=False, spawn=Mock(),
+                                         client_only=False, spawn=Mock(), nats_turn_routes={},
                                          attached_threads={self.thread}, changed=Condition())
         runtime = self.connector.ready.return_value
         runtime.call.return_value = {'thread': {'id': self.thread, 'status': {'type': 'idle'}}}
@@ -70,6 +70,189 @@ class MachineTests(unittest.TestCase):
         self.assertEqual(self.store.agents(), {})
         self.assertEqual(read_private(self.config)['agents'], {})
         self.assertEqual(read_private(self.routes)['senders'], {})
+
+    def test_move_pause_is_operation_bound_and_survives_adapter_reopen(self):
+        endpoint = {'session': self.thread}
+        settings = {'tenant': 'vi', 'agents': {'worker': endpoint}}
+        operation = str(uuid.uuid4())
+        stop = Event()
+        thread = Mock()
+        thread.is_alive.return_value = False
+        receivers = Receivers(self.connector, self.config)
+        with (patch.object(receivers, 'move_endpoint', return_value=(settings, endpoint)),
+              patch.object(receivers, 'source_idle', return_value=False)):
+            self.assertEqual(receivers.move_pause('worker', self.thread, operation)['step'], 'source_idle')
+        receivers.running['worker'] = ReceiverRun(stop, thread, self.thread, ReceiverDrain(), Event())
+        with (patch.object(receivers, 'move_endpoint', return_value=(settings, endpoint)),
+              patch.object(receivers, 'source_idle', return_value=True),
+              patch('csl_nats_machine.Event') as event):
+            event.return_value.wait.return_value = False
+            self.assertEqual(receivers.move_pause('worker', self.thread, operation)['step'], 'source_drain')
+            self.assertFalse(stop.is_set())
+            self.assertIsNone(receivers.paused('worker'))
+            event.return_value.wait.return_value = True
+            self.assertEqual(receivers.move_pause('worker', self.thread, operation), {'state': 'paused'})
+        self.assertTrue(stop.is_set())
+        reopened = Receivers(self.connector, self.config)
+        self.assertFalse(reopened.start(settings, 'worker', endpoint).is_set())
+        self.connector.spawn.assert_not_called()
+        restored = Mock()
+        restored.is_alive.return_value = True
+        self.connector.spawn.side_effect = OSError('fixture spawn refused')
+        with patch.object(reopened, 'move_endpoint', return_value=(settings, endpoint)):
+            with self.assertRaisesRegex(BridgeError, 'Another operation'):
+                reopened.move_pause('worker', self.thread, str(uuid.uuid4()), resume=True)
+            with self.assertRaisesRegex(OSError, 'fixture spawn refused'):
+                reopened.move_pause('worker', self.thread, operation, resume=True)
+            self.assertEqual(reopened.paused('worker')['state'], 'resuming')
+            self.assertEqual(reopened.move_pause('worker', self.thread, operation)['step'], 'receiver_resume')
+            self.connector.spawn.side_effect = None
+            self.connector.spawn.return_value = restored
+            with patch('csl_nats_machine.PROVISION_WAIT', 0):
+                self.assertEqual(reopened.move_pause('worker', self.thread, operation, resume=True),
+                                 {'state': 'busy', 'step': 'receiver_ready'})
+            self.assertEqual(reopened.paused('worker')['state'], 'resuming')
+            with patch.object(reopened.running['worker'].ready, 'wait', return_value=True):
+                self.assertEqual(reopened.move_pause('worker', self.thread, operation, resume=True),
+                                 {'state': 'busy', 'step': 'receiver_ready'})
+            reopened.running['worker'].ready.set()
+            self.assertEqual(reopened.move_pause('worker', self.thread, operation, resume=True),
+                             {'state': 'resumed'})
+        self.assertIsNone(reopened.paused('worker'))
+        self.assertEqual(self.connector.spawn.call_count, 2)
+
+    def test_move_commit_removes_only_the_exact_source_mapping(self):
+        self.assertEqual(self.apply('onboard', 'codex'), {'state': 'ready', 'step': 'onboarded'})
+        receivers = Receivers(self.connector, self.config)
+        operation = str(uuid.uuid4())
+        with self.store.transaction() as db:
+            db.execute("INSERT INTO nats_move_pauses VALUES (?,?,?,'paused')",
+                       ('worker', self.thread, operation))
+        with patch('csl_agents.SENDER_ROUTES', self.routes):
+            with self.assertRaisesRegex(BridgeError, 'not paused for this operation'):
+                receivers.move_commit('worker', self.thread, str(uuid.uuid4()))
+            self.assertEqual(read_private(self.routes)['senders'], {'worker': str(self.config)})
+            self.assertEqual(receivers.move_commit('worker', self.thread, operation), {'state': 'finished'})
+            self.assertEqual(receivers.move_commit('worker', self.thread, operation), {'state': 'finished'})
+        self.assertEqual(read_private(self.config)['agents'], {})
+        self.assertEqual(read_private(self.routes), {'senders': {}, 'nats_recipients': ['worker']})
+        self.assertEqual(self.store.agents(), {})
+        self.assertEqual(receivers.paused('worker')['state'], 'finished')
+
+    def test_move_accepts_only_verified_idle_or_unloaded_codex_source(self):
+        receivers = Receivers(self.connector, self.config)
+        runtime = self.connector.ready.return_value
+        with patch('csl_move_native.codex_source_may_be_open', return_value=False) as process:
+            for status, expected in (('idle', True), ('active', False), ('notLoaded', True)):
+                runtime.call.return_value = {'thread': {'id': self.thread, 'status': {'type': status}}}
+                self.assertEqual(receivers.source_idle('worker', {'session': self.thread}, 'vi'), expected)
+            process.assert_called_once_with(self.thread, None)
+            process.return_value = True
+            self.assertFalse(receivers.source_idle('worker', {'session': self.thread}, 'vi'))
+            runtime.call.assert_called_with('thread/read', {'threadId': self.thread, 'includeTurns': False})
+
+    def test_move_drain_requires_confirmed_ack_for_staged_claude_mail(self):
+        with self.store.transaction() as db:
+            db.execute('INSERT INTO agents VALUES (?,?)', ('worker', self.thread))
+        ledger = Ledger(self.store, 'vi', 'worker', self.thread)
+        claude = ClaudeInbox(self.store, 'vi', 'worker', self.thread)
+        message = str(uuid.uuid4())
+        with self.store.transaction() as db:
+            db.execute('''INSERT INTO nats_claude_inbox
+                (tenant,agent,session,id,fingerprint,body,surfaced) VALUES (?,?,?,?,?,?,?)''',
+                       (*claude.route, message, 'fixture', '', 1))
+        self.assertFalse(drained(ledger, claude))
+        digest = str(uuid.uuid4())
+        ledger.delivered(digest, 'fixture', self.thread, [message])
+        ledger.mark(digest, 'broker_acked', 'fixture')
+        self.assertFalse(drained(ledger, claude))
+        ledger.mark(digest, 'acked', 'fixture')
+        self.assertTrue(drained(ledger, claude))
+        with self.store.transaction() as db:
+            db.execute('''INSERT INTO nats_claude_inbox
+                (tenant,agent,session,id,fingerprint,body) VALUES (?,?,?,?,?,'')''',
+                       (*claude.route, str(uuid.uuid4()), 'retired fixture'))
+        self.assertTrue(drained(ledger, claude))
+
+    def test_claude_move_guard_transfers_only_unshown_mail_and_rolls_back_exactly(self):
+        with self.store.transaction() as db:
+            db.execute('INSERT INTO agents VALUES (?,?)', ('worker', self.thread))
+        ledger = Ledger(self.store, 'vi', 'worker', self.thread)
+        claude = ClaudeInbox(self.store, 'vi', 'worker', self.thread)
+        message, operation = str(uuid.uuid4()), str(uuid.uuid4())
+        envelope = {'id': message, 'kind': 'message', 'from': 'sender', 'to': 'worker',
+                    'body': 'unsurfaced fixture'}
+        body = message_text(envelope, self.config)
+        fingerprint = delivery_fingerprint(envelope)
+        with self.store.transaction() as db:
+            db.execute('''INSERT INTO nats_claude_inbox
+                (tenant,agent,session,id,fingerprint,body) VALUES (?,?,?,?,?,?)''',
+                       (*claude.route, message, fingerprint, encode([body])))
+        self.assertFalse(drained(ledger, claude))
+        self.assertTrue(claude.move_guard(operation, pause=True))
+        reopened = ClaudeInbox(self.store, 'vi', 'worker', self.thread)
+        self.assertFalse(reopened.move_guard(str(uuid.uuid4()), pause=True))
+        self.assertFalse(drained(ledger, reopened, carry_unsurfaced=True))
+        self.assertIsNone(reopened.stage(envelope, fingerprint, config_path=self.config))
+        self.assertTrue(drained(ledger, reopened, carry_unsurfaced=True))
+        seen = []
+        with patch('csl_bridge_claude_notify.wake') as wake:
+            reopened.wake_waiting(self.profile)
+            wake.assert_not_called()
+        self.assertFalse(reopened.surface(str, seen.append, 10, event='PostToolUse'))
+        self.assertEqual(seen, [])
+        reopened.move_guard(str(uuid.uuid4()), pause=False)
+        self.assertFalse(reopened.surface(str, seen.append, 10, event='PostToolUse'))
+        reopened.move_guard(operation, pause=False)
+        self.assertTrue(reopened.surface(str, seen.append, 10, event='PostToolUse'))
+        self.assertEqual(seen, [body])
+        self.assertFalse(drained(ledger, reopened, carry_unsurfaced=True))
+        ledger.delivered(message, 'fixture', self.thread)
+        ledger.mark(message, 'acked', 'fixture')
+        self.assertTrue(drained(ledger, reopened, carry_unsurfaced=True))
+        colliding = message[:8] + str(uuid.uuid4())[8:]
+        with self.store.transaction() as db:
+            db.execute('''INSERT INTO nats_claude_inbox
+                (tenant,agent,session,id,fingerprint,body) VALUES (?,?,?,?,?,?)''',
+                       (*claude.route, colliding, 'legacy partial digest', encode([body])))
+        self.assertFalse(drained(ledger, reopened, carry_unsurfaced=True))
+
+    def test_claude_move_drain_timeout_reopens_the_original_mailbox(self):
+        mailbox = Store(self.root / 'move-mailbox', create=True)
+        self.addCleanup(mailbox.close)
+        with mailbox.transaction() as db:
+            db.execute('INSERT INTO agents VALUES (?,?)', ('worker', self.thread))
+        claude = ClaudeInbox(mailbox, 'vi', 'worker', self.thread)
+        message, operation = str(uuid.uuid4()), str(uuid.uuid4())
+        with mailbox.transaction() as db:
+            db.execute('''INSERT INTO nats_claude_inbox
+                (tenant,agent,session,id,fingerprint,body) VALUES (?,?,?,?,?,?)''',
+                       (*claude.route, message, 'fixture', encode(['still queued'])))
+        endpoint = {'session': self.thread, 'cli': 'claude', 'mailbox_home': mailbox.home,
+                    'claude_config': self.profile}
+        settings = {'tenant': 'vi', 'agents': {'worker': endpoint}}
+        receivers = Receivers(self.connector, self.config)
+        run = ReceiverRun(Event(), Mock(), self.thread, ReceiverDrain(), Event())
+        receivers.running['worker'] = run
+        output = []
+
+        def timeout(_):
+            self.assertTrue(run.drain.carry_claude)
+            self.assertEqual(receivers.paused('worker')['state'], 'draining')
+            self.assertFalse(claude.surface(str, output.append, 10, event='PostToolUse'))
+            return False
+
+        with (patch.object(receivers, 'move_endpoint', return_value=(settings, endpoint)),
+              patch('csl_bridge_claude_notify.wake_incarnation', return_value=None),
+              patch('csl_nats_machine.Event') as event):
+            event.return_value.wait.side_effect = timeout
+            self.assertEqual(receivers.move_pause('worker', self.thread, operation),
+                             {'state': 'busy', 'step': 'source_drain'})
+        self.assertIsNone(receivers.paused('worker'))
+        self.assertIsNone(run.drain.request)
+        self.assertFalse(run.stop.is_set())
+        self.assertTrue(claude.surface(str, output.append, 10, event='PostToolUse'))
+        self.assertEqual(output, ['still queued'])
 
     def test_second_name_for_codex_thread_is_rejected_before_mutation(self):
         with self.store.transaction() as db:
@@ -116,6 +299,39 @@ class MachineTests(unittest.TestCase):
         self.assertEqual(set(self.receivers.start.call_args.args[0]['agents']), {'entrant'})
         self.assertEqual(self.store.rows('SELECT name FROM nats_provisioning'), [{'name': 'worker'}])
 
+    def test_bad_claude_binding_and_credentials_leave_healthy_receivers_available(self):
+        raw = read_private(self.config)
+        for name in ('claude-mismatch', 'claude-missing-key', 'claude-healthy'):
+            session = str(uuid.uuid4())
+            credentials = self.root / (name + '.creds')
+            if name != 'claude-missing-key':
+                write_private(credentials, 'synthetic credential')
+            mailbox = Store(self.root / name, create=True)
+            try:
+                actual = str(uuid.uuid4()) if name == 'claude-mismatch' else session
+                with mailbox.transaction() as db:
+                    db.execute('INSERT INTO agents VALUES (?,?)', (name, actual))
+            finally:
+                mailbox.close()
+            raw['agents'][name] = {'cli': 'claude', 'session': session,
+                                   'credentials': str(credentials), 'mailbox_home': str(mailbox.home),
+                                   'claude_config': str(self.profile)}
+        credentials = self.root / 'codex-healthy.creds'
+        write_private(credentials, 'synthetic credential')
+        raw['agents']['codex-healthy'] = {'session': self.thread, 'credentials': str(credentials)}
+        self.connector.agents['codex-healthy'] = self.thread
+        write_private(self.config, encode(raw))
+
+        with (patch.dict(os.environ, {'CSL_NATS_MACHINE_CONFIG': ''}),
+              patch.dict(sys.modules, {'nats': SimpleNamespace()}),
+              self.assertLogs('csl_nats', level='WARNING') as warnings):
+            start(self.connector, self.config)
+        self.assertEqual(set(self.connector.nats_receivers.running), {'claude-healthy', 'codex-healthy'})
+        self.assertEqual(self.connector.spawn.call_count, 2)
+        self.assertIn('claude-missing-key', warnings.output[0])
+        self.assertIn('claude-mismatch', warnings.output[1])
+        self.assertEqual(read_private(self.config), raw)
+
     def test_machine_stop_cancels_pending_progress_without_stopping_siblings(self):
         self.connector.stop = Event()
         stop, ready = Event(), Event()
@@ -124,6 +340,7 @@ class MachineTests(unittest.TestCase):
         inbox = ClaudeInbox(self.store, 'vi', 'worker', self.thread)
 
         async def fetch(*args, **kwargs):
+            self.assertTrue(ready.is_set())
             stop.set()
             return []
 
@@ -133,11 +350,13 @@ class MachineTests(unittest.TestCase):
         settings = {'tenant': 'vi', 'agents': {'worker': {'credentials': Path('/fixture/creds')}}}
         with (patch.dict(sys.modules, {'nats.errors': SimpleNamespace(Error=ConnectionError, TimeoutError=TimeoutError)}),
               patch.object(Client, 'connect_active', AsyncMock(return_value=client)),
-              patch('csl_nats_renewal.renew_if_due', AsyncMock(return_value=False))):
+              patch('csl_nats_renewal.renew_if_due', AsyncMock(return_value=False)),
+              patch('csl_nats_hierarchy.HierarchySubscription.start', AsyncMock()),
+              patch('csl_nats_hierarchy.HierarchySubscription.refresh', AsyncMock())):
             asyncio.run(asyncio.wait_for(
                 receive_loop(self.connector, settings, 'worker', self.thread, self.config, inbox,
                              stop=stop, ready=ready), timeout=1))
-        self.assertTrue(ready.is_set())
+        self.assertFalse(ready.is_set())
         self.assertFalse(self.connector.stop.is_set())
         connection.close.assert_awaited_once()
 

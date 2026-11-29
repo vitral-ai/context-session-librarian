@@ -13,12 +13,13 @@ import sys
 import tempfile
 from threading import Timer
 
-from csl_bridge_store import BridgeError, identifier, private_directory
+from csl_bridge_store import BridgeError, decode, encode, identifier, private_directory
 
 # Allow ZIP framing in addition to the transfer format's 4 GiB content limit.
 MAX_PACKAGE = 4 * 1024**3 + 16 * 1024**2
 CHUNK = 1024**2
 SSH_TIMEOUT = 900
+MAX_ENDPOINT_FRAME = 16384
 HEADER = re.compile(rb"([1-9][0-9]{0,9}) ([0-9a-f]{64})\n")
 
 
@@ -146,17 +147,41 @@ def pull_package(alias, remote_helper, operation, root):
         return receive_package(ssh.stdout, destination, confirm=lambda: require_success(ssh))
 
 
+def call_endpoint(alias, remote_helper, operation, request):
+    body = encode(request).encode('utf-8')
+    if len(body) > MAX_ENDPOINT_FRAME:
+        raise BridgeError('Move endpoint request is too large')
+    command = ssh_command(alias, remote_helper, 'endpoint', operation)
+    with ssh_process(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as remote:
+        remote.stdin.write(body)
+        remote.stdin.close()
+        reply = remote.stdout.read(MAX_ENDPOINT_FRAME + 1)
+        if not reply or len(reply) > MAX_ENDPOINT_FRAME:
+            raise BridgeError('Invalid move endpoint response')
+        require_success(remote)
+        result = decode(reply)
+        if not isinstance(result, dict):
+            raise BridgeError('Invalid move endpoint response')
+        return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path.home() / ".local/state/csl/move-packages")
-    parser.add_argument("action", choices=("send", "receive"))
+    parser.add_argument("action", choices=("send", "receive", "endpoint"))
     parser.add_argument("operation")
     args = parser.parse_args()
     try:
         if args.action == "send":
             stream_package(package_path(args.root, "outgoing", args.operation), sys.stdout.buffer)
-        else:
+        elif args.action == "receive":
             receive_package(sys.stdin.buffer, package_path(args.root, "incoming", args.operation))
+        else:
+            from csl_move_host import endpoint
+            body = sys.stdin.buffer.read(MAX_ENDPOINT_FRAME + 1)
+            if not body or len(body) > MAX_ENDPOINT_FRAME:
+                raise BridgeError('Invalid move endpoint request')
+            sys.stdout.write(encode(endpoint(args.root, args.operation, decode(body))))
     except (BridgeError, OSError, subprocess.SubprocessError) as error:
         parser.exit(1, f"Move package transfer failed: {error}\n")
 

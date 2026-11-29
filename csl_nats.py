@@ -89,7 +89,7 @@ def private_file(path):
     return path
 
 
-def config(path, *, load_agents=True, excluded_agents=()):
+def config(path, *, load_agents=True, excluded_agents=(), quarantine=False):
     try:
         settings = json.loads(private_file(path).read_text(encoding='utf-8'))
         if set(settings) != {'tenant', 'servers', 'cafile', 'connector_home', 'agents'}:
@@ -103,24 +103,41 @@ def config(path, *, load_agents=True, excluded_agents=()):
                     url.query or url.fragment or (url.scheme == 'tls' and url.path not in ('', '/'))):
                 raise ValueError
         settings['connector_home'] = Path(settings['connector_home']).expanduser().absolute()
-        settings['agents'] = {agent: endpoint for agent, endpoint in settings['agents'].items()
-                              if load_agents and agent not in excluded_agents}
-        for agent, endpoint in settings['agents'].items():
-            agent_name(agent, registration=True)
-            fields = {'credentials', 'session'}
-            if endpoint.get('cli', 'codex') == 'claude':
-                fields |= {'cli', 'mailbox_home', 'claude_config'}
-                for key in ('mailbox_home', 'claude_config'):
-                    endpoint[key] = Path(endpoint[key]).expanduser().absolute()
-            elif endpoint.get('cli') == 'codex':
-                fields.add('cli')
-            if set(endpoint) != fields:
-                raise ValueError
-            identifier(endpoint['session'])
-            endpoint['credentials'] = private_file(endpoint['credentials'])
+        agents = settings['agents']
+        settings['agents'] = {}
+        if not isinstance(agents, dict):
+            raise ValueError
+        if load_agents:
+            for agent, endpoint in agents.items():
+                if agent in excluded_agents:
+                    continue
+                try:
+                    validate_endpoint(agent, endpoint)
+                except (BridgeError, OSError, AttributeError, KeyError, ValueError, TypeError) as error:
+                    if not quarantine:
+                        raise
+                    LOG.warning('Quarantined invalid NATS receiver configuration for %r (%s)',
+                                agent, type(error).__name__)
+                    continue
+                settings['agents'][agent] = endpoint
         return settings
     except (AttributeError, KeyError, ValueError, TypeError) as error:
         raise BridgeError('Invalid NATS adapter configuration') from error
+
+
+def validate_endpoint(agent, endpoint):
+    agent_name(agent, registration=True)
+    fields = {'credentials', 'session'}
+    if endpoint.get('cli', 'codex') == 'claude':
+        fields |= {'cli', 'mailbox_home', 'claude_config'}
+        for key in ('mailbox_home', 'claude_config'):
+            endpoint[key] = Path(endpoint[key]).expanduser().absolute()
+    elif endpoint.get('cli') == 'codex':
+        fields.add('cli')
+    if set(endpoint) != fields:
+        raise ValueError
+    identifier(endpoint['session'])
+    endpoint['credentials'] = private_file(endpoint['credentials'])
 
 
 def body_text(value):
@@ -219,6 +236,8 @@ class ClaudeInbox:
             if 'wake_sent' not in columns:
                 db.execute('ALTER TABLE nats_claude_inbox ADD COLUMN wake_sent INTEGER NOT NULL DEFAULT 0')
                 db.execute('UPDATE nats_claude_inbox SET wake_sent=1 WHERE woke!=0')
+            if 'move_unshown' not in columns:
+                db.execute('ALTER TABLE nats_claude_inbox ADD COLUMN move_unshown INTEGER NOT NULL DEFAULT 0')
             db.execute('''CREATE TABLE IF NOT EXISTS nats_claude_turns (
                 tenant TEXT NOT NULL, agent TEXT NOT NULL, session TEXT NOT NULL,
                 running INTEGER NOT NULL DEFAULT 0, wake_pending INTEGER NOT NULL DEFAULT 0,
@@ -232,9 +251,11 @@ class ClaudeInbox:
                 db.execute('ALTER TABLE nats_claude_turns ADD COLUMN wake_boot TEXT')
                 db.execute('''UPDATE nats_claude_turns SET wake_sent_at=?,wake_boot=?
                     WHERE wake_pending=1''', (now, boot))
+            if 'move_operation' not in columns:
+                db.execute('ALTER TABLE nats_claude_turns ADD COLUMN move_operation TEXT')
             db.execute('''INSERT OR IGNORE INTO nats_claude_turns(tenant,agent,session,wake_pending,wake_sent_at,wake_boot)
                 VALUES (?,?,?,EXISTS(SELECT 1 FROM nats_claude_inbox
-                    WHERE tenant=? AND agent=? AND session=? AND surfaced=0 AND woke!=0),?,?)''',
+                    WHERE tenant=? AND agent=? AND session=? AND surfaced=0 AND body!='' AND woke!=0),?,?)''',
                        (*self.route, *self.route, now, boot))
             db.execute('''CREATE TABLE IF NOT EXISTS nats_claude_digests (
                 tenant TEXT NOT NULL, agent TEXT NOT NULL, session TEXT NOT NULL,
@@ -246,16 +267,40 @@ class ClaudeInbox:
         if not row or row['thread'] != self.route[2]:
             raise BridgeError('NATS Claude inbox does not match the registered session')
 
+    def move_guard(self, operation, *, pause):
+        with self.store.transaction() as db:
+            self.require_session(db)
+            if pause:
+                return db.execute('''UPDATE nats_claude_turns SET move_operation=?
+                    WHERE tenant=? AND agent=? AND session=? AND running=0 AND wake_pending=0
+                    AND (move_operation IS NULL OR move_operation=?)''',
+                                  (operation, *self.route, operation)).rowcount == 1
+            db.execute('''UPDATE nats_claude_turns SET move_operation=NULL
+                WHERE tenant=? AND agent=? AND session=? AND move_operation=?''', (*self.route, operation))
+            return True
+
+    def retire(self, envelope):
+        with self.store.transaction() as db:
+            self.require_session(db)
+            # An empty body on an unsurfaced row is an abandoned witness. Keep
+            # its ID and fingerprint, and leave already surfaced history intact.
+            db.execute('''UPDATE nats_claude_inbox SET body='',woke=0,wake_sent=0
+                WHERE tenant=? AND agent=? AND session=? AND id=? AND surfaced=0
+                AND fingerprint IN (?,?)''',
+                       (*self.route, envelope['id'], delivery_fingerprint(envelope), raw_fingerprint(envelope)))
+
     def stage(self, envelope, fingerprint, *, config_path):
         with self.store.transaction() as db:
             self.require_session(db)
-            row = db.execute('''SELECT session,fingerprint,surfaced FROM nats_claude_inbox
+            row = db.execute('''SELECT session,fingerprint,surfaced,body FROM nats_claude_inbox
                 WHERE tenant=? AND agent=? AND id=?''', (*self.route[:2], envelope['id'])).fetchone()
+            is_digest = envelope['kind'] == 'digest'
             if row:
                 if row['session'] != self.route[2] or row['fingerprint'] not in (delivery_fingerprint(envelope), raw_fingerprint(envelope)):
                     raise BridgeError('NATS Claude inbox ID collision')
+                if not is_digest:
+                    self.verify_unshown(db, row, envelope, config_path)
                 return self.route[2] if row['surfaced'] else None
-            is_digest = envelope['kind'] == 'digest'
             digest = db.execute('''SELECT session,fingerprint FROM nats_claude_digests
                 WHERE tenant=? AND agent=? AND id=?''', (*self.route[:2], envelope['id'])).fetchone()
             if digest and (not is_digest or (digest['session'], digest['fingerprint']) != (self.route[2], fingerprint)):
@@ -266,33 +311,42 @@ class ClaudeInbox:
             for item in envelope['items'] if is_digest else [envelope]:
                 member_id = item['id']
                 member_fingerprint = delivery_fingerprint(item)
-                prior = db.execute('''SELECT session,fingerprint,surfaced FROM nats_claude_inbox
+                prior = db.execute('''SELECT session,fingerprint,surfaced,body FROM nats_claude_inbox
                     WHERE tenant=? AND agent=? AND id=?''', (*self.route[:2], member_id)).fetchone()
                 if prior:
                     if prior['session'] != self.route[2] or prior['fingerprint'] not in (member_fingerprint, raw_fingerprint(item)):
                         raise BridgeError('NATS Claude inbox member ID collision')
+                    self.verify_unshown(db, prior, item, config_path)
                     surfaced = surfaced and bool(prior['surfaced'])
                     continue
                 if db.execute('SELECT 1 FROM nats_claude_digests WHERE tenant=? AND agent=? AND id=?',
                               (*self.route[:2], member_id)).fetchone():
                     raise BridgeError('NATS Claude digest ID collision')
                 part = message_text(item, config_path)
-                db.execute('INSERT INTO nats_claude_inbox (tenant,agent,session,id,fingerprint,body) VALUES (?,?,?,?,?,?)',
+                db.execute('''INSERT INTO nats_claude_inbox
+                    (tenant,agent,session,id,fingerprint,body,move_unshown) VALUES (?,?,?,?,?,?,1)''',
                            (*self.route, member_id, member_fingerprint, encode([part])))
                 surfaced = False
             return self.route[2] if surfaced else None
+
+    def verify_unshown(self, db, row, item, config_path):
+        # Replayed exact broker envelopes can establish provenance for older
+        # per-message rows; matching rendered headers alone cannot.
+        if not row['surfaced'] and row['body'] == encode([message_text(item, config_path)]):
+            db.execute('''UPDATE nats_claude_inbox SET move_unshown=1
+                WHERE tenant=? AND agent=? AND session=? AND id=?''', (*self.route, item['id']))
 
     def wake_waiting(self, claude_config):
         from csl_bridge_claude_notify import wake, wake_incarnation
         with self.store.transaction() as db:
             self.require_session(db)
-            turn = db.execute('''SELECT running,wake_pending,wake_incarnation,wake_sent_at,wake_boot
+            turn = db.execute('''SELECT running,wake_pending,wake_incarnation,wake_sent_at,wake_boot,move_operation
                 FROM nats_claude_turns
                 WHERE tenant=? AND agent=? AND session=?''', self.route).fetchone()
-            if turn['running']:
+            if turn['running'] or turn['move_operation']:
                 return
             waiting = db.execute('''SELECT 1 FROM nats_claude_inbox
-                WHERE tenant=? AND agent=? AND session=? AND surfaced=0 LIMIT 1''', self.route).fetchone()
+                WHERE tenant=? AND agent=? AND session=? AND surfaced=0 AND body!='' LIMIT 1''', self.route).fetchone()
             boot, now = claude_wake_clock()
             fresh = (turn['wake_pending'] and turn['wake_boot'] == boot
                      and 0 <= now - turn['wake_sent_at'] < CLAUDE_WAKE_TIMEOUT)
@@ -309,7 +363,7 @@ class ClaudeInbox:
             # while idle and while there is still unsurfaced mail.
             incarnation = wake(self.route[2], claude_config)
             db.execute('''UPDATE nats_claude_inbox SET wake_sent=1
-                WHERE tenant=? AND agent=? AND session=? AND surfaced=0''', self.route)
+                WHERE tenant=? AND agent=? AND session=? AND surfaced=0 AND body!='' ''', self.route)
             db.execute('''UPDATE nats_claude_turns SET wake_pending=1,wake_incarnation=?,wake_sent_at=?,wake_boot=?
                 WHERE tenant=? AND agent=? AND session=?''', (incarnation, now, boot, *self.route))
 
@@ -332,17 +386,27 @@ class ClaudeInbox:
                                (*self.route, encode([item['id'] for item in members])))
         return rows[0]['surfaced'] == len(members)
 
+    def reconcile_turn(self):
+        with self.store.transaction() as db:
+            self.require_session(db)
+            row = db.execute('''SELECT running FROM nats_claude_turns
+                WHERE tenant=? AND agent=? AND session=?''', self.route).fetchone()
+            csl_nats_turns.observe(db, self.route, 'running' if row['running'] else 'idle', snapshot=True)
+
     def surface(self, render, emit, limit, *, event=None, wake_prompt=False, session_reopened=False):
         if event == 'UserPromptSubmit':
             with self.store.transaction() as db:
                 self.require_session(db)
                 db.execute('''UPDATE nats_claude_turns SET running=1
                     WHERE tenant=? AND agent=? AND session=?''', self.route)
-                csl_nats_turns.record(db, self.route, 'running')
+                csl_nats_turns.observe(db, self.route, 'running')
         with self.store.transaction() as db:
             self.require_session(db)
             rows = db.execute('''SELECT seq,body FROM nats_claude_inbox
-                WHERE tenant=? AND agent=? AND session=? AND surfaced=0 ORDER BY seq LIMIT ?''',
+                WHERE tenant=? AND agent=? AND session=? AND surfaced=0 AND body!=''
+                AND NOT EXISTS(SELECT 1 FROM nats_claude_turns
+                    WHERE (tenant,agent,session)=(nats_claude_inbox.tenant,nats_claude_inbox.agent,nats_claude_inbox.session)
+                    AND move_operation IS NOT NULL) ORDER BY seq LIMIT ?''',
                               (*self.route, limit)).fetchall()
             updates, parts, output = [], [], None
             for row in rows:
@@ -364,7 +428,8 @@ class ClaudeInbox:
                     break
             if output is not None:
                 emit(output)
-                db.executemany('UPDATE nats_claude_inbox SET surfaced=?,body=?,woke=0 WHERE seq=?', updates)
+                db.executemany('UPDATE nats_claude_inbox SET surfaced=?,body=?,woke=0,move_unshown=0 WHERE seq=?',
+                               updates)
             if event == 'UserPromptSubmit' and wake_prompt:
                 seen_wake = db.execute('''UPDATE nats_claude_turns SET wake_pending=0
                     WHERE tenant=? AND agent=? AND session=? AND wake_pending=1''', self.route).rowcount
@@ -381,8 +446,8 @@ class ClaudeInbox:
             if session_reopened or (event == 'Stop' and output is None):
                 transitioned = db.execute('''UPDATE nats_claude_turns SET running=0
                     WHERE tenant=? AND agent=? AND session=? AND running=1''', self.route).rowcount
-                if event == 'Stop' and transitioned:
-                    csl_nats_turns.record(db, self.route, 'idle')
+                if transitioned:
+                    csl_nats_turns.observe(db, self.route, 'idle')
             return output is not None
 
 
@@ -397,7 +462,7 @@ class Client:
         self.sign = sign
 
     @classmethod
-    async def connect(cls, settings, agent, *, server=None):
+    async def connect(cls, settings, agent, *, server=None, inbox_prefix=None):
         try:
             import nats
         except ImportError:
@@ -406,7 +471,7 @@ class Client:
         if endpoint is None:
             raise BridgeError('Sender is not configured for NATS')
         tls = ssl.create_default_context(cafile=str(Path(settings['cafile']).expanduser()))
-        inbox = f"_INBOX.csl.{settings['tenant']}.{agent}"
+        inbox = inbox_prefix or f"_INBOX.csl.{settings['tenant']}.{agent}"
         from csl_nats_renewal import credential_callbacks
         credential, sign = credential_callbacks(endpoint['credentials'])
         connection = await nats.connect(
@@ -446,6 +511,10 @@ class Client:
         message = await self.connection.request(
             f'{self.root}.{operation}.{self.agent}', encode(body).encode('utf-8'), headers=headers, timeout=timeout,
         )
+        if operation == 'ctl.hierarchy':
+            from csl_nats_hierarchy import MAX_FRAME
+            if len(message.data) > MAX_FRAME:
+                raise BridgeError('Hierarchy response exceeds 64 KiB')
         result = json.loads(message.data)
         if operation == 'ctl.latest' and isinstance(result, list):
             return result
@@ -568,6 +637,28 @@ class Ledger:
             WHERE tenant=? AND agent=? AND thread=? AND ack_state IN ('ack_intent','broker_acked')
             AND (ack_broker=? OR (ack_state='broker_acked' AND check_step IS NOT NULL))
             ORDER BY delivered_at LIMIT 32''', (*self.key, self.thread, broker))
+
+
+def drained(ledger, claude, *, carry_unsurfaced=False):
+    rows = ledger.store.rows('''SELECT id,ack_state FROM nats_delivered
+        WHERE tenant=? AND agent=? AND thread=?''', (*ledger.key, ledger.thread))
+    if any(row['ack_state'] != 'acked' for row in rows):
+        return False
+    acked = {row['id'] for row in rows}
+    if claude is None:
+        native = ledger.store.rows('''SELECT o.id FROM operations o
+            JOIN event_native_ids n ON n.id=o.id AND n.purpose='operation' AND n.binding=o.hash
+            WHERE n.thread=? AND o.peer=?''', (ledger.thread, NATIVE_PEER))
+        return all(row['id'] in acked for row in native)
+    members = ledger.store.rows('''SELECT member_id FROM nats_digest_members m JOIN nats_delivered d
+        ON (m.tenant,m.agent,m.digest_id)=(d.tenant,d.agent,d.id)
+        WHERE d.tenant=? AND d.agent=? AND d.thread=?''', (*ledger.key, ledger.thread))
+    mailbox = claude.store.rows('''SELECT id,move_unshown FROM nats_claude_inbox
+        WHERE tenant=? AND agent=? AND session=? AND (surfaced!=0 OR body!='')
+        UNION SELECT id,0 FROM nats_claude_digests WHERE tenant=? AND agent=? AND session=? AND ?=0''',
+                               (*claude.route, *claude.route, carry_unsurfaced))
+    acked.update(row['member_id'] for row in members)
+    return all(row['id'] in acked or (carry_unsurfaced and row['move_unshown']) for row in mailbox)
 
 
 def ci_completion_fingerprint(source, target, body):
@@ -787,8 +878,25 @@ async def report_woken(client, ids):
             return
 
 
+async def abandoned_enrollment_witness(client, message_id):
+    try:
+        result = await client.request('ctl.enrollment_witness', {'id': message_id}, timeout=2)
+    except ControlRejected as error:
+        if error.code == 'not_found' and str(error) == 'unknown control operation':
+            return False
+        raise
+    if result.get('id') != message_id or result.get('state') not in ('active', 'abandoned'):
+        raise BridgeError('Unexpected NATS enrollment witness status')
+    return result['state'] == 'abandoned'
+
+
+def is_enrollment_test(envelope):
+    return (envelope['kind'] == 'system' and envelope['from'] == 'csl-control'
+            and envelope['body'] == ENROLLMENT_TEST_BODY)
+
+
 async def receive_one(client, ledger, message, deliver, *, retry_delay=60, woken_ids=None,
-                      staged=False, hold=None, check_probe=None):
+                      staged=False, hold=None, retire=None, check_probe=None):
     if message.subject != f'{client.root}.agent.{client.agent}.inbox':
         raise BridgeError('Unexpected NATS inbox subject')
     subject = validate_ack_subject(message.reply, client.consumer)
@@ -798,10 +906,17 @@ async def receive_one(client, ledger, message, deliver, *, retry_delay=60, woken
         return await answer(client, ledger, message, envelope, subject, check_probe)
     members = delivery_members(envelope, client.agent, len(message.data))
     message_id = envelope['id']
-    enrollment_test = (envelope['kind'] == 'system' and envelope['from'] == 'csl-control'
-                       and envelope['body'] == ENROLLMENT_TEST_BODY)
+    enrollment_test = is_enrollment_test(envelope)
     fingerprint = delivery_fingerprint(envelope)
     row = ledger.get(message_id, fingerprint, raw_fingerprint(envelope), members)
+    if enrollment_test and (row is None or row['ack_state'] != 'acked'):
+        if await abandoned_enrollment_witness(client, message_id):
+            if retire:
+                retire(envelope)
+            await message.ack_sync(timeout=3)
+            if row is not None:
+                ledger.mark(message_id, 'acked', client.broker)
+            return True
     if row is None:
         old_members = ledger.legacy_member_turns(members or [message_id])
         staged_envelope = envelope
@@ -848,8 +963,9 @@ class HeldClaudeMessage:
 
 
 class ClaudePending:
-    def __init__(self, inbox):
+    def __init__(self, inbox, *, retire=None):
         self.inbox = inbox
+        self.retire = retire
         self.messages = {}
 
     async def hold(self, message, envelope, receipt_ids):
@@ -874,12 +990,23 @@ class ClaudePending:
             try:
                 if ledger.broker_confirmed(message_id, client.broker):
                     continue
-                while entry.delivery_receipts:
-                    await client.receipt(entry.delivery_receipts[0], 'delivered')
-                    entry.delivery_receipts.pop(0)
-                if self.inbox.surfaced(entry.envelope):
-                    await receive_one(client, ledger, entry.message, deliver, woken_ids=self.inbox.woken_ids,
-                                      staged=True, hold=self.hold)
+                surfaced = self.inbox.surfaced(entry.envelope)
+                if not surfaced and is_enrollment_test(entry.envelope) and await abandoned_enrollment_witness(
+                        client, message_id):
+                    if self.retire:
+                        self.retire(entry.envelope)
+                    await entry.message.ack_sync(timeout=3)
+                    self.messages.pop(message_id, None)
+                    continue
+                if not (surfaced and is_enrollment_test(entry.envelope)):
+                    while entry.delivery_receipts:
+                        await client.receipt(entry.delivery_receipts[0], 'delivered')
+                        entry.delivery_receipts.pop(0)
+                if surfaced:
+                    settled = await receive_one(client, ledger, entry.message, deliver, woken_ids=self.inbox.woken_ids,
+                                                staged=True, hold=self.hold, retire=self.retire)
+                    if settled:
+                        self.messages.pop(message_id, None)
                     continue
                 woken = [value for value in self.inbox.woken_ids(entry.envelope)
                          if value not in entry.reported_wakes]
@@ -894,11 +1021,14 @@ class ClaudePending:
                     self.messages.pop(message_id, None)
 
 
-async def receive_loop(connector, settings, agent, thread, config_path, claude=None, *, stop=None, ready=None):
+async def receive_loop(connector, settings, agent, thread, config_path, claude=None, *,
+                       stop=None, ready=None, drain=None):
     from functools import partial
     from nats.errors import Error, TimeoutError as NatsTimeout
     from csl_nats_renewal import renew_if_due
     from csl_nats_check import readiness
+
+    from csl_nats_hierarchy import Hierarchy, HierarchySubscription
 
     stop = stop or connector.stop
 
@@ -927,9 +1057,11 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
         try:
             client = await Client.connect_active(settings, agent)
             inbox = await client.pull()
+            hierarchy = HierarchySubscription(client, Hierarchy(
+                Path.home() / 'agent-notes' / 'AGENTS-HIERARCHY.md', settings['tenant']))
             if ready is not None:
                 ready.set()
-            pending = ClaudePending(claude) if claude else None
+            pending = ClaudePending(claude, retire=claude.retire) if claude else None
             if pending:
                 progress = asyncio.create_task(pending.refresh(errors))
             next_recovery = next_wake = 0
@@ -945,6 +1077,12 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
                     await recover_acks(client, ledger, errors)
                     await replay_outbox(client, ledger, errors)
                     try:
+                        if not hierarchy.subscribed:
+                            await hierarchy.start()
+                        await hierarchy.refresh(reconcile=True)
+                    except errors as error:
+                        LOG.debug('NATS hierarchy refresh deferred (%s)', type(error).__name__)
+                    try:
                         await csl_nats_turns.report(client, turn_store, turn_route)
                     except errors as error:
                         LOG.debug('NATS turn report for %s deferred (%s)', agent, type(error).__name__)
@@ -953,6 +1091,12 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
                 if pending:
                     await pending.settle(client, ledger, deliver, errors)
                     fetch_size = min(fetch_size, CLAUDE_PENDING_LIMIT - len(pending.messages))
+                if drain is not None and (request := drain.request) is not None:
+                    fetch_size = 0
+                    carry = claude is not None and drain.carry_claude
+                    if (not request.is_set() and (carry or pending is None or not pending.messages)
+                            and drained(ledger, claude, carry_unsurfaced=carry)):
+                        request.set()
                 if fetch_size:
                     try:
                         messages = await inbox.fetch(fetch_size, timeout=2)
@@ -967,7 +1111,7 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
                     try:
                         await receive_one(client, ledger, message, deliver, woken_ids=woken_ids,
                                           staged=claude is not None, hold=pending.hold if pending else None,
-                                          check_probe=check_probe)
+                                          retire=pending.retire if pending else None, check_probe=check_probe)
                     except errors as error:
                         LOG.warning('NATS inbox %s left unacknowledged (%s)', agent, type(error).__name__)
                 if claude and not stopping() and time.monotonic() >= next_wake:
@@ -979,6 +1123,8 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
         except errors as error:
             LOG.warning('NATS adapter %s will reconnect (%s)', agent, type(error).__name__)
         finally:
+            if ready is not None:
+                ready.clear()
             if progress:
                 progress.cancel()
                 await asyncio.gather(progress, return_exceptions=True)
@@ -991,7 +1137,7 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
 def start(connector, config_path):
     config_path = Path(config_path).expanduser().absolute()
     machine_config = os.environ.get('CSL_NATS_MACHINE_CONFIG')
-    settings = config(config_path, load_agents=not machine_config)
+    settings = config(config_path, load_agents=False)
     if connector.client_only or settings['connector_home'] != connector.store.home:
         raise BridgeError('NATS adapter requires the configured native Codex connector home')
     try:
@@ -1001,35 +1147,45 @@ def start(connector, config_path):
     from csl_nats_machine import Machine, Receivers, provision_loop
 
     receivers = Receivers(connector, config_path)
+    connector.nats_receivers = receivers
     machine = Machine(receivers, machine_config) if machine_config else None
-    if machine:
-        failed = machine.resume_pending()
-        settings = config(config_path, excluded_agents=failed)
+    failed = machine.resume_pending() if machine else ()
+    settings = config(config_path, excluded_agents=failed, quarantine=True)
+    healthy = {}
     for agent, endpoint in settings['agents'].items():
-        if endpoint.get('cli') == 'claude':
-            store = Store(endpoint['mailbox_home'])
-            try:
-                ClaudeInbox(store, settings['tenant'], agent, endpoint['session'])
-            finally:
-                store.close()
-        elif connector.agents.get(agent) != endpoint['session']:
-            raise BridgeError(f'NATS registration does not match the local thread for {agent}')
+        try:
+            if endpoint.get('cli') == 'claude':
+                store = Store(endpoint['mailbox_home'])
+                try:
+                    ClaudeInbox(store, settings['tenant'], agent, endpoint['session'])
+                finally:
+                    store.close()
+            elif connector.agents.get(agent) != endpoint['session']:
+                raise BridgeError('NATS registration does not match the local thread')
+        except (BridgeError, OSError, sqlite3.Error) as error:
+            LOG.warning('Quarantined NATS receiver %s after local binding validation (%s)',
+                        agent, type(error).__name__)
+            continue
+        healthy[agent] = endpoint
 
-    for agent, endpoint in settings['agents'].items():
+    settings['agents'] = healthy
+    for agent, endpoint in healthy.items():
         receivers.start(settings, agent, endpoint)
     if machine:
         connector.spawn(lambda: asyncio.run(provision_loop(machine, settings)))
 
 
-def run_receiver(connector, settings, name, endpoint, config_path, stop, ready):
+def run_receiver(connector, settings, name, endpoint, config_path, stop, ready, drain):
     thread = endpoint['session']
     if endpoint.get('cli') != 'claude':
-        asyncio.run(receive_loop(connector, settings, name, thread, config_path, stop=stop, ready=ready))
+        asyncio.run(receive_loop(connector, settings, name, thread, config_path, stop=stop, ready=ready, drain=drain))
         return
     store = Store(endpoint['mailbox_home'])
     try:
         inbox = ClaudeInbox(store, settings['tenant'], name, thread)
-        asyncio.run(receive_loop(connector, settings, name, thread, config_path, inbox, stop=stop, ready=ready))
+        inbox.reconcile_turn()
+        asyncio.run(receive_loop(connector, settings, name, thread, config_path, inbox,
+                                 stop=stop, ready=ready, drain=drain))
     finally:
         store.close()
 

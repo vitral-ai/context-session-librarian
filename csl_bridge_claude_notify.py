@@ -41,7 +41,7 @@ def start_ticks(pid):
     return Path('/proc', str(pid), 'stat').read_text().rsplit(')', 1)[1].split()[19]
 
 
-def endpoint(config, session):
+def endpoint(config, session, *, missing_ok=False):
     matches = []
     for path in (Path(config) / 'sessions').glob('*.json'):
         if not path.stem.isdecimal():
@@ -57,6 +57,8 @@ def endpoint(config, session):
             except FileNotFoundError:
                 continue
             matches.append(record)
+    if not matches and missing_ok:
+        return None
     if len(matches) != 1:
         raise BridgeError('Expected exactly one live native session')
     record = matches[0]
@@ -98,8 +100,11 @@ def send_native(connection, token, session, text):
         'priority': 'next', 'message': {'content': text}}) + '\n').encode())
 
 
-def wake_incarnation(session, config=None):
-    record, _, _ = endpoint(config or Path.home() / '.claude', session)
+def wake_incarnation(session, config=None, *, missing_ok=False):
+    current = endpoint(config or Path.home() / '.claude', session, missing_ok=missing_ok)
+    if current is None:
+        return None
+    record, _, _ = current
     return f"{record['pid']}:{record['procStart']}"
 
 

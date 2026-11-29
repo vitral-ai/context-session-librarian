@@ -167,7 +167,7 @@ func (s *Service) teamStatus(ctx context.Context, entries []messageEntry, groups
 		for _, worker := range team {
 			sent := lastSent[[2]string{worker.name, name}]
 			if sent.Envelope.ID != "" && !replied[[3]string{worker.name, name, sent.Envelope.ID}] {
-				last := teamMessage{sent.Envelope.ID, sent.AcceptedAt, teamPreview(sent.Envelope.Body)}
+				last := newTeamMessage(sent)
 				if err := s.notifyTeamWaiting(ctx, worker.name, name, worker.agent, last, now); err != nil {
 					return nil, err
 				}
@@ -277,7 +277,7 @@ func renderTeamStatus(coordinator string, workers []teamWorker, lastSent map[[2]
 	for _, worker := range workers {
 		name, agent := worker.name, worker.agent
 		sent := lastSent[[2]string{name, coordinator}].Envelope
-		unanswered := sent.ID != "" && !replied[[3]string{name, coordinator, sent.ID}]
+		unanswered := sent.ID != "" && teamNeedsAnswer(sent.Body) && !replied[[3]string{name, coordinator, sent.ID}]
 		eligibleIdle := agent.TurnState == "idle" && !agent.TurnRecorded.After(slot)
 		quote := teamQuote(sent.Body, sent.ID)
 		offlineAt := agent.AdapterSeen.Add(teamOfflineAfter)
