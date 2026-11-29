@@ -6,10 +6,45 @@ import subprocess
 import sys
 from pathlib import Path
 import stat
+from threading import Lock
 
 from csl_bridge_store import BridgeError, MAX_WIRE, decode, encode, name, private_directory, validate
 
 REMOTE_COMMAND = 'csl-bridge-receiver'
+
+
+class HelperProcesses:
+    """Own subprocesses created by this connector's peer exchanges."""
+
+    def __init__(self):
+        self.lock = Lock()
+        self.closed = False
+        self.running = set()
+
+    def run(self, argv, request):
+        with self.lock:
+            if self.closed:
+                raise BridgeError('Connector stopping; preserve the operation ID and reconcile')
+            process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                       stderr=subprocess.DEVNULL)
+            self.running.add(process)
+        try:
+            with process:
+                try:
+                    output, _ = process.communicate(request, timeout=25)
+                except BaseException:
+                    process.kill()
+                    raise
+            return subprocess.CompletedProcess(argv, process.returncode, output)
+        finally:
+            with self.lock:
+                self.running.discard(process)
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            for process in self.running:
+                process.kill()
 
 
 def local_call(home, request, timeout=25):
@@ -56,7 +91,7 @@ def ssh_argv(alias, config=None):
             '--', alias, REMOTE_COMMAND]
 
 
-def exchange(config, local_peer, request):
+def exchange(config, local_peer, request, *, helpers=None):
     validate(request)
     if config['transport'] == 'light':
         from csl_light import local
@@ -80,8 +115,12 @@ def exchange(config, local_peer, request):
     else:
         argv = ssh_argv(config['alias'], config.get('ssh_config'))
     try:
-        result = subprocess.run(argv, input=(encode(request) + '\n').encode(),
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=25, check=False)
+        wire = (encode(request) + '\n').encode()
+        if helpers is None:
+            result = subprocess.run(argv, input=wire, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, timeout=25, check=False)
+        else:
+            result = helpers.run(argv, wire)
     except (OSError, subprocess.TimeoutExpired):
         raise BridgeError('SSH outcome uncertain; reconcile receipt before retry') from None
     if (result.returncode and request['op'] != 'mail') or len(result.stdout) > MAX_WIRE:

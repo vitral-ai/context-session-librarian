@@ -314,7 +314,8 @@ class Mailbox:
                         check = {'version': 1, 'op': 'mail', 'message_version': 1, 'action': 'receipt',
                                  'id': str(uuid.uuid4()), 'source': request['source'], 'target': request['target'],
                                  'message_id': request['id'] if request['action'] == 'send' else request['message_id']}
-                        result = exchange(self.connector.peers[peer], self.connector.identity, check)
+                        result = exchange(self.connector.peers[peer], self.connector.identity, check,
+                                          helpers=self.connector.helpers)
                         if not isinstance(result, dict):
                             raise BridgeError('Invalid mail receipt')
                         if result.get('state') == 'not_found':
@@ -326,7 +327,8 @@ class Mailbox:
                                 result = None  # recipient explicitly confirms no acknowledgement
                     if result is None:
                         result = ({'state': 'expired', 'reason': 'message_expired_before_confirmed_delivery', 'message_id': request['id']}
-                                  if expired else exchange(self.connector.peers[peer], self.connector.identity, request))
+                                  if expired else exchange(self.connector.peers[peer], self.connector.identity, request,
+                                                           helpers=self.connector.helpers))
                     if not isinstance(result, dict) or result.get('state') not in ('persisted', 'acknowledged', 'rejected', 'undeliverable', 'expired', 'uncertain'):
                         raise BridgeError('Invalid mail receipt')
                     if result['state'] == 'persisted' and (result.get('message_id') != request['id'] or not result.get('persisted_at')):
