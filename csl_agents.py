@@ -402,7 +402,7 @@ def _execute(args):
     if args.hub_action == 'list':
         args.hub_action = 'status'
     nats_tool = ((args.hub_action == 'status' and hub_config is None and getattr(args, 'owner', None) is None)
-                 or args.hub_action in ('versions', 'close', 'complete', 'put', 'fetch', 'pairs', 'latest', 'watch'))
+                 or args.hub_action in ('versions', 'close', 'complete', 'put', 'fetch', 'pairs', 'latest', 'watch', 'check'))
     dual_tool = args.hub_action in ('history', 'allow', 'deny')
     if nats_tool or dual_tool or args.hub_action == 'status':
         if args.nats_config is not None and hub_config is not None:
@@ -542,6 +542,11 @@ def add_commands(subparsers, _):
     latest = sub.add_parser('latest', help='Show the latest message for one or all counterparts.')
     add_options(latest)
     latest.add_argument('name', nargs='?', help='Show only this counterpart.')
+    check = sub.add_parser('check', help='Check agent delivery without starting a model turn.')
+    add_options(check)
+    selection = check.add_mutually_exclusive_group()
+    selection.add_argument('--machine')
+    selection.add_argument('--agent')
     watch = sub.add_parser('watch', help='Create, list or cancel one-shot promise reminders.')
     add_options(watch)
     mode = watch.add_mutually_exclusive_group(required=True)

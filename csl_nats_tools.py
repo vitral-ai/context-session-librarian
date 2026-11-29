@@ -245,6 +245,9 @@ def command(args):
     watch = watch_request(args) if args.hub_action == 'watch' else None
 
     async def operation(client):
+        if args.hub_action == 'check':
+            from csl_nats_check import check
+            return await check(client, agent=args.agent, machine=args.machine)
         if args.hub_action == 'history':
             return await history(client, partner=args.partner, message_id=args.message_id, last=args.last,
                                  since=args.since)
@@ -281,6 +284,8 @@ def command(args):
             print(line)
     else:
         print(encode(result))
+        if args.hub_action == 'check' and any(row['state'] != 'replied' for row in result['agents']):
+            raise BridgeError('One or more delivery checks did not reach replied')
 
 
 def add_options(parser):

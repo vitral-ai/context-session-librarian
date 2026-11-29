@@ -773,11 +773,14 @@ async def report_woken(client, ids):
 
 
 async def receive_one(client, ledger, message, deliver, *, retry_delay=60, woken_ids=None,
-                      staged=False, hold=None):
+                      staged=False, hold=None, check_probe=None):
     if message.subject != f'{client.root}.agent.{client.agent}.inbox':
         raise BridgeError('Unexpected NATS inbox subject')
     subject = validate_ack_subject(message.reply, client.consumer)
     envelope = json.loads(message.data)
+    if isinstance(envelope, dict) and envelope.get('kind') == 'check' and check_probe is not None:
+        from csl_nats_check import answer
+        return await answer(client, message, envelope, check_probe)
     members = delivery_members(envelope, client.agent, len(message.data))
     message_id = envelope['id']
     enrollment_test = (envelope['kind'] == 'system' and envelope['from'] == 'csl-control'
@@ -880,6 +883,7 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
     from functools import partial
     from nats.errors import Error, TimeoutError as NatsTimeout
     from csl_nats_renewal import renew_if_due
+    from csl_nats_check import readiness
 
     stop = stop or connector.stop
 
@@ -893,7 +897,9 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
     deliver = partial(delivery, config_path=config_path)
     woken_ids = claude.woken_ids if claude else partial(codex_woken_ids, connector.store, thread)
     batch_size = 16 if claude else 1
-    credentials = settings['agents'][agent]['credentials']
+    endpoint = settings['agents'][agent]
+    credentials = endpoint['credentials']
+    check_probe = partial(readiness, connector, agent, endpoint)
     next_renewal = 0
     prepare_outbox(connector.store)
     while not stopping():
@@ -937,7 +943,8 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
                         break
                     try:
                         await receive_one(client, ledger, message, deliver, woken_ids=woken_ids,
-                                          staged=claude is not None, hold=pending.hold if pending else None)
+                                          staged=claude is not None, hold=pending.hold if pending else None,
+                                          check_probe=check_probe)
                     except errors as error:
                         LOG.warning('NATS inbox %s left unacknowledged (%s)', agent, type(error).__name__)
                 if claude and not stopping() and time.monotonic() >= next_wake:
