@@ -646,10 +646,19 @@ def drained(ledger, claude, *, carry_unsurfaced=False):
         return False
     acked = {row['id'] for row in rows}
     if claude is None:
-        native = ledger.store.rows('''SELECT o.id FROM operations o
+        native = ledger.store.rows('''SELECT o.id,o.state,o.result FROM operations o
             JOIN event_native_ids n ON n.id=o.id AND n.purpose='operation' AND n.binding=o.hash
             WHERE n.thread=? AND o.peer=?''', (ledger.thread, NATIVE_PEER))
-        return all(row['id'] in acked for row in native)
+        for row in native:
+            if row['id'] in acked:
+                continue
+            result = {'state': 'pending', 'request_id': row['id'],
+                      'reason': 'agent_not_loaded', 'activated': False}
+            # Store.reserve pins the ID before the first native invocation.
+            # An unloaded result proves no native delivery needs draining.
+            if row['state'] != 'pending' or row['result'] != encode(result):
+                return False
+        return True
     members = ledger.store.rows('''SELECT member_id FROM nats_digest_members m JOIN nats_delivered d
         ON (m.tenant,m.agent,m.digest_id)=(d.tenant,d.agent,d.id)
         WHERE d.tenant=? AND d.agent=? AND d.thread=?''', (*ledger.key, ledger.thread))
