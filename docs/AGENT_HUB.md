@@ -323,8 +323,9 @@ and authentication. The Azure metrics are `AgentLastSeenAgeMinutes` (dimension
 Age uses broker-observed receiver activity for active roster members. Configure
 `--machine-telemetry-placement=agent=machine` for a verified binding whose
 actual host differs from its registry label. Remove the override when the label
-matches. The last observation is persisted so a control restart preserves the
-age. A leased machine's age is omitted. On a failed collection, the batch
+matches. The last observation is persisted and age advances with boot elapsed
+time during wall-clock rollback. A new boot cannot reduce the recorded age.
+A leased machine's age is omitted. On a failed collection, the batch
 contains a heartbeat and an empty machine list. Treat omitted ages as missing
 data and require actual receiver activity for owner recovery. The publisher is
 disabled by default and does not send CSL messages.

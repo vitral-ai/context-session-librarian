@@ -29,11 +29,12 @@ func TestMachineAges(t *testing.T) {
 	}
 	now := time.Now().UTC().Truncate(time.Second)
 	elapsed := time.Hour
+	boot := "fixture-boot"
 	service := &Service{
 		state: state, stream: stream,
 		config:     Config{Tenant: "vi", Logger: slog.Default(), TelemetryPlacement: map[string]string{"moved": "threadripper"}},
 		clock:      func() time.Time { return now },
-		leaseClock: func() (leaseStamp, error) { return leaseStamp{"fixture-boot", elapsed}, nil },
+		leaseClock: func() (leaseStamp, error) { return leaseStamp{boot, elapsed}, nil },
 	}
 	advance := func(duration time.Duration) {
 		now = now.Add(duration)
@@ -95,8 +96,21 @@ func TestMachineAges(t *testing.T) {
 	restarted := &Service{state: state, stream: stream, config: service.config,
 		clock: service.clock, leaseClock: service.leaseClock}
 	check(restarted, MachineAge{"laptop", 7}, MachineAge{"threadripper", 5})
+	now = now.Add(-8 * time.Minute)
+	elapsed += time.Minute
+	afterRollback := &Service{state: state, stream: stream, config: service.config,
+		clock: service.clock, leaseClock: service.leaseClock}
+	check(afterRollback, MachineAge{"laptop", 8}, MachineAge{"threadripper", 6})
 	recovery := pull("moved")
-	check(restarted, MachineAge{"laptop", 7}, MachineAge{"threadripper", 0})
+	check(afterRollback, MachineAge{"laptop", 8}, MachineAge{"threadripper", 0})
 	for range recovery.Messages() {
 	}
+	lease, err = afterRollback.drainLease(ctx, adminRequest{Machine: "threadripper", Mode: "status"}, "owner")
+	if err != nil || lease.State != "expired" {
+		t.Fatalf("drain status: %#v, %v", lease, err)
+	}
+	boot, elapsed = "new-boot", 0
+	check(afterRollback, MachineAge{"laptop", 8}, MachineAge{"threadripper", 0})
+	elapsed = time.Minute
+	check(afterRollback, MachineAge{"laptop", 9}, MachineAge{"threadripper", 1})
 }

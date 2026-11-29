@@ -17,6 +17,18 @@ type MachineAge struct {
 	AgeMinutes float64 `json:"age_minutes"`
 }
 
+type machineSeenState struct {
+	Seen       map[string]time.Time `json:"seen"`
+	ObservedAt time.Time            `json:"observed_at"`
+	WallAt     time.Time            `json:"wall_at"`
+	Clock      leaseStamp           `json:"clock"`
+}
+
+type receiverActivity struct {
+	waiting bool
+	last    time.Time
+}
+
 // MachineAges measures receiver activity, independent of ordinary sender
 // traffic and the worker status synthesized for coordinator digests.
 func (s *Service) MachineAges(ctx context.Context, now time.Time) ([]MachineAge, error) {
@@ -47,7 +59,7 @@ func (s *Service) MachineAges(ctx context.Context, now time.Time) ([]MachineAge,
 		return nil, err
 	}
 
-	current := make(map[string]time.Time)
+	current := make(map[string]receiverActivity)
 	consumers := s.stream.ListConsumers(ctx)
 	for info := range consumers.Info() {
 		name := strings.TrimPrefix(info.Name, "agent-")
@@ -56,15 +68,14 @@ func (s *Service) MachineAges(ctx context.Context, now time.Time) ([]MachineAge,
 			info.Config.FilterSubject != s.subject("agent."+name+".inbox") {
 			continue
 		}
-		if info.NumWaiting > 0 {
-			current[machine] = now
-			continue
-		}
+		observation := current[machine]
+		observation.waiting = observation.waiting || info.NumWaiting > 0
 		for _, last := range []*time.Time{info.Delivered.Last, info.AckFloor.Last} {
-			if last != nil {
-				current[machine] = later(current[machine], *last)
+			if last != nil && !last.After(now) {
+				observation.last = later(observation.last, *last)
 			}
 		}
+		current[machine] = observation
 	}
 	if err := consumers.Err(); err != nil {
 		return nil, err
@@ -85,31 +96,46 @@ func (s *Service) MachineAges(ctx context.Context, now time.Time) ([]MachineAge,
 		}
 		drainAt = observation.at
 	}
-	seen, revision, err := readState[map[string]time.Time](ctx, s.state, machineSeenKey)
+	state, revision, err := readState[machineSeenState](ctx, s.state, machineSeenKey)
 	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
 		return nil, err
 	}
-	if seen == nil {
-		seen = make(map[string]time.Time)
+	if state.Seen == nil {
+		state.Seen = make(map[string]time.Time)
 	}
-	var changed bool
+	stamp, err := s.leaseStamp()
+	if err != nil {
+		return nil, err
+	}
+	// Advance through wall corrections on the same boot. Across boots, keep
+	// the durable floor and start counting elapsed time from the new sample.
+	at := later(now, state.ObservedAt)
+	if stamp.Epoch == state.Clock.Epoch && stamp.Elapsed >= state.Clock.Elapsed {
+		at = state.ObservedAt.Add(stamp.Elapsed - state.Clock.Elapsed)
+	}
 	ages := make([]MachineAge, 0, 2)
 	for _, machine := range []string{"laptop", "threadripper"} {
-		next := later(seen[machine], current[machine])
+		next := state.Seen[machine]
+		activity := current[machine]
+		switch {
+		case activity.waiting:
+			next = at
+		case activity.last.After(state.WallAt):
+			// A historical broker timestamp at or behind our last wall
+			// observation cannot clear an age after a clock correction.
+			next = later(next, at.Add(-now.Sub(activity.last)))
+		}
 		if next.IsZero() {
-			next = now
+			next = at
 		}
-		if !next.Equal(seen[machine]) {
-			seen[machine], changed = next, true
-		}
+		state.Seen[machine] = next
 		if !drains.Machines[machine].active(drainAt) {
-			ages = append(ages, MachineAge{machine, max(0, now.Sub(next).Minutes())})
+			ages = append(ages, MachineAge{machine, at.Sub(next).Minutes()})
 		}
 	}
-	if changed {
-		if err := writeState(ctx, s.state, machineSeenKey, seen, revision); err != nil {
-			return nil, err
-		}
+	state.ObservedAt, state.WallAt, state.Clock = at, later(state.WallAt, now), stamp
+	if err := writeState(ctx, s.state, machineSeenKey, state, revision); err != nil {
+		return nil, err
 	}
 	return ages, nil
 }
