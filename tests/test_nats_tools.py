@@ -67,8 +67,9 @@ class NatsToolsTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ControlRejected, 'Not approved'):
             await client.request('ctl.latest', {})
 
-    def test_pairs_and_watches_use_the_control_contract(self):
+    def test_pairs_watches_and_expectations_use_the_control_contract(self):
         watch = str(uuid.uuid4())
+        until = '2099-11-29T13:01:00-05:00'
         cases = [
             (['allow', 'alice', 'bob'], 'pairs', {'action': 'allow', 'a': 'alice', 'b': 'bob'},
              {'allowed': True}, {'allowed': True}),
@@ -82,6 +83,11 @@ class NatsToolsTests(unittest.IsolatedAsyncioTestCase):
             (['watch', '--list'], 'watch', {'action': 'list'}, {'watches': []}, {'watches': []}),
             (['watch', '--cancel', watch], 'watch', {'action': 'cancel', 'id': watch},
              {'id': watch, 'cancelled': True}, {'id': watch, 'cancelled': True}),
+            (['expect', 'bob', '--reason', 'Deploy in progress', '--until', until], 'expect',
+             {'agent': 'bob', 'reason': 'Deploy in progress', 'until': until},
+             {'agent': 'bob', 'until': until}, {'agent': 'bob', 'until': until}),
+            (['expect', 'bob', '--clear'], 'expect', {'agent': 'bob', 'clear': True},
+             {'agent': 'bob', 'cleared': True}, {'agent': 'bob', 'cleared': True}),
         ]
         for args, verb, body, response, expected in cases:
             with self.subTest(args=args), redirect_stdout(io.StringIO()) as stdout:
@@ -93,6 +99,38 @@ class NatsToolsTests(unittest.IsolatedAsyncioTestCase):
                                            '--from', 'alice']), 0)
                 client.request.assert_awaited_once_with('ctl.' + verb, body)
                 self.assertEqual(json.loads(stdout.getvalue()), expected)
+
+    def test_move_approval_uses_nats_caller_and_operation_id(self):
+        operation = str(uuid.uuid4())
+        response = {'state': 'pending_approval', 'approval_line': 'csl agents move worker --to threadripper'}
+        client = SimpleNamespace(request=AsyncMock(return_value=response),
+                                 connection=SimpleNamespace(close=AsyncMock()))
+        with (patch('csl_nats_tools.config', return_value={}),
+              patch.object(Client, 'connect_active', new=AsyncMock(return_value=client)),
+              redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr):
+            self.assertEqual(main(['agents', 'move', 'worker', '--to', 'threadripper', '--now-if-idle',
+                                   '--id', operation, '--from', 'alice', '--nats-config', '/private/vi.json']), 0)
+        client.request.assert_awaited_once_with('ctl.move', {
+            'id': operation, 'name': 'worker', 'to': 'threadripper', 'now_if_idle': True,
+        })
+        self.assertEqual(json.loads(stdout.getvalue()), response)
+        self.assertIn('operation_id=' + operation, stderr.getvalue())
+
+    def test_expect_rejects_invalid_requests_before_connecting(self):
+        for args, error in (
+            (['--clear', '--until', '2099-11-29T13:01:00Z'], '--until requires --reason'),
+            (['--reason', ' '], '512 UTF-8 bytes'),
+            (['--reason', 'é' * 257], '512 UTF-8 bytes'),
+            (['--reason', 'Deploy', '--until', '2099-11-29T13:01:00'], 'RFC3339'),
+            (['--reason', 'Deploy', '--until', '2099-11-29T13:01:00+00:60'], 'RFC3339'),
+            (['--reason', 'Deploy', '--until', '2000-11-29T13:01:00Z'], 'in the future'),
+        ):
+            with self.subTest(error=error):
+                with patch.object(Client, 'connect_active', new=AsyncMock()) as connect:
+                    with self.assertRaisesRegex(SystemExit, error):
+                        main(['agents', 'expect', 'bob', *args, '--from', 'alice',
+                              '--nats-config', '/private/config'])
+                connect.assert_not_awaited()
 
     def test_latest_prints_newest_first_and_keeps_previews_on_one_line(self):
         first, second = str(uuid.uuid4()), str(uuid.uuid4())

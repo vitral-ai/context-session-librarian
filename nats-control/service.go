@@ -252,6 +252,8 @@ func (s *Service) control(ctx context.Context, caller, verb string, body []byte)
 		return s.receipt(ctx, caller, body)
 	case "turn":
 		return s.recordTurn(ctx, caller, body, agent, revision)
+	case "expect":
+		return s.expectWorker(ctx, caller, body, agent)
 	case "put", "fetch", "file-acl":
 		return s.file(ctx, caller, verb, body)
 	case "hello", "renew":

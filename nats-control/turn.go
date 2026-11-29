@@ -39,6 +39,9 @@ func (s *Service) recordTurn(ctx context.Context, caller string, body []byte, ag
 	if err := writeState(ctx, s.state, "agent."+caller, agent, revision); err != nil {
 		return nil, err
 	}
+	if agent.Role == "worker" && event.State == "idle" && agent.TeamFreeAt.IsZero() {
+		s.notifyIndexedTeamWaiting(ctx, caller, agent, now)
+	}
 	return result, nil
 }
 
