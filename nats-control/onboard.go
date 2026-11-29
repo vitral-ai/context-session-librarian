@@ -220,6 +220,37 @@ func (s *Service) publishEnrollmentTest(ctx context.Context, id, name, key strin
 	return s.publishRecord(ctx, record, revision)
 }
 
+func (s *Service) enrollmentWitness(ctx context.Context, caller string, body []byte) (any, error) {
+	var request struct {
+		ID string `json:"id"`
+	}
+	if err := decode(body, &request); err != nil {
+		return nil, err
+	}
+	if !messageID.MatchString(request.ID) {
+		return nil, invalid("invalid enrollment witness ID")
+	}
+	record, _, err := readState[messageRecord](ctx, s.state, "message."+request.ID)
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		return nil, missing("enrollment witness unavailable")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if record.OnboardKey == "" || record.Envelope.To != caller {
+		return nil, missing("enrollment witness unavailable")
+	}
+	state, _, err := readState[messageState](ctx, s.state, "msg."+request.ID)
+	if err != nil {
+		return nil, err
+	}
+	result := "active"
+	if state.State == "dropped" {
+		result = "abandoned"
+	}
+	return sendResult{ID: request.ID, State: result}, nil
+}
+
 func verifyEnrollmentACK(record messageRecord, proof string) bool {
 	key, err := nkeys.FromPublicKey(record.OnboardKey)
 	if err != nil {

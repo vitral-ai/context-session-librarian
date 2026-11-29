@@ -234,6 +234,9 @@ func (s *Service) issueForAgent(ctx context.Context, name string, agent Agent) (
 	if err != nil {
 		return credentials{}, "", err
 	}
+	if _, err := s.writeExpiring(ctx, "credential_issued."+name+"."+key, cred.IssuedAt, 0, credentialLifetime); err != nil {
+		return credentials{}, "", err
+	}
 	if _, err := s.writeExpiring(ctx, "credential."+name+"."+key, cred.ExpiresAt, 0, credentialLifetime); err != nil {
 		return credentials{}, "", err
 	}

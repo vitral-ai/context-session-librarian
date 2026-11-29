@@ -1522,8 +1522,32 @@ func TestOperatorMode(t *testing.T) {
 				preflight.State != "failed" || preflight.Step != "pre_fence" || !preflight.SourceResumeSafe {
 				t.Fatal("unavailable destination did not return a definitive pre-fence result")
 			}
-			// A failed readback keeps the original batch and prevents issuance
-			// until a retry completes the existing resolver operation.
+			// Test a credential issued by the older expiry-only writer.
+			var legacy credentials
+			if cli == "claude" {
+				agent, _, err := readState[Agent](ctx, service.state, "agent."+name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var public string
+				legacy, public, err = issueCredentials(account, service.config.Account, "vi", name, agent, time.Now())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := writeState(ctx, service.state, "credential."+name+"."+public, legacy.ExpiresAt, 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Source JWT issuance precedes this simulated backward clock step.
+			originalClock := service.clock
+			backwardClock := func() time.Time { return time.Now().Add(-time.Hour) }
+			setClock := func(clock func() time.Time) {
+				service.mu.Lock()
+				defer service.mu.Unlock()
+				service.clock = clock
+			}
+			setClock(backwardClock)
+			defer setClock(originalClock)
 			revoke := service.config.RevokeUsers
 			service.config.RevokeUsers = func(context.Context, []string, time.Time) error {
 				return errors.New("injected peer unavailable")
@@ -1535,42 +1559,99 @@ func TestOperatorMode(t *testing.T) {
 				pending.Step != "broker_revocation" || pending.SourceResumeSafe {
 				t.Fatal("failed cutoff was reported as safe to resume")
 			}
-			op, _, err := readState[rebindOperation](ctx, service.state, "rebind."+move.ID)
-			if err != nil || op.Phase != "fence" || len(op.Batch) != 2 || op.Key != "" {
-				t.Fatal("failed cutoff did not keep the old-key batch")
+			opKey := "rebind." + move.ID
+			op, _, err := readState[rebindOperation](ctx, service.state, opKey)
+			expectedBatch := 2
+			if legacy.JWT != "" {
+				expectedBatch++
+			}
+			if err != nil || op.Phase != "fence" || len(op.Batch) != expectedBatch || op.Key != "" ||
+				op.Cutoff.Before(time.Now().Add(-time.Minute)) {
+				t.Fatal("failed cutoff did not keep an effective old-key batch")
 			}
 			call(owner, "ctl.admin.owner", map[string]any{"action": "register", "name": name,
 				"role": "worker", "cli": cli, "machine": "fixture"}, "forbidden")
-			moving := sendOwner(move)
+			moving := make(chan enrollmentResult, 1)
+			go func() {
+				callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+				defer cancel()
+				body, _ := json.Marshal(move)
+				result, _ := service.runEnrollment(callCtx, "rebind", body, "owner")
+				moving <- result
+			}()
 			installed := expectProvision(destination, "onboard")
 			if installed.Thread != move.Thread || installed.CLI != cli {
 				t.Fatal("destination did not receive the requested thread")
 			}
-			for _, old := range []provisionRequest{oldPayload, payload} {
-				conn, err := nats.Connect(url, nats.UserJWTAndSeed(old.JWT, old.Seed))
+			assertDenied := func(rawJWT, seed string) {
+				t.Helper()
+				conn, err := nats.Connect(url, nats.UserJWTAndSeed(rawJWT, seed))
 				if err == nil {
 					conn.Close()
-					t.Fatal("old source credential still connects after fencing")
+					t.Fatal("credential still connects after fencing")
 				}
 			}
-			claims, err := jwt.DecodeUserClaims(installed.JWT)
-			if err != nil {
-				t.Fatal(err)
+			for _, old := range []provisionRequest{oldPayload, payload} {
+				assertDenied(old.JWT, old.Seed)
 			}
-			movedID := enrollmentTestID(name, move.Thread, claims.Subject)
-			moved := fixtureConnect(t, url, name, credentials{JWT: installed.JWT, Seed: installed.Seed})
-			if !awaitEnrollment(ctx, func() (bool, error) {
-				record, _, err := readState[messageRecord](ctx, service.state, "message."+movedID)
-				if errors.Is(err, jetstream.ErrKeyNotFound) {
-					return false, nil
+			if legacy.JWT != "" {
+				assertDenied(legacy.JWT, legacy.Seed)
+			}
+			witness := func(cred provisionRequest) string {
+				t.Helper()
+				claims, err := jwt.DecodeUserClaims(cred.JWT)
+				if err != nil {
+					t.Fatal(err)
 				}
-				return record.Sequence != 0, err
-			}) {
-				t.Fatal("move witness was not published")
+				id := enrollmentTestID(name, move.Thread, claims.Subject)
+				if !awaitEnrollment(ctx, func() (bool, error) {
+					record, _, err := readState[messageRecord](ctx, service.state, "message."+id)
+					if errors.Is(err, jetstream.ErrKeyNotFound) {
+						return false, nil
+					}
+					return record.Sequence != 0, err
+				}) {
+					t.Fatal("move witness was not published")
+				}
+				return id
 			}
-			call(moved, "ctl.receipt."+name, testReceipt(oldPayload, movedID), "forbidden")
-			call(moved, "ctl.receipt."+name, testReceipt(installed, movedID), "")
-			expectResult(moving, "rebound")
+			expiredID := witness(installed)
+			if settled := <-moving; settled.State != "pending" || settled.Step != "delivery_ack" {
+				t.Fatalf("unacknowledged move did not remain pending: %+v", settled)
+			}
+			op, _, err = readState[rebindOperation](ctx, service.state, opKey)
+			claims, claimErr := jwt.DecodeUserClaims(installed.JWT)
+			if err != nil || claimErr != nil || op.KeyCutoff.Unix() != claims.IssuedAt || op.KeyExpires.Unix() != claims.Expires {
+				t.Fatal("candidate timestamps do not match its JWT")
+			}
+			setClock(func() time.Time { return op.KeyExpires.Add(time.Second) })
+			if err := json.Unmarshal(call(owner, "ctl.admin.owner", move, ""), &pending); err != nil ||
+				pending.State != "pending" || pending.Step != "replace_expired_key" {
+				t.Fatal("expired witness did not enter replacement")
+			}
+			setClock(backwardClock)
+			resumed := sendOwner(move)
+			replacement := expectProvision(destination, "onboard")
+			assertDenied(installed.JWT, installed.Seed)
+			movedID := witness(replacement)
+			if movedID == expiredID {
+				t.Fatal("replacement reused expired witness ID")
+			}
+			moved := fixtureConnect(t, url, name, credentials{JWT: replacement.JWT, Seed: replacement.Seed})
+			var superseded sendResult
+			lookup := map[string]string{"id": expiredID}
+			if err := json.Unmarshal(call(moved, "ctl.enrollment_witness."+name, lookup, ""), &superseded); err != nil ||
+				superseded.ID != expiredID || superseded.State != "abandoned" {
+				t.Fatal("receiver cannot distinguish the abandoned witness")
+			}
+			call(sender, "ctl.enrollment_witness.sender", lookup, "not_found")
+			late := call(moved, "ctl.receipt."+name, testReceipt(installed, expiredID), "")
+			if err := json.Unmarshal(late, &superseded); err != nil || superseded.State != "dropped" {
+				t.Fatal("a late signed receipt reopened the abandoned witness")
+			}
+			call(moved, "ctl.receipt."+name, testReceipt(installed, movedID), "forbidden")
+			call(moved, "ctl.receipt."+name, testReceipt(replacement, movedID), "")
+			expectResult(resumed, "rebound")
 			expectResult(sendOwner(move), "rebound")
 			move.Thread = randomID()
 			call(owner, "ctl.admin.owner", move, "invalid")

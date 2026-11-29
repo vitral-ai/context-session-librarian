@@ -19,6 +19,7 @@ type credentials struct {
 	JWT       string    `json:"jwt"`
 	Seed      string    `json:"seed"`
 	ExpiresAt time.Time `json:"expires_at"`
+	IssuedAt  time.Time `json:"-"`
 }
 
 func agentInboxPrefix(tenant, name string) string {
@@ -91,5 +92,5 @@ func issueCredentials(signer nkeys.KeyPair, account, tenant, name string, agent 
 	if err != nil {
 		return credentials{}, "", err
 	}
-	return credentials{JWT: token, Seed: string(seed), ExpiresAt: time.Unix(claims.Expires, 0).UTC()}, publicKey, nil
+	return credentials{JWT: token, Seed: string(seed), ExpiresAt: time.Unix(claims.Expires, 0).UTC(), IssuedAt: time.Unix(claims.IssuedAt, 0).UTC()}, publicKey, nil
 }

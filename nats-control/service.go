@@ -250,6 +250,8 @@ func (s *Service) control(ctx context.Context, caller, verb string, body []byte)
 	switch verb {
 	case "history":
 		return s.history(ctx, caller, body)
+	case "enrollment_witness":
+		return s.enrollmentWitness(ctx, caller, body)
 	case "onboard":
 		return s.requestEnrollment(ctx, caller, agent, body)
 	case "move":

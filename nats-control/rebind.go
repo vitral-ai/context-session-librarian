@@ -21,13 +21,14 @@ type rebindRequest struct {
 }
 
 type rebindOperation struct {
-	Request   rebindRequest `json:"request"`
-	Phase     string        `json:"phase"`
-	Cutoff    time.Time     `json:"cutoff,omitzero"`
-	Cursor    string        `json:"cursor,omitempty"`
-	Batch     []string      `json:"batch,omitempty"`
-	Key       string        `json:"key,omitempty"`
-	KeyCutoff time.Time     `json:"key_cutoff,omitzero"`
+	Request    rebindRequest `json:"request"`
+	Phase      string        `json:"phase"`
+	Cutoff     time.Time     `json:"cutoff,omitzero"`
+	Cursor     string        `json:"cursor,omitempty"`
+	Batch      []string      `json:"batch,omitempty"`
+	Key        string        `json:"key,omitempty"`
+	KeyExpires time.Time     `json:"key_expires,omitzero"`
+	KeyCutoff  time.Time     `json:"key_cutoff,omitzero"`
 }
 
 func (a Agent) matchesHistoryMachine(machine string) bool {
@@ -151,14 +152,26 @@ func (s *Service) rebind(ctx context.Context, request rebindRequest) (enrollment
 		return pending("operation_read"), errors.New("unknown rebind phase")
 	}
 	id := enrollmentTestID(request.Name, request.Thread, op.Key)
-	if err := s.ensureRebindWitness(ctx, id, op); err != nil {
-		return pending("delivery_test"), nil
-	}
-	if !awaitEnrollment(ctx, func() (bool, error) {
-		state, _, err := readState[messageState](ctx, s.state, "msg."+id)
-		return state.State == "acked", err
-	}) {
-		return pending("delivery_ack"), nil
+	if !s.clock().Before(op.KeyExpires) {
+		acked, err := s.abandonExpiredWitness(ctx, key, id, &op, &revision)
+		if err != nil {
+			return pending("reconcile_witness"), err
+		}
+		if !acked {
+			// Persist the abandoned witness before a subsequent attempt
+			// fences this candidate and requests the replacement.
+			return pending("replace_expired_key"), nil
+		}
+	} else {
+		if err := s.ensureRebindWitness(ctx, id, op); err != nil {
+			return pending("delivery_test"), nil
+		}
+		if !awaitEnrollment(ctx, func() (bool, error) {
+			state, _, err := readState[messageState](ctx, s.state, "msg."+id)
+			return state.State == "acked", err
+		}) {
+			return pending("delivery_ack"), nil
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -178,7 +191,7 @@ func (s *Service) rebind(ctx context.Context, request rebindRequest) (enrollment
 func (s *Service) startRebind(ctx context.Context, key string, request rebindRequest) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	op := rebindOperation{Request: request, Phase: "fence", Cutoff: s.clock().UTC()}
+	op := rebindOperation{Request: request, Phase: "fence"}
 	agent, _, err := readState[Agent](ctx, s.state, "agent."+request.Name)
 	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
 		return err
@@ -206,9 +219,7 @@ func (s *Service) rebindAgent(ctx context.Context, request rebindRequest) (Agent
 
 func (s *Service) fenceRebind(ctx context.Context, key string, op *rebindOperation, revision *uint64) error {
 	request := op.Request
-	// Fencing issuance and refreshing the cutoff share the control lock.
-	// If the operation write is lost, a retry can safely renew the cutoff
-	// before any persisted batch has been attempted.
+	// Shut off issuance before enumerating the credentials to fence.
 	s.mu.Lock()
 	agent, agentRevision, err := s.rebindAgent(ctx, request)
 	if err == nil && (agent.Machine != request.FromMachine || agent.RebindID != "" && agent.RebindID != request.ID) {
@@ -217,9 +228,6 @@ func (s *Service) fenceRebind(ctx context.Context, key string, op *rebindOperati
 	if err == nil && agent.RebindID == "" {
 		agent.RebindID = request.ID
 		err = writeState(ctx, s.state, "agent."+request.Name, agent, agentRevision)
-	}
-	if err == nil && op.Cursor == "" && len(op.Batch) == 0 {
-		op.Cutoff = s.clock().UTC()
 	}
 	s.mu.Unlock()
 	if err != nil {
@@ -246,6 +254,10 @@ func (s *Service) fenceRebind(ctx context.Context, key string, op *rebindOperati
 				op.Phase = "target"
 				return s.saveRebind(ctx, key, *op, revision)
 			}
+			op.Cutoff, err = s.rebindBatchCutoff(ctx, request.Name, op.Batch)
+			if err != nil {
+				return err
+			}
 			if err := s.saveRebind(ctx, key, *op, revision); err != nil {
 				return err
 			}
@@ -259,6 +271,47 @@ func (s *Service) fenceRebind(ctx context.Context, key string, op *rebindOperati
 			return err
 		}
 	}
+}
+
+// Legacy records have only the expiry. Use the latest RFC3339 time for
+// those individual keys: secure cutoff must survive an unknown issuance clock.
+func (s *Service) rebindBatchCutoff(ctx context.Context, name string, batch []string) (time.Time, error) {
+	var cutoff time.Time
+	for _, public := range batch {
+		issued, _, err := readState[time.Time](ctx, s.state, "credential_issued."+name+"."+public)
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
+			issued = time.Date(9999, time.December, 31, 23, 59, 59, 0, time.UTC)
+		} else if err != nil {
+			return time.Time{}, err
+		}
+		if issued.IsZero() {
+			return time.Time{}, errors.New("credential issuance timestamp is missing")
+		}
+		if issued.After(cutoff) {
+			cutoff = issued
+		}
+	}
+	return cutoff, nil
+}
+
+func (s *Service) abandonExpiredWitness(ctx context.Context, key, id string, op *rebindOperation, revision *uint64) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	state, _, err := readState[messageState](ctx, s.state, "msg."+id)
+	switch {
+	case err == nil && state.State == "acked":
+		return true, nil
+	case err == nil && state.State != "dropped":
+		if err := s.markDropped(ctx, id, s.clock().UTC()); err != nil {
+			return false, err
+		}
+	case err != nil && !errors.Is(err, jetstream.ErrKeyNotFound):
+		return false, err
+	}
+	// If broker publication was attempted, the state exists. Marking it
+	// dropped leaves a replayable tombstone and prevents scheduler delivery.
+	op.Phase = "target"
+	return false, s.saveRebind(ctx, key, *op, revision)
 }
 
 func (s *Service) saveRebind(ctx context.Context, key string, op rebindOperation, revision *uint64) error {
@@ -314,7 +367,7 @@ func (s *Service) issueRebind(ctx context.Context, key string, op *rebindOperati
 	if err != nil {
 		return credentials{}, "", err
 	}
-	op.Key, op.KeyCutoff = public, s.clock().UTC()
+	op.Key, op.KeyCutoff, op.KeyExpires = public, cred.IssuedAt, cred.ExpiresAt
 	if err := s.saveRebind(ctx, key, *op, revision); err != nil {
 		return credentials{}, "", err
 	}
