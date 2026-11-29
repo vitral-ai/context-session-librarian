@@ -404,12 +404,15 @@ def _execute(args):
     if args.hub_action in ('onboard', 'offboard', 'rebind'):
         from csl_nats_enrollment import execute
         return execute(args)
+    if args.hub_action == 'check' and args.owner_creds:
+        from csl_nats_check import owner_check
+        return owner_check(args)
     hub_config = getattr(args, 'hub_config', None)
     if args.hub_action == 'list':
         args.hub_action = 'status'
     nats_tool = ((args.hub_action == 'status' and hub_config is None and getattr(args, 'owner', None) is None)
                  or args.hub_action in ('versions', 'close', 'complete', 'put', 'fetch', 'pairs', 'latest', 'watch',
-                                        'expect', 'move'))
+                                        'expect', 'move', 'check'))
     dual_tool = args.hub_action in ('history', 'allow', 'deny')
     if nats_tool or dual_tool or args.hub_action == 'status':
         if args.nats_config is not None and hub_config is not None:
@@ -549,6 +552,12 @@ def add_commands(subparsers, _):
     latest = sub.add_parser('latest', help='Show the latest message for one or all counterparts.')
     add_options(latest)
     latest.add_argument('name', nargs='?', help='Show only this counterpart.')
+    check = sub.add_parser('check', help='Check agent delivery without starting a model turn.')
+    add_options(check)
+    check.add_argument('--owner-creds', type=Path, help='Use the machine-local owner credential for fleet-wide checks.')
+    selection = check.add_mutually_exclusive_group()
+    selection.add_argument('--machine')
+    selection.add_argument('--agent')
     move = sub.add_parser('move', help='Request approval to move an agent to another machine.')
     add_options(move)
     move.add_argument('name')

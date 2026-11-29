@@ -578,6 +578,8 @@ class Ledger:
                 db.execute('ALTER TABLE nats_delivered ADD COLUMN member_schema INTEGER NOT NULL DEFAULT 0')
             if 'enrollment_test' not in columns:
                 db.execute('ALTER TABLE nats_delivered ADD COLUMN enrollment_test INTEGER NOT NULL DEFAULT 0')
+            if 'check_step' not in columns:
+                db.execute('ALTER TABLE nats_delivered ADD COLUMN check_step TEXT')
 
     def get(self, message_id, fingerprint, legacy=None, members=()):
         rows = self.store.rows('SELECT * FROM nats_delivered WHERE tenant=? AND agent=? AND id=?',
@@ -604,11 +606,13 @@ class Ledger:
                                (*self.key, self.thread, encode(members)))
         return {row['member_id']: row['turn'] for row in rows}
 
-    def delivered(self, message_id, fingerprint, turn, members=(), *, enrollment_test=False):
+    def delivered(self, message_id, fingerprint, turn, members=(), *, enrollment_test=False, check_step=None):
         with self.store.transaction() as db:
             db.execute('''INSERT INTO nats_delivered
-                (tenant,agent,id,thread,fingerprint,turn,delivered_at,member_schema,enrollment_test) VALUES (?,?,?,?,?,?,?,1,?)''',
-                       (*self.key, message_id, self.thread, fingerprint, identifier(turn), int(time.time()), enrollment_test))
+                (tenant,agent,id,thread,fingerprint,turn,delivered_at,member_schema,enrollment_test,check_step)
+                VALUES (?,?,?,?,?,?,?,1,?,?)''',
+                       (*self.key, message_id, self.thread, fingerprint, identifier(turn), int(time.time()),
+                        enrollment_test, check_step))
             db.executemany('INSERT INTO nats_digest_members VALUES (?,?,?,?)',
                            ((*self.key, message_id, member) for member in members))
 
@@ -629,9 +633,10 @@ class Ledger:
             AND ack_state IN ('broker_acked','acked')''', (*self.key, message_id, self.thread, broker)))
 
     def pending(self, broker):
-        return self.store.rows('''SELECT id,ack_state,ack_subject,enrollment_test FROM nats_delivered
+        return self.store.rows('''SELECT id,ack_state,ack_subject,ack_broker,enrollment_test,check_step FROM nats_delivered
             WHERE tenant=? AND agent=? AND thread=? AND ack_state IN ('ack_intent','broker_acked')
-            AND ack_broker=? ORDER BY delivered_at LIMIT 32''', (*self.key, self.thread, broker))
+            AND (ack_broker=? OR (ack_state='broker_acked' AND check_step IS NOT NULL))
+            ORDER BY delivered_at LIMIT 32''', (*self.key, self.thread, broker))
 
 
 def drained(ledger, claude, *, carry_unsurfaced=False):
@@ -823,11 +828,14 @@ def validate_ack_subject(subject, consumer):
     return subject
 
 
-async def confirm_acked(client, ledger, message_id, *, enrollment_test=False):
+async def confirm_acked(client, ledger, message_id, *, enrollment_test=False, check_step=None, ack_broker=None):
     if not enrollment_test:
         for receipt_id in ledger.receipt_ids(message_id):
             await client.receipt(receipt_id, 'acked')
-    ledger.mark(message_id, 'acked', client.broker)
+    if check_step is not None:
+        from csl_nats_check import confirm
+        await confirm(client, message_id, check_step)
+    ledger.mark(message_id, 'acked', ack_broker if ack_broker is not None else client.broker)
 
 
 async def recover_acks(client, ledger, expected_errors):
@@ -837,7 +845,8 @@ async def recover_acks(client, ledger, expected_errors):
                 subject = validate_ack_subject(row['ack_subject'], client.consumer)
                 await client.connection.request(subject, b'+ACK', timeout=1)
                 ledger.mark(row['id'], 'broker_acked', client.broker)
-            await confirm_acked(client, ledger, row['id'], enrollment_test=bool(row['enrollment_test']))
+            await confirm_acked(client, ledger, row['id'], enrollment_test=bool(row['enrollment_test']),
+                               check_step=row['check_step'], ack_broker=row['ack_broker'])
         except expected_errors:
             LOG.debug('NATS acknowledgment still pending for %s', row['id'])
 
@@ -887,11 +896,14 @@ def is_enrollment_test(envelope):
 
 
 async def receive_one(client, ledger, message, deliver, *, retry_delay=60, woken_ids=None,
-                      staged=False, hold=None, retire=None):
+                      staged=False, hold=None, retire=None, check_probe=None):
     if message.subject != f'{client.root}.agent.{client.agent}.inbox':
         raise BridgeError('Unexpected NATS inbox subject')
     subject = validate_ack_subject(message.reply, client.consumer)
     envelope = json.loads(message.data)
+    if isinstance(envelope, dict) and envelope.get('kind') == 'check' and check_probe is not None:
+        from csl_nats_check import answer
+        return await answer(client, ledger, message, envelope, subject, check_probe)
     members = delivery_members(envelope, client.agent, len(message.data))
     message_id = envelope['id']
     enrollment_test = is_enrollment_test(envelope)
@@ -1014,6 +1026,7 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
     from functools import partial
     from nats.errors import Error, TimeoutError as NatsTimeout
     from csl_nats_renewal import renew_if_due
+    from csl_nats_check import readiness
 
     from csl_nats_hierarchy import Hierarchy, HierarchySubscription
 
@@ -1033,7 +1046,9 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
     deliver = partial(delivery, config_path=config_path)
     woken_ids = claude.woken_ids if claude else partial(codex_woken_ids, connector.store, thread)
     batch_size = 16 if claude else 1
-    credentials = settings['agents'][agent]['credentials']
+    endpoint = settings['agents'][agent]
+    credentials = endpoint['credentials']
+    check_probe = partial(readiness, connector, agent, endpoint)
     next_renewal = 0
     prepare_outbox(connector.store)
     while not stopping():
@@ -1096,7 +1111,7 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
                     try:
                         await receive_one(client, ledger, message, deliver, woken_ids=woken_ids,
                                           staged=claude is not None, hold=pending.hold if pending else None,
-                                          retire=pending.retire if pending else None)
+                                          retire=pending.retire if pending else None, check_probe=check_probe)
                     except errors as error:
                         LOG.warning('NATS inbox %s left unacknowledged (%s)', agent, type(error).__name__)
                 if claude and not stopping() and time.monotonic() >= next_wake:
