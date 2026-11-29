@@ -42,6 +42,8 @@ class DrainTests(unittest.TestCase):
         elif args[0].startswith(drain.TIMER_PREFIX):
             self.events.append('cancel')
             self.timers.remove(args[0].removesuffix('.service'))
+        elif action == 'show':
+            return 'inactive'
         else:
             self.events.append(action)
 
@@ -182,3 +184,38 @@ class DrainTests(unittest.TestCase):
         self.assertEqual(drain.remaining(receipt, .75), 29.25)
         with self.assertRaises(BridgeError):
             drain.remaining(receipt, 35)
+
+    def test_renewal_refuses_an_unconfirmed_original_stop(self):
+        def reject_stop(program, user, action, *args):
+            if action == 'stop':
+                raise BridgeError('Local stop refused')
+            return self.system(program, user, action, *args)
+
+        with (patch.object(drain, 'system', side_effect=reject_stop), self.assertRaises(BridgeError)):
+            drain.manage(self.args, self.control, self.home, self.path)
+        previous = self.path.read_bytes()
+        self.events.clear()
+        self.args.renew, self.args.duration = True, None
+        self.args.until = '2026-11-29T12:01:00Z'
+        with self.assertRaisesRegex(BridgeError, 'confirmed local stop'):
+            drain.manage(self.args, self.control, self.home, self.path)
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.path.read_bytes(), previous)
+
+    def test_renewal_refuses_when_the_original_guard_fires_during_arm(self):
+        drain.manage(self.args, self.control, self.home, self.path)
+        original, = self.timers
+
+        def trigger_previous_guard(program, user, action, *args):
+            response = self.system(program, user, action, *args)
+            if program == 'systemd-run':
+                self.timers.remove(original)
+            return response
+
+        self.events.clear()
+        self.args.renew, self.args.duration = True, 300
+        with (patch.object(drain, 'system', side_effect=trigger_previous_guard),
+              self.assertRaisesRegex(BridgeError, 'confirmed local stop')):
+            drain.manage(self.args, self.control, self.home, self.path)
+        self.assertEqual(self.events, ['status', 'renew', 'arm'])
+        self.assertFalse(drain.read_private(self.path)['stop_confirmed'])

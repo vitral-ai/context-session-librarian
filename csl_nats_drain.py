@@ -120,6 +120,17 @@ def cancel_timer(timer):
                 raise
 
 
+def units_stopped(units):
+    return all(system('systemctl', '--user', 'show', unit, '-p', 'ActiveState', '--value') == 'inactive'
+               for unit in units)
+
+
+def verify_renewal_guard(previous, units, timers):
+    if not previous or previous.get('timer') not in timers or not timer_active(previous['timer']) or (
+            boot_time() * 1_000_000_000 >= previous['restart_at']) or not units_stopped(units):
+        raise BridgeError('Renewal requires a confirmed local stop under the original live guard')
+
+
 def remaining(receipt, elapsed):
     seconds = (utc(receipt['expires_at']) - utc(receipt['now'])).total_seconds() - elapsed
     if not 0 < seconds <= MAX_SECONDS:
@@ -208,8 +219,13 @@ def manage(args, call, home, path):
     if not args.duration and not args.until:
         raise BridgeError('Acquisition and renewal require --for or an exact retry --until')
     mode = 'renew' if args.renew else 'acquire'
-    if args.renew and not any(timer_active(timer) for timer in timers):
-        raise BridgeError('Renewal requires the local automatic restart timer to be active')
+    renew_from = None
+    if args.renew:
+        if previous.get('stop_confirmed'):
+            renew_from = {key: previous[key] for key in ('timer', 'restart_at')}
+        else:
+            renew_from = previous.get('renew_from')
+        verify_renewal_guard(renew_from, units, timers)
     if mode == 'acquire' and (previous.get('id') != lease or not previous.get('timer')):
         verify_local_owner(units, home)
     if args.until:
@@ -218,6 +234,11 @@ def manage(args, call, home, path):
         observed = receipt_for(call, machine, 'status')
         until = utc(observed['now']) + timedelta(seconds=args.duration)
     until_wire = until.astimezone(timezone.utc).isoformat(timespec='microseconds').replace('+00:00', 'Z')
+    suffix = sha256(until_wire.encode()).hexdigest()[:16]
+    timer = prefix + lease + '-' + suffix
+    exact_replay = previous.get('id') == lease and previous.get('timer') == timer
+    if args.renew and previous.get('renew_from') and not exact_replay:
+        raise BridgeError('Retry the original renewal deadline or explicitly release the lease')
     print(f'drain_id={lease} until={until_wire}', file=sys.stderr, flush=True)
     started = boot_time()
     fields = {'until': until_wire}
@@ -228,9 +249,6 @@ def manage(args, call, home, path):
         raise BridgeError('Control did not confirm the exact active drain deadline')
     checked = boot_time()
     restart_at = math.floor((checked + remaining(result, checked - started)) * 1_000_000_000)
-    suffix = sha256(until_wire.encode()).hexdigest()[:16]
-    timer = prefix + lease + '-' + suffix
-    exact_replay = previous.get('id') == lease and previous.get('timer') == timer
     if exact_replay:
         if previous.get('stop_confirmed'):
             for old_timer in timers:
@@ -243,6 +261,8 @@ def manage(args, call, home, path):
     all_timers = list(dict.fromkeys([*timers, timer]))
     entry = {'id': lease, 'timers': all_timers, 'timer': timer, 'restart_at': restart_at,
              'stop_confirmed': False}
+    if args.renew:
+        entry['renew_from'] = renew_from
     if not exact_replay:
         # An ambiguous systemd reply may leave a running or elapsed guard.
         # Publish its identity before dispatch so replay never launches it again.
@@ -254,7 +274,14 @@ def manage(args, call, home, path):
                sys.executable, str(Path(__file__).resolve()), machine, str(restart_at), str(int(len(units) > 1)))
     if not timer_active(timer) or boot_time() * 1_000_000_000 >= restart_at:
         raise BridgeError('Local restart timer is not active')
-    if not args.renew:
+    if args.renew:
+        verify_renewal_guard(renew_from, units, timers)
+        cancel_timer(renew_from['timer'])
+        if (boot_time() * 1_000_000_000 >= renew_from['restart_at'] or not units_stopped(units)
+                or not timer_active(timer)):
+            raise BridgeError('Previous restart guard may have started the connector during renewal')
+        del entry['renew_from']
+    else:
         try:
             system('systemctl', '--user', 'stop', *units)
         finally:
