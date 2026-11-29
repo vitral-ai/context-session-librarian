@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -132,6 +133,58 @@ class BridgeTests(unittest.TestCase):
         workers[1].join.assert_called_once_with(timeout=.75)
         workers[2].join.assert_not_called()
         self.assertEqual(clock[0], 12.0)
+        self.connector.store.close()
+
+    @unittest.skipUnless(sys.platform == 'linux', 'requires an owned executable peer helper')
+    def test_close_reaps_the_running_peer_helper_and_fences_new_launches(self):
+        ready = self.root / 'helper.ready'
+        helper = self.root / 'operator-helper'
+        helper.write_text(f'#!{sys.executable}\nimport signal, time\nfrom pathlib import Path\n'
+                          'signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+                          f'Path({str(ready)!r}).touch()\ntime.sleep(15)\n')
+        helper.chmod(0o700)
+        self.connector.peers['alice'] = {'transport': 'operator', 'helper': str(helper)}
+        worker = self.connector.spawn(self.connector.peer_loop, 'alice')
+        deadline = time.monotonic() + 5
+        while not ready.exists() and worker.is_alive() and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(ready.exists())
+        with self.connector.helpers.lock:
+            process, = self.connector.helpers.running
+        self.connector.close()
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(process.returncode, -signal.SIGKILL)
+        with self.assertRaisesRegex(BridgeError, 'Connector stopping'):
+            self.connector.helpers.run([str(helper)], b'')
+
+    @unittest.skipUnless(sys.platform == 'linux', 'requires an owned executable peer helper')
+    def test_close_reaps_helper_even_when_its_descendant_holds_stdout(self):
+        ready, release = self.root / 'helper.ready', self.root / 'descendant.release'
+        child = (
+            'from pathlib import Path\nimport time\n'
+            f'path = Path({str(release)!r})\ndeadline = time.monotonic() + 10\n'
+            'while not path.exists() and time.monotonic() < deadline: time.sleep(.01)\n'
+        )
+        helper = self.root / 'operator-helper-with-descendant'
+        helper.write_text(f'#!{sys.executable}\nimport subprocess, sys, time\nfrom pathlib import Path\n'
+                          f'subprocess.Popen([sys.executable, "-c", {child!r}])\n'
+                          f'Path({str(ready)!r}).touch()\ntime.sleep(15)\n')
+        helper.chmod(0o700)
+        self.connector.peers['alice'] = {'transport': 'operator', 'helper': str(helper)}
+        worker = self.connector.spawn(self.connector.peer_loop, 'alice')
+        try:
+            deadline = time.monotonic() + 5
+            while not ready.exists() and worker.is_alive() and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertTrue(ready.exists())
+            with self.connector.helpers.lock:
+                process, = self.connector.helpers.running
+            self.connector.close()
+            self.assertEqual(process.returncode, -signal.SIGKILL)
+        finally:
+            release.touch()
+            worker.join(timeout=3)
+        self.assertFalse(worker.is_alive())
         self.connector.store.close()
 
     def test_pending_never_invoked_task_does_not_trigger_history_scan(self):

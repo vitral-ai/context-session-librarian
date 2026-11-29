@@ -77,7 +77,7 @@ class Tests(unittest.TestCase):
                       'target': 'worker', 'id': message_id, 'body': 'Synthetic lost-response test'})
         actions = []
 
-        def exchange(config, origin, request):
+        def exchange(config, origin, request, *, helpers=None):
             actions.append(request['action'])
             result = self.node.mirror(str(self.home), origin, request)
             if request['action'] == 'send':

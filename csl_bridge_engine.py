@@ -10,7 +10,7 @@ import uuid
 from csl_bridge_rpc import Runtime, RuntimeRejected, RuntimeUnavailable
 from csl_bridge_store import (BridgeError, MAX_WIRE, NOTICE, SESSION_OPS, Store, contains_findings, decode, encode,
                               compact_message, frame_message, identifier, name, validate)
-from csl_bridge_transport import exchange
+from csl_bridge_transport import HelperProcesses, exchange
 
 
 def event_id(value):
@@ -125,6 +125,7 @@ class Connector:
         self.turns, self.answers = {}, {}
         self.nats_turn_routes = {}
         self.threads = []
+        self.helpers = HelperProcesses()
         self.server = None
         self.light_lock = threading.Lock()
         self.watched_peers = set()
@@ -712,7 +713,7 @@ class Connector:
                 cursor = self.store.rows('SELECT value FROM cursors WHERE peer=?', (peer,))
                 after = cursor[0]['value'] if cursor else 0
                 result = exchange(self.peers[peer], self.identity,
-                    {'version': 1, 'op': 'watch', 'id': str(uuid.uuid4()), 'after': after})
+                    {'version': 1, 'op': 'watch', 'id': str(uuid.uuid4()), 'after': after}, helpers=self.helpers)
                 for row in result['events']:
                     self.accept_event(peer, row)
                 retry = 1
@@ -859,7 +860,7 @@ class Connector:
                 if previous and self.peers[peer]['transport'] != 'light':
                     return previous['result'] or {'state': previous['state'], 'request_id': body['id']}
             try:
-                result = exchange(self.peers[peer], self.identity, body)
+                result = exchange(self.peers[peer], self.identity, body, helpers=self.helpers)
             except BridgeError:
                 result = {'state': 'uncertain', 'request_id': body['id']}
             if body['op'] in ('followup', 'send_message', 'interrupt'):
@@ -936,6 +937,7 @@ class Connector:
             return
         self._closed = True
         self.stop.set()
+        self.helpers.close()
         with self.changed:
             self.changed.notify_all()
         if self.server:
