@@ -56,6 +56,8 @@ def execute(args):
     root = private_directory(operator['local_root'])
     jobs = private_directory(root / 'operations', create=True)
     alias, helper = operator['ssh_alias'], operator['remote_helper']
+    retain = getattr(args, 'retain_secret_findings', False)
+    retention_actor = 'owner' if args.owner_creds else 'comms-orchestrator for owner'
     print('operation_id=' + operation, file=sys.stderr)
 
     def host(machine, action, plan=None, **fields):
@@ -69,18 +71,24 @@ def execute(args):
     except FileNotFoundError:
         if args.confirm_target_closed:
             raise BridgeError('No saved operation awaiting target cleanup') from None
-        binding = host(source, 'lookup')
+        binding = host(source, 'lookup', retain_secret_findings=retain)
         if binding['machine'] != source:
             raise BridgeError('Move source is not on the expected machine')
         plan = {'name': name, 'thread': binding['thread'], 'provider': binding['provider'],
                 'from_machine': source, 'machine': target, 'model': binding.get('model'),
                 'permission_mode': binding.get('permission_mode')}
+        if retain:
+            plan.update(retain_secret_findings=True, retention_actor=retention_actor,
+                        transcript=binding['transcript'])
     else:
         plan = saved['request']
         if args.confirm_target_closed and saved['phase'] not in ('rollback', 'failed'):
             raise BridgeError('--confirm-target-closed applies only to an operation awaiting rollback')
     if plan['name'] != name or plan['from_machine'] != source or plan['machine'] != target:
         raise BridgeError('Move operation ID is already bound to different inputs')
+    if plan.get('retain_secret_findings', False) is not retain or (
+            retain and plan.get('retention_actor') != retention_actor):
+        raise BridgeError('Move operation ID is already bound to a different retention choice or actor')
 
     def export(op, request):
         result = prepare_step('target_preflight', host, target, 'target_preflight', request)
@@ -102,13 +110,23 @@ def execute(args):
         if host(source, 'verify', request).get('state') != 'ready':
             raise BridgeError('Move source could not be verified before rebind')
 
-    def rebind(body):
+    def control(body):
         try:
             if args.owner_creds:
                 return run_cli(call_owner(args.nats_config, args.owner_creds, body))
             return run_cli(call_delegate(args.nats_config, args.delegate_creds, body))
         except Error:
-            raise BridgeError('Move rebind outcome unconfirmed') from None
+            raise BridgeError('Move control outcome unconfirmed') from None
+
+    def audit(op, request):
+        receipt = control({'action': 'move-retain-findings', 'id': op, 'name': request['name'],
+                           'from_machine': request['from_machine'], 'machine': request['machine'],
+                           'thread': request['thread'], 'transcript': request['transcript']})
+        expected = 'retain-secret-findings by ' + retention_actor
+        if (receipt.get('id'), receipt.get('state'), receipt.get('actor'), receipt.get('audit')) != (
+                op, 'recorded', retention_actor, expected):
+            raise BridgeError('Move retention audit could not be confirmed')
+        return expected
 
     def rollback(op, request):
         if host(source, 'resume', request).get('state') != 'resumed':
@@ -125,7 +143,7 @@ def execute(args):
     while True:
         result = coordinate(jobs, operation, plan, export=export, transfer=transfer,
                             stage=lambda op, request: host(target, 'stage', request),
-                            verify=verify, rebind=rebind, rollback=rollback, finish=finish)
+                            verify=verify, rebind=control, rollback=rollback, finish=finish, audit=audit)
         busy_source = result.get('step') in ('source_idle', 'source_drain')
         if result['state'] != 'busy' or (args.now_if_idle and busy_source) or time.monotonic() >= deadline:
             break

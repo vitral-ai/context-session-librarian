@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from csl_bridge_store import BridgeError
 from csl_move_flow import MovePreparationError
-from csl_move_source import export_source
+from csl_move_source import export_source, transcript_identity
 
 
 SESSION = 'efc917ed-b52f-4fab-aa2e-4c5a50d1219f'
@@ -78,3 +78,24 @@ class MoveSourceTests(unittest.TestCase):
                 export_source(*args)
             self.assertEqual(error.exception.detail, {'reason': 'export_secret_findings', 'count': 3})
             self.assertFalse((Path(directory) / 'outgoing' / (OPERATION + '.csl.zip')).exists())
+
+    def test_retention_changes_only_the_pinned_export_and_cannot_change_on_retry(self):
+        def export(argv, **_):
+            self.assertEqual(argv[-1], '--allow-secrets')
+            package = Path(argv[-2])
+            package.write_bytes(b'synthetic fixture')
+            package.chmod(0o600)
+            return SimpleNamespace(returncode=0)
+
+        with (TemporaryDirectory() as directory,
+              patch('csl_move_source.local_call', return_value={'state': 'paused'}),
+              patch('csl_move_source.source_process', return_value=None),
+              patch('csl_move_source.source_stamp', return_value=(1,)),
+              patch('csl_move_source.subprocess.run', side_effect=export) as exporter):
+            args = ('/bridge', directory, '/csl', 'worker', 'codex', SESSION, OPERATION)
+            transcript = transcript_identity((1,))
+            self.assertEqual(export_source(*args, retention_transcript=transcript)['state'], 'exported')
+            self.assertEqual(export_source(*args, retention_transcript=transcript)['state'], 'exported')
+            with self.assertRaisesRegex(BridgeError, 'different inputs'):
+                export_source(*args)
+            exporter.assert_called_once()

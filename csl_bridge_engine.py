@@ -824,9 +824,12 @@ class Connector:
         if not isinstance(request, dict) or not isinstance(request.get('local_op'), str):
             raise BridgeError('Invalid local operation')
         op = request['local_op']
-        if op in ('_move_pause', '_move_resume', '_move_commit') and set(request) == {'local_op', 'agent', 'session', 'operation'}:
+        if op in ('_move_pause', '_move_resume', '_move_commit', '_move_retention') and set(request) == {
+                'local_op', 'agent', 'session', 'operation'}:
             if self.nats_receivers is None:
                 raise BridgeError('NATS adapter is not configured')
+            if op == '_move_retention':
+                return self.nats_receivers.move_retention(request['agent'], request['session'], request['operation'])
             if op == '_move_commit':
                 return self.nats_receivers.move_commit(request['agent'], request['session'], request['operation'])
             return self.nats_receivers.move_pause(request['agent'], request['session'], request['operation'],

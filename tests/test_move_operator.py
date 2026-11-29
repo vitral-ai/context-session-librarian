@@ -12,9 +12,10 @@ from unittest.mock import patch
 
 from csl_move_operator import execute
 from csl_bridge_store import BridgeError
-from csl_move_host import discard_target
+from csl_move_host import discard_target, endpoint
 from csl_move_native import SourceProcess, codex_may_resume, codex_resume_target, codex_source_may_be_open
 from csl_move_package import package_path
+from csl_move_source import transcript_identity
 from csl_move_target import preflight_target, stage_target
 from csl_nats_machine import read_private, write_private
 
@@ -26,6 +27,52 @@ TARGET = '65763018-9fda-4c41-a27e-841a64bde823'
 
 @unittest.skipUnless(find_spec('nats'), 'nats-py is required for the direct operator')
 class MoveOperatorTests(unittest.TestCase):
+    def test_source_ssh_helper_independently_verifies_audit_and_pinned_transcript(self):
+        with TemporaryDirectory() as directory, socket.socket(socket.AF_UNIX) as connector:
+            root = Path(directory)
+            connector.bind(str(root / 'connector.sock'))
+            config = root / 'adapter.json'
+            write_private(config, json.dumps({'connector_home': str(root), 'agents': {
+                'worker': {'session': SOURCE},
+            }}))
+            write_private(root / 'endpoint.json', json.dumps({
+                'machine': 'laptop', 'adapter_config': str(config), 'launcher': '/fixture/csl',
+            }))
+            actor = 'comms-orchestrator for owner'
+            audit = 'retain-secret-findings by ' + actor
+            stamp = (1, 2, 3, 4, 5)
+            transcript = transcript_identity(stamp)
+            plan = {'name': 'worker', 'thread': SOURCE, 'provider': 'codex', 'from_machine': 'laptop',
+                    'machine': 'threadripper', 'retain_secret_findings': True, 'retention_actor': actor,
+                    'retention_audit': audit, 'transcript': transcript}
+            proof = {'id': OPERATION, 'state': 'recorded', 'actor': actor, 'audit': audit, 'name': 'worker',
+                     'thread': SOURCE, 'from_machine': 'laptop', 'machine': 'threadripper',
+                     'transcript': transcript}
+            request = {'action': 'export', 'name': 'worker', 'plan': plan}
+            with (patch('csl_move_host.local_call', return_value={}) as authority,
+                  patch('csl_move_host.source_stamp', return_value=stamp) as actual_stamp,
+                  patch('csl_move_host.export_source', return_value={'state': 'exported'}) as exporter):
+                with self.assertRaisesRegex(BridgeError, 'authority'):
+                    endpoint(root, OPERATION, request)
+                exporter.assert_not_called()
+                authority.assert_called_with(root, {'local_op': '_move_retention', 'agent': 'worker',
+                                                    'session': SOURCE, 'operation': OPERATION})
+                authority.return_value = dict(proof, id=TARGET)
+                with self.assertRaisesRegex(BridgeError, 'authority'):
+                    endpoint(root, OPERATION, request)
+                authority.return_value = proof
+                actual_stamp.return_value = (1, 2, 3, 4, 6)
+                with self.assertRaisesRegex(BridgeError, 'exact source transcript'):
+                    endpoint(root, OPERATION, request)
+                exporter.assert_not_called()
+                actual_stamp.return_value = stamp
+                self.assertEqual(endpoint(root, OPERATION, request), {'state': 'exported'})
+                authority.return_value = {}
+                with self.assertRaisesRegex(BridgeError, 'authority'):
+                    endpoint(root, OPERATION, request)
+                exporter.assert_called_once()
+                self.assertEqual(exporter.call_args.kwargs['retention_transcript'], transcript)
+
     def test_ambiguous_process_is_checked_for_the_exact_rollout_descriptor(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

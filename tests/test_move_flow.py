@@ -1,9 +1,17 @@
 from tempfile import TemporaryDirectory
+from pathlib import Path
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import json
+import sys
+from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from csl_bridge_store import BridgeError
 from csl_move_flow import coordinate, move
+from csl_nats_machine import read_private, write_private
+from codex_sessions import build_parser
 
 
 OPERATION = '1ecb0e3c-3b14-4cc8-97ef-bf6b6bfa0bbf'
@@ -102,3 +110,62 @@ class MoveFlowTests(unittest.TestCase):
         self.rollback.assert_called_once()
         transfer.assert_not_called()
         self.rebind.assert_not_called()
+
+    def test_opt_in_is_pinned_and_waits_for_exact_audit_before_prepare(self):
+        actor = 'comms-orchestrator for owner'
+        recorded = 'retain-secret-findings by ' + actor
+        request = dict(REQUEST, retain_secret_findings=True, retention_actor=actor)
+        self.prepare.side_effect = [{'state': 'busy', 'step': 'source_idle'},
+                                    {'state': 'ready', 'thread': TARGET}]
+        audit = Mock(side_effect=[BridgeError('unknown control operation'), recorded])
+        options = dict(prepare=self.prepare, rebind=self.rebind, rollback=self.rollback,
+                       finish=self.finish, audit=audit)
+        self.assertEqual(move(self.root, OPERATION, request, **options),
+                         {'id': OPERATION, 'state': 'pending', 'step': 'export_audit'})
+        self.prepare.assert_not_called()
+        self.assertEqual(move(self.root, OPERATION, request, **options)['step'], 'source_idle')
+        journal = read_private(Path(self.root) / (OPERATION + '.json'))
+        self.assertEqual((journal['request'], journal['audit']), (request, recorded))
+        self.prepare.assert_called_once_with(OPERATION, dict(request, retention_audit=recorded))
+        with self.assertRaisesRegex(BridgeError, 'different inputs'):
+            move(self.root, OPERATION, REQUEST, **options)
+        self.assertEqual(move(self.root, OPERATION, request, **options)['state'], 'moved')
+        self.assertEqual(audit.call_count, 2)
+
+    def test_direct_move_requires_matching_authenticated_audit_before_export(self):
+        from csl_agents import _execute
+
+        root = Path(self.root)
+        operator = root / 'operator.json'
+        write_private(operator, json.dumps({'local_root': str(root), 'ssh_alias': 'threadripper',
+                                              'remote_helper': '/csl/csl_move_package.py'}))
+        actor = 'comms-orchestrator for owner'
+        audit = 'retain-secret-findings by ' + actor
+        args = build_parser().parse_args([
+            'agents', 'move', 'worker', '--to', 'threadripper', '--now-if-idle',
+            '--nats-config', str(root/'vi.json'), '--move-config', str(operator),
+            '--delegate-creds', str(root/'delegate.creds'), '--id', OPERATION,
+            '--retain-secret-findings',
+        ])
+        binding = {'machine': 'laptop', 'thread': SOURCE, 'provider': 'codex', 'transcript': 'a' * 64}
+        receipt = {'id': OPERATION, 'state': 'recorded', 'actor': actor, 'audit': audit}
+        local = Mock(side_effect=[binding, {'state': 'busy', 'step': 'source_idle'}])
+        control = AsyncMock(side_effect=[dict(receipt, id=SOURCE), receipt])
+        with (patch.dict(sys.modules, {'nats.errors': SimpleNamespace(Error=OSError)}),
+              patch('csl_move_operator.config'),
+              patch('csl_move_operator.private_file'),
+              patch('csl_move_operator.endpoint', local),
+              patch('csl_move_operator.call_endpoint', return_value={'state': 'ready'}) as remote,
+              patch('csl_move_operator.call_delegate', control),
+              redirect_stdout(output := StringIO()), redirect_stderr(StringIO())):
+            self.assertEqual(_execute(args), 0)
+            local.assert_called_once()
+            remote.assert_not_called()
+            self.assertEqual(json.loads(output.getvalue().splitlines()[0])['step'], 'export_audit')
+            self.assertEqual(_execute(args), 0)
+        self.assertEqual(control.await_args.args[2], {
+            'action': 'move-retain-findings', 'id': OPERATION, 'name': 'worker',
+            'from_machine': 'laptop', 'machine': 'threadripper', 'thread': SOURCE, 'transcript': 'a' * 64,
+        })
+        self.assertEqual(remote.call_args.args[3]['action'], 'target_preflight')
+        self.assertEqual(local.call_args.args[2]['plan']['retention_audit'], audit)
