@@ -236,6 +236,8 @@ class ClaudeInbox:
             if 'wake_sent' not in columns:
                 db.execute('ALTER TABLE nats_claude_inbox ADD COLUMN wake_sent INTEGER NOT NULL DEFAULT 0')
                 db.execute('UPDATE nats_claude_inbox SET wake_sent=1 WHERE woke!=0')
+            if 'move_unshown' not in columns:
+                db.execute('ALTER TABLE nats_claude_inbox ADD COLUMN move_unshown INTEGER NOT NULL DEFAULT 0')
             db.execute('''CREATE TABLE IF NOT EXISTS nats_claude_turns (
                 tenant TEXT NOT NULL, agent TEXT NOT NULL, session TEXT NOT NULL,
                 running INTEGER NOT NULL DEFAULT 0, wake_pending INTEGER NOT NULL DEFAULT 0,
@@ -249,6 +251,8 @@ class ClaudeInbox:
                 db.execute('ALTER TABLE nats_claude_turns ADD COLUMN wake_boot TEXT')
                 db.execute('''UPDATE nats_claude_turns SET wake_sent_at=?,wake_boot=?
                     WHERE wake_pending=1''', (now, boot))
+            if 'move_operation' not in columns:
+                db.execute('ALTER TABLE nats_claude_turns ADD COLUMN move_operation TEXT')
             db.execute('''INSERT OR IGNORE INTO nats_claude_turns(tenant,agent,session,wake_pending,wake_sent_at,wake_boot)
                 VALUES (?,?,?,EXISTS(SELECT 1 FROM nats_claude_inbox
                     WHERE tenant=? AND agent=? AND session=? AND surfaced=0 AND body!='' AND woke!=0),?,?)''',
@@ -263,6 +267,18 @@ class ClaudeInbox:
         if not row or row['thread'] != self.route[2]:
             raise BridgeError('NATS Claude inbox does not match the registered session')
 
+    def move_guard(self, operation, *, pause):
+        with self.store.transaction() as db:
+            self.require_session(db)
+            if pause:
+                return db.execute('''UPDATE nats_claude_turns SET move_operation=?
+                    WHERE tenant=? AND agent=? AND session=? AND running=0 AND wake_pending=0
+                    AND (move_operation IS NULL OR move_operation=?)''',
+                                  (operation, *self.route, operation)).rowcount == 1
+            db.execute('''UPDATE nats_claude_turns SET move_operation=NULL
+                WHERE tenant=? AND agent=? AND session=? AND move_operation=?''', (*self.route, operation))
+            return True
+
     def retire(self, envelope):
         with self.store.transaction() as db:
             self.require_session(db)
@@ -276,13 +292,15 @@ class ClaudeInbox:
     def stage(self, envelope, fingerprint, *, config_path):
         with self.store.transaction() as db:
             self.require_session(db)
-            row = db.execute('''SELECT session,fingerprint,surfaced FROM nats_claude_inbox
+            row = db.execute('''SELECT session,fingerprint,surfaced,body FROM nats_claude_inbox
                 WHERE tenant=? AND agent=? AND id=?''', (*self.route[:2], envelope['id'])).fetchone()
+            is_digest = envelope['kind'] == 'digest'
             if row:
                 if row['session'] != self.route[2] or row['fingerprint'] not in (delivery_fingerprint(envelope), raw_fingerprint(envelope)):
                     raise BridgeError('NATS Claude inbox ID collision')
+                if not is_digest:
+                    self.verify_unshown(db, row, envelope, config_path)
                 return self.route[2] if row['surfaced'] else None
-            is_digest = envelope['kind'] == 'digest'
             digest = db.execute('''SELECT session,fingerprint FROM nats_claude_digests
                 WHERE tenant=? AND agent=? AND id=?''', (*self.route[:2], envelope['id'])).fetchone()
             if digest and (not is_digest or (digest['session'], digest['fingerprint']) != (self.route[2], fingerprint)):
@@ -293,30 +311,39 @@ class ClaudeInbox:
             for item in envelope['items'] if is_digest else [envelope]:
                 member_id = item['id']
                 member_fingerprint = delivery_fingerprint(item)
-                prior = db.execute('''SELECT session,fingerprint,surfaced FROM nats_claude_inbox
+                prior = db.execute('''SELECT session,fingerprint,surfaced,body FROM nats_claude_inbox
                     WHERE tenant=? AND agent=? AND id=?''', (*self.route[:2], member_id)).fetchone()
                 if prior:
                     if prior['session'] != self.route[2] or prior['fingerprint'] not in (member_fingerprint, raw_fingerprint(item)):
                         raise BridgeError('NATS Claude inbox member ID collision')
+                    self.verify_unshown(db, prior, item, config_path)
                     surfaced = surfaced and bool(prior['surfaced'])
                     continue
                 if db.execute('SELECT 1 FROM nats_claude_digests WHERE tenant=? AND agent=? AND id=?',
                               (*self.route[:2], member_id)).fetchone():
                     raise BridgeError('NATS Claude digest ID collision')
                 part = message_text(item, config_path)
-                db.execute('INSERT INTO nats_claude_inbox (tenant,agent,session,id,fingerprint,body) VALUES (?,?,?,?,?,?)',
+                db.execute('''INSERT INTO nats_claude_inbox
+                    (tenant,agent,session,id,fingerprint,body,move_unshown) VALUES (?,?,?,?,?,?,1)''',
                            (*self.route, member_id, member_fingerprint, encode([part])))
                 surfaced = False
             return self.route[2] if surfaced else None
+
+    def verify_unshown(self, db, row, item, config_path):
+        # Replayed exact broker envelopes can establish provenance for older
+        # per-message rows; matching rendered headers alone cannot.
+        if not row['surfaced'] and row['body'] == encode([message_text(item, config_path)]):
+            db.execute('''UPDATE nats_claude_inbox SET move_unshown=1
+                WHERE tenant=? AND agent=? AND session=? AND id=?''', (*self.route, item['id']))
 
     def wake_waiting(self, claude_config):
         from csl_bridge_claude_notify import wake, wake_incarnation
         with self.store.transaction() as db:
             self.require_session(db)
-            turn = db.execute('''SELECT running,wake_pending,wake_incarnation,wake_sent_at,wake_boot
+            turn = db.execute('''SELECT running,wake_pending,wake_incarnation,wake_sent_at,wake_boot,move_operation
                 FROM nats_claude_turns
                 WHERE tenant=? AND agent=? AND session=?''', self.route).fetchone()
-            if turn['running']:
+            if turn['running'] or turn['move_operation']:
                 return
             waiting = db.execute('''SELECT 1 FROM nats_claude_inbox
                 WHERE tenant=? AND agent=? AND session=? AND surfaced=0 AND body!='' LIMIT 1''', self.route).fetchone()
@@ -376,7 +403,10 @@ class ClaudeInbox:
         with self.store.transaction() as db:
             self.require_session(db)
             rows = db.execute('''SELECT seq,body FROM nats_claude_inbox
-                WHERE tenant=? AND agent=? AND session=? AND surfaced=0 AND body!='' ORDER BY seq LIMIT ?''',
+                WHERE tenant=? AND agent=? AND session=? AND surfaced=0 AND body!=''
+                AND NOT EXISTS(SELECT 1 FROM nats_claude_turns
+                    WHERE (tenant,agent,session)=(nats_claude_inbox.tenant,nats_claude_inbox.agent,nats_claude_inbox.session)
+                    AND move_operation IS NOT NULL) ORDER BY seq LIMIT ?''',
                               (*self.route, limit)).fetchall()
             updates, parts, output = [], [], None
             for row in rows:
@@ -398,7 +428,8 @@ class ClaudeInbox:
                     break
             if output is not None:
                 emit(output)
-                db.executemany('UPDATE nats_claude_inbox SET surfaced=?,body=?,woke=0 WHERE seq=?', updates)
+                db.executemany('UPDATE nats_claude_inbox SET surfaced=?,body=?,woke=0,move_unshown=0 WHERE seq=?',
+                               updates)
             if event == 'UserPromptSubmit' and wake_prompt:
                 seen_wake = db.execute('''UPDATE nats_claude_turns SET wake_pending=0
                     WHERE tenant=? AND agent=? AND session=? AND wake_pending=1''', self.route).rowcount
@@ -603,7 +634,7 @@ class Ledger:
             AND ack_broker=? ORDER BY delivered_at LIMIT 32''', (*self.key, self.thread, broker))
 
 
-def drained(ledger, claude):
+def drained(ledger, claude, *, carry_unsurfaced=False):
     rows = ledger.store.rows('''SELECT id,ack_state FROM nats_delivered
         WHERE tenant=? AND agent=? AND thread=?''', (*ledger.key, ledger.thread))
     if any(row['ack_state'] != 'acked' for row in rows):
@@ -617,13 +648,12 @@ def drained(ledger, claude):
     members = ledger.store.rows('''SELECT member_id FROM nats_digest_members m JOIN nats_delivered d
         ON (m.tenant,m.agent,m.digest_id)=(d.tenant,d.agent,d.id)
         WHERE d.tenant=? AND d.agent=? AND d.thread=?''', (*ledger.key, ledger.thread))
-    mailbox = claude.store.rows('''SELECT id FROM nats_claude_inbox
+    mailbox = claude.store.rows('''SELECT id,move_unshown FROM nats_claude_inbox
         WHERE tenant=? AND agent=? AND session=? AND (surfaced!=0 OR body!='')
-        AND (surfaced=1 OR body!='')
-        UNION SELECT id FROM nats_claude_digests WHERE tenant=? AND agent=? AND session=?''',
-                               (*claude.route, *claude.route))
+        UNION SELECT id,0 FROM nats_claude_digests WHERE tenant=? AND agent=? AND session=? AND ?=0''',
+                               (*claude.route, *claude.route, carry_unsurfaced))
     acked.update(row['member_id'] for row in members)
-    return all(row['id'] in acked for row in mailbox)
+    return all(row['id'] in acked or (carry_unsurfaced and row['move_unshown']) for row in mailbox)
 
 
 def ci_completion_fingerprint(source, target, body):
@@ -1048,7 +1078,9 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
                     fetch_size = min(fetch_size, CLAUDE_PENDING_LIMIT - len(pending.messages))
                 if drain is not None and (request := drain.request) is not None:
                     fetch_size = 0
-                    if not request.is_set() and (pending is None or not pending.messages) and drained(ledger, claude):
+                    carry = claude is not None and drain.carry_claude
+                    if (not request.is_set() and (carry or pending is None or not pending.messages)
+                            and drained(ledger, claude, carry_unsurfaced=carry)):
                         request.set()
                 if fetch_size:
                     try:

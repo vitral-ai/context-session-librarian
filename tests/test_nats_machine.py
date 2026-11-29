@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import uuid
 
 from csl_bridge_store import BridgeError, Store, encode
-from csl_nats import ClaudeInbox, Client, Ledger, drained, receive_loop, start
+from csl_nats import ClaudeInbox, Client, Ledger, delivery_fingerprint, drained, message_text, receive_loop, start
 from csl_nats_machine import Machine, ReceiverDrain, ReceiverRun, Receivers, provision_loop, read_private, write_private
 
 
@@ -173,6 +173,86 @@ class MachineTests(unittest.TestCase):
                 (tenant,agent,session,id,fingerprint,body) VALUES (?,?,?,?,?,'')''',
                        (*claude.route, str(uuid.uuid4()), 'retired fixture'))
         self.assertTrue(drained(ledger, claude))
+
+    def test_claude_move_guard_transfers_only_unshown_mail_and_rolls_back_exactly(self):
+        with self.store.transaction() as db:
+            db.execute('INSERT INTO agents VALUES (?,?)', ('worker', self.thread))
+        ledger = Ledger(self.store, 'vi', 'worker', self.thread)
+        claude = ClaudeInbox(self.store, 'vi', 'worker', self.thread)
+        message, operation = str(uuid.uuid4()), str(uuid.uuid4())
+        envelope = {'id': message, 'kind': 'message', 'from': 'sender', 'to': 'worker',
+                    'body': 'unsurfaced fixture'}
+        body = message_text(envelope, self.config)
+        fingerprint = delivery_fingerprint(envelope)
+        with self.store.transaction() as db:
+            db.execute('''INSERT INTO nats_claude_inbox
+                (tenant,agent,session,id,fingerprint,body) VALUES (?,?,?,?,?,?)''',
+                       (*claude.route, message, fingerprint, encode([body])))
+        self.assertFalse(drained(ledger, claude))
+        self.assertTrue(claude.move_guard(operation, pause=True))
+        reopened = ClaudeInbox(self.store, 'vi', 'worker', self.thread)
+        self.assertFalse(reopened.move_guard(str(uuid.uuid4()), pause=True))
+        self.assertFalse(drained(ledger, reopened, carry_unsurfaced=True))
+        self.assertIsNone(reopened.stage(envelope, fingerprint, config_path=self.config))
+        self.assertTrue(drained(ledger, reopened, carry_unsurfaced=True))
+        seen = []
+        with patch('csl_bridge_claude_notify.wake') as wake:
+            reopened.wake_waiting(self.profile)
+            wake.assert_not_called()
+        self.assertFalse(reopened.surface(str, seen.append, 10, event='PostToolUse'))
+        self.assertEqual(seen, [])
+        reopened.move_guard(str(uuid.uuid4()), pause=False)
+        self.assertFalse(reopened.surface(str, seen.append, 10, event='PostToolUse'))
+        reopened.move_guard(operation, pause=False)
+        self.assertTrue(reopened.surface(str, seen.append, 10, event='PostToolUse'))
+        self.assertEqual(seen, [body])
+        self.assertFalse(drained(ledger, reopened, carry_unsurfaced=True))
+        ledger.delivered(message, 'fixture', self.thread)
+        ledger.mark(message, 'acked', 'fixture')
+        self.assertTrue(drained(ledger, reopened, carry_unsurfaced=True))
+        colliding = message[:8] + str(uuid.uuid4())[8:]
+        with self.store.transaction() as db:
+            db.execute('''INSERT INTO nats_claude_inbox
+                (tenant,agent,session,id,fingerprint,body) VALUES (?,?,?,?,?,?)''',
+                       (*claude.route, colliding, 'legacy partial digest', encode([body])))
+        self.assertFalse(drained(ledger, reopened, carry_unsurfaced=True))
+
+    def test_claude_move_drain_timeout_reopens_the_original_mailbox(self):
+        mailbox = Store(self.root / 'move-mailbox', create=True)
+        self.addCleanup(mailbox.close)
+        with mailbox.transaction() as db:
+            db.execute('INSERT INTO agents VALUES (?,?)', ('worker', self.thread))
+        claude = ClaudeInbox(mailbox, 'vi', 'worker', self.thread)
+        message, operation = str(uuid.uuid4()), str(uuid.uuid4())
+        with mailbox.transaction() as db:
+            db.execute('''INSERT INTO nats_claude_inbox
+                (tenant,agent,session,id,fingerprint,body) VALUES (?,?,?,?,?,?)''',
+                       (*claude.route, message, 'fixture', encode(['still queued'])))
+        endpoint = {'session': self.thread, 'cli': 'claude', 'mailbox_home': mailbox.home,
+                    'claude_config': self.profile}
+        settings = {'tenant': 'vi', 'agents': {'worker': endpoint}}
+        receivers = Receivers(self.connector, self.config)
+        run = ReceiverRun(Event(), Mock(), self.thread, ReceiverDrain(), Event())
+        receivers.running['worker'] = run
+        output = []
+
+        def timeout(_):
+            self.assertTrue(run.drain.carry_claude)
+            self.assertEqual(receivers.paused('worker')['state'], 'draining')
+            self.assertFalse(claude.surface(str, output.append, 10, event='PostToolUse'))
+            return False
+
+        with (patch.object(receivers, 'move_endpoint', return_value=(settings, endpoint)),
+              patch('csl_bridge_claude_notify.wake_incarnation', return_value=None),
+              patch('csl_nats_machine.Event') as event):
+            event.return_value.wait.side_effect = timeout
+            self.assertEqual(receivers.move_pause('worker', self.thread, operation),
+                             {'state': 'busy', 'step': 'source_drain'})
+        self.assertIsNone(receivers.paused('worker'))
+        self.assertIsNone(run.drain.request)
+        self.assertFalse(run.stop.is_set())
+        self.assertTrue(claude.surface(str, output.append, 10, event='PostToolUse'))
+        self.assertEqual(output, ['still queued'])
 
     def test_second_name_for_codex_thread_is_rejected_before_mutation(self):
         with self.store.transaction() as db:

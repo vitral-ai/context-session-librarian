@@ -76,6 +76,7 @@ def enrollment_credentials(jwt, seed, name):
 @dataclass
 class ReceiverDrain:
     request: Event | None = None
+    carry_claude: bool = False
 
 
 @dataclass
@@ -105,7 +106,7 @@ class Receivers:
     def start(self, settings, name, endpoint):
         with self.lock:
             previous = self.paused(name)
-            if previous:
+            if previous and previous['state'] != 'draining':
                 if previous['state'] != 'finished' or previous['session'] == endpoint['session']:
                     return Event()
                 with self.connector.store.transaction() as db:
@@ -167,11 +168,27 @@ class Receivers:
             route = ClaudeInbox(store, tenant, name, endpoint['session']).route
             rows = store.rows('''SELECT running,wake_pending FROM nats_claude_turns
                                  WHERE tenant=? AND agent=? AND session=?''', route)
-            pending = store.rows('''SELECT 1 FROM nats_claude_inbox
-                                    WHERE tenant=? AND agent=? AND session=? AND surfaced=0 AND body!='' LIMIT 1''', route)
-            return not pending and bool(rows and not rows[0]['running'] and not rows[0]['wake_pending'])
+            return bool(rows and not rows[0]['running'] and not rows[0]['wake_pending'])
         finally:
             store.close()
+
+    def claude_move_guard(self, settings, name, endpoint, operation, *, pause):
+        if endpoint.get('cli') != 'claude':
+            return True
+        from csl_nats import ClaudeInbox
+
+        store = Store(endpoint['mailbox_home'])
+        try:
+            inbox = ClaudeInbox(store, settings['tenant'], name, endpoint['session'])
+            return inbox.move_guard(operation, pause=pause)
+        finally:
+            store.close()
+
+    def release_move_drain(self, settings, name, endpoint, operation):
+        self.claude_move_guard(settings, name, endpoint, operation, pause=False)
+        with self.connector.store.transaction() as db:
+            db.execute("DELETE FROM nats_move_pauses WHERE agent=? AND operation=? AND state='draining'",
+                       (name, operation))
 
     def move_pause(self, name, session, operation, *, resume=False):
         name = agent_name(name, registration=True)
@@ -185,29 +202,44 @@ class Receivers:
             settings, endpoint = self.move_endpoint(name, session)
             if resume:
                 return self.resume_move(settings, name, endpoint, previous)
-            if previous:
+            if previous and previous['state'] != 'draining':
                 if previous['state'] == 'resuming':
                     return {'state': 'busy', 'step': 'receiver_resume'}
                 self.stop(name)
-                if self.source_idle(name, endpoint, settings['tenant']):
+                if (self.source_idle(name, endpoint, settings['tenant'])
+                        and self.claude_move_guard(settings, name, endpoint, operation, pause=True)):
                     return {'state': 'paused'}
                 return {'state': 'busy', 'step': 'source_idle'}
             if not self.source_idle(name, endpoint, settings['tenant']):
+                if previous:
+                    self.release_move_drain(settings, name, endpoint, operation)
                 return {'state': 'busy', 'step': 'source_idle'}
             if name not in self.running:
                 raise BridgeError('Move receiver is not running')
             drain = self.running[name].drain
             request = Event()
-            drain.request = request
+            with self.connector.store.transaction() as db:
+                db.execute("INSERT OR IGNORE INTO nats_move_pauses VALUES (?,?,?,'draining')",
+                           (name, session, operation))
+            paused = False
             try:
+                if not self.claude_move_guard(settings, name, endpoint, operation, pause=True):
+                    return {'state': 'busy', 'step': 'source_idle'}
+                drain.carry_claude = endpoint.get('cli') == 'claude'
+                drain.request = request
                 if not request.wait(6) or not self.source_idle(name, endpoint, settings['tenant']):
                     return {'state': 'busy', 'step': 'source_drain'}
                 with self.connector.store.transaction() as db:
-                    db.execute("INSERT INTO nats_move_pauses VALUES (?,?,?,'paused')", (name, session, operation))
+                    db.execute("UPDATE nats_move_pauses SET state='paused' WHERE agent=? AND operation=?",
+                               (name, operation))
+                paused = True
                 self.stop(name)
                 return {'state': 'paused'}
             finally:
                 drain.request = None
+                drain.carry_claude = False
+                if not paused:
+                    self.release_move_drain(settings, name, endpoint, operation)
 
     def move_commit(self, name, session, operation):
         from csl_agents import SENDER_ROUTES
@@ -247,8 +279,9 @@ class Receivers:
             return {'state': 'finished'}
 
     def resume_move(self, settings, name, endpoint, previous):
-        if previous and previous['state'] == 'paused':
-            self.stop(name)
+        if previous and previous['state'] in ('paused', 'draining'):
+            if previous['state'] == 'paused':
+                self.stop(name)
             with self.connector.store.transaction() as db:
                 db.execute("UPDATE nats_move_pauses SET state='resuming' WHERE agent=?", (name,))
         run = self.running.get(name)
@@ -259,6 +292,7 @@ class Receivers:
                 or not run.thread.is_alive() or run.stop.is_set()):
             return {'state': 'busy', 'step': 'receiver_ready'}
         if previous:
+            self.claude_move_guard(settings, name, endpoint, previous['operation'], pause=False)
             with self.connector.store.transaction() as db:
                 db.execute('DELETE FROM nats_move_pauses WHERE agent=?', (name,))
         return {'state': 'resumed'}
