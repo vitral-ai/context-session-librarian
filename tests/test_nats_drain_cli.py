@@ -67,6 +67,23 @@ class DrainTests(unittest.TestCase):
         self.assertEqual(self.events, ['start-and-verify', 'release', 'cancel'])
         self.assertFalse(self.timers)
 
+    def test_lease_stops_both_units_and_arms_a_two_unit_restart(self):
+        primary, standby = 'csl-codex-connector.service', 'csl-codex-connector-standby.service'
+        commands = []
+
+        def system(program, user, action, *args):
+            commands.append((program, action, args))
+            return self.system(program, user, action, *args)
+
+        with (patch.object(drain, 'connector_units', return_value=[primary, standby]),
+              patch.object(drain, 'system', side_effect=system)):
+            drain.manage(self.args, self.control, self.home, self.path)
+        arm, stop = commands
+        self.assertEqual(arm[0], 'systemd-run')
+        self.assertEqual(arm[2][-3], 'laptop')
+        self.assertEqual(arm[2][-1], '1')
+        self.assertEqual(stop, ('systemctl', 'stop', (primary, standby)))
+
     def test_renew_arms_replacement_before_cancelling_existing_timer(self):
         drain.manage(self.args, self.control, self.home, self.path)
         old, = self.timers

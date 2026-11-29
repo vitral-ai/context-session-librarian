@@ -1,0 +1,15 @@
+[Unit]
+Description=CSL connector standby
+After=network.target
+
+[Service]
+Type=exec
+EnvironmentFile=%E/csl/standby.env
+ExecStart=/usr/bin/env ${CSL_CONNECTOR_PYTHON} ${CSL_CONNECTOR_LAUNCHER} bridge --home ${CSL_CONNECTOR_HOME} run --wait-for-owner
+Restart=on-failure
+RestartSec=2s
+KillMode=control-group
+TimeoutStopSec=10s
+
+[Install]
+WantedBy=default.target
