@@ -796,7 +796,7 @@ func (s *Service) deliveryTick(ctx context.Context) error {
 	if err := s.sendReminders(ctx, now); err != nil {
 		return err
 	}
-	return errors.Join(heldErr, s.advanceWatches(ctx, entries, now), s.pruneFiles(ctx, entries), s.noticeQueued(ctx, entries, now))
+	return errors.Join(heldErr, s.advanceWatches(ctx, entries, now), s.pruneFiles(ctx, entries), s.noticeQueued(ctx, entries, now), s.refreshHierarchy(ctx))
 }
 
 // The publish intent records the earliest possible stream sequence. A

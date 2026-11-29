@@ -1465,6 +1465,72 @@ func TestOperatorMode(t *testing.T) {
 		})
 	}
 
+	t.Run("PublishedHierarchy", func(t *testing.T) {
+		coordinator := register("hierarchy-orch", "orchestrator")
+		worker := register("hierarchy-worker", "worker")
+		updates, err := worker.SubscribeSync("csl.vi.agent.hierarchy-worker.wake")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer updates.Unsubscribe()
+		if err := worker.FlushWithContext(ctx); err != nil {
+			t.Fatal(err)
+		}
+		policy := hierarchyPolicy{Owner: "Luis", Orchestrators: map[string]delegationEntry{
+			"hierarchy-orch": {Lane: "CSL comms", Since: "2026-11-29", Scopes: []string{"Pairs and onboarding"}},
+		}}
+		set := map[string]any{"action": "delegations-set", "delegations": policy}
+		call(worker, "ctl.admin.hierarchy-worker", set, "forbidden")
+		bad := hierarchyPolicy{Owner: "Luis", Orchestrators: map[string]delegationEntry{
+			"hierarchy-worker": {Lane: "CSL comms", Since: "2026-11-29"},
+		}}
+		call(owner, "ctl.admin.owner", map[string]any{"action": "delegations-set", "delegations": bad}, "invalid")
+		admin(set)
+		read := func(revision uint64) hierarchyDocument {
+			var result hierarchyDocument
+			raw := call(worker, "ctl.hierarchy.hierarchy-worker", map[string]uint64{"revision": revision}, "")
+			if err := json.Unmarshal(raw, &result); err != nil || result.Revision == 0 {
+				t.Fatalf("invalid hierarchy response: %s", raw)
+			}
+			return result
+		}
+		hint := func(revision uint64) {
+			t.Helper()
+			message, err := updates.NextMsgWithContext(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var fields map[string]uint64
+			if err := json.Unmarshal(message.Data, &fields); err != nil || fields["hierarchy_revision"] != revision || len(fields) != 1 {
+				t.Fatalf("unexpected hierarchy hint: %s", message.Data)
+			}
+		}
+		first := read(0)
+		for _, expected := range []string{"Luis alone decides", "CSL comms (since 2026-11-29)", "hierarchy-worker (worker, fixture)"} {
+			if !strings.Contains(first.Markdown, expected) {
+				t.Fatalf("hierarchy omitted %q: %s", expected, first.Markdown)
+			}
+		}
+		hint(first.Revision)
+		if same := read(first.Revision); same.Revision != first.Revision || same.Markdown != "" {
+			t.Fatalf("unchanged revision returned the document: %#v", same)
+		}
+		admin(map[string]any{"action": "set-coordinators", "name": "hierarchy-worker", "coordinators": []string{"hierarchy-orch"}})
+		call(coordinator, "ctl.set-reviewer.hierarchy-orch", map[string]string{"name": "hierarchy-worker"}, "")
+		if err := service.Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+		next := read(first.Revision)
+		if next.Revision <= first.Revision || !strings.Contains(next.Markdown, "coordinators hierarchy-orch. Reviewer for hierarchy-orch.") {
+			t.Fatalf("registry change did not advance hierarchy: %#v", next)
+		}
+		hint(next.Revision)
+		admin(set)
+		if same := read(next.Revision); same.Revision != next.Revision || same.Markdown != "" {
+			t.Fatalf("identical policy unexpectedly republished the file: %#v", same)
+		}
+	})
+
 	t.Run("MessageSnapshot", func(t *testing.T) {
 		const count = 512
 		want := make(map[string]uint64, count)

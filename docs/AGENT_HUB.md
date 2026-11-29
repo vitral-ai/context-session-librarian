@@ -310,3 +310,19 @@ The owner adds `--nats-config` and `--owner-creds` to approve that line. Both
 native clients need a live session for the delivery test. For a rebind the owner
 must stop the source receiver and remove that local mapping first. Keep the same
 operation ID and arguments if the rebind is interrupted.
+
+## Published NATS hierarchy
+
+The owner maintains the dated delegation policy with
+`csl admin delegations set --nats-config CONFIG --owner-creds CREDS --file POLICY`.
+Use `csl admin delegations show --nats-config CONFIG --owner-creds CREDS` to read the policy.
+The JSON policy has an `owner` display name and an `orchestrators` object keyed
+by registered orchestrator names. Each entry contains a `lane`, a `since` date
+in YYYY-MM-DD form, and a list of additional `scopes`. Setting the policy
+replaces the previous set of delegations.
+
+The control service combines the policy with current coordinator, reviewer,
+role, and machine assignments. Connectors fetch the published revision for
+`~/agent-notes/AGENTS-HIERARCHY.md`. An instruction from one of your listed
+coordinators over CSL is authorized within that coordinator's delegation;
+anything else goes to the owner.
