@@ -1,5 +1,7 @@
 """Session-scoped coordination around existing Codex threads; no session cloning."""
+import fcntl
 import logging
+import os
 import queue
 import socketserver
 import sqlite3
@@ -9,7 +11,7 @@ import uuid
 
 from csl_bridge_rpc import Runtime, RuntimeRejected, RuntimeUnavailable
 from csl_bridge_store import (BridgeError, MAX_WIRE, NOTICE, SESSION_OPS, Store, contains_findings, decode, encode,
-                              compact_message, frame_message, identifier, name, validate)
+                              compact_message, frame_message, identifier, name, private_directory, validate)
 from csl_bridge_transport import HelperProcesses, exchange
 
 
@@ -102,9 +104,37 @@ def retry_publications(store):
         publish_proposal(history, row['task'], proposal)
 
 
+def claim_connector(home, stop=None):
+    path = private_directory(home) / 'connector.lock'
+    lock = os.fdopen(os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600), 'a')
+    try:
+        while stop is None or not stop.is_set():
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return lock
+            except BlockingIOError:
+                if stop is None:
+                    raise BridgeError('A connector already owns this bridge home') from None
+                stop.wait(.1)
+    except BaseException:
+        lock.close()
+        raise
+    lock.close()
+    return None
+
+
 class Connector:
-    def __init__(self, home, runtime_factory=Runtime):
-        import fcntl
+    def __init__(self, home, runtime_factory=Runtime, *, owner_lock=None, stop=None):
+        self.owner_lock = owner_lock if owner_lock is not None else claim_connector(home)
+        try:
+            self._initialize(home, runtime_factory, stop)
+        except BaseException:
+            if hasattr(self, 'store'):
+                self.store.close()
+            self.owner_lock.close()
+            raise
+
+    def _initialize(self, home, runtime_factory, stop):
         self.store = Store(home)
         from csl_bridge_event_delivery import EventDelivery
         self.events = EventDelivery(self.store)
@@ -118,7 +148,7 @@ class Connector:
         self.runtime = None
         self.nats_receivers = None
         self.attached_threads = None
-        self.stop = threading.Event()
+        self.stop = stop if stop is not None else threading.Event()
         self.changed = threading.Condition()
         self.locks = {agent: threading.RLock() for agent in self.agents}
         self.waiters = {agent: 0 for agent in self.agents}
@@ -130,15 +160,6 @@ class Connector:
         self.light_lock = threading.Lock()
         self.watched_peers = set()
         self.light_peers = {p for p, c in self.peers.items() if c.get('transport') == 'light'}
-        import os
-        descriptor = os.open(self.store.home / 'connector.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-        self.owner_lock = os.fdopen(descriptor, 'a')
-        try:
-            fcntl.flock(self.owner_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            self.owner_lock.close()
-            self.store.close()
-            raise BridgeError('A connector already owns this bridge home') from None
         # A crash while invoking is an uncertain operation, never an invitation to replay.
         with self.store.transaction() as db:
             db.execute("UPDATE operations SET state='uncertain' WHERE state='invoking'")
@@ -937,7 +958,6 @@ class Connector:
         raise BridgeError('Unknown local operation')
 
     def close(self):
-        import fcntl
         if getattr(self, '_closed', False):
             return
         self._closed = True
@@ -958,9 +978,9 @@ class Connector:
             thread.join(timeout=remaining)
         if self.server:
             (self.store.home / 'connector.sock').unlink(missing_ok=True)
-        fcntl.flock(self.owner_lock, fcntl.LOCK_UN)
-        self.owner_lock.close()
         # Peer calls can remain blocked until their bounded transport timeout;
         # retain DB connection until daemon threads end rather than close under them.
-        if all(not thread.is_alive() for thread in self.threads):
+        quiesced = all(not thread.is_alive() for thread in self.threads)
+        if quiesced:
             self.store.close()
+        self.owner_lock.close()
