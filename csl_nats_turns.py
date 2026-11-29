@@ -17,10 +17,12 @@ def save_time(db, key, at):
 def prepare(db):
     db.execute('''CREATE TABLE IF NOT EXISTS nats_turn_events (
         seq INTEGER PRIMARY KEY, tenant TEXT NOT NULL, agent TEXT NOT NULL, session TEXT NOT NULL,
-        id TEXT NOT NULL UNIQUE, state TEXT NOT NULL, at TEXT NOT NULL, options TEXT)''')
+        id TEXT NOT NULL UNIQUE, state TEXT NOT NULL, at TEXT NOT NULL, options TEXT, failure TEXT)''')
     columns = {row['name'] for row in db.execute('PRAGMA table_info(nats_turn_events)')}
     if 'options' not in columns:
         db.execute('ALTER TABLE nats_turn_events ADD COLUMN options TEXT')
+    if 'failure' not in columns:
+        db.execute('ALTER TABLE nats_turn_events ADD COLUMN failure TEXT')
     db.execute('''CREATE INDEX IF NOT EXISTS nats_turn_route
         ON nats_turn_events(tenant, agent, session, seq)''')
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='nats_turn_clock' AND type='table'").fetchone():
@@ -52,6 +54,8 @@ def record(db, route, state, options=None):
 def complete(settings, agent, options):
     from csl_bridge_store import BridgeError, Store
 
+    if options.get('with') == agent:
+        raise BridgeError('Completion requires a different agent for --with')
     endpoint = settings['agents'][agent]
     home = endpoint['mailbox_home'] if endpoint.get('cli') == 'claude' else settings['connector_home']
     route = (settings['tenant'], agent, endpoint['session'])
@@ -64,7 +68,11 @@ def complete(settings, agent, options):
             prepare(db)
             event_id = record(db, route, 'complete', options)
         deadline = time.monotonic() + 20
-        while store.rows('SELECT 1 FROM nats_turn_events WHERE id=?', (event_id,)):
+        while rows := store.rows('SELECT failure FROM nats_turn_events WHERE id=?', (event_id,)):
+            if failure := rows[0]['failure']:
+                with store.transaction() as db:
+                    db.execute('DELETE FROM nats_turn_events WHERE id=?', (event_id,))
+                return {'id': event_id, 'state': 'failed', 'reason': failure}
             if time.monotonic() >= deadline:
                 return {'id': event_id, 'state': 'pending'}
             time.sleep(0.1)
@@ -78,7 +86,7 @@ async def report(client, store, route):
     from csl_bridge_store import BridgeError
 
     events = store.rows('''SELECT id,state,at,options FROM nats_turn_events
-        WHERE tenant=? AND agent=? AND session=? ORDER BY seq LIMIT 8''', route)
+        WHERE tenant=? AND agent=? AND session=? AND failure IS NULL ORDER BY seq LIMIT 8''', route)
     for event in events:
         options = event.pop('options')
         try:
@@ -96,6 +104,10 @@ async def report(client, store, route):
         except ControlRejected as error:
             if error.code == 'not_found' and str(error) == 'unknown control operation':
                 return False
+            if event['state'] == 'complete' and error.code in ('invalid', 'forbidden', 'not_found') and not error.uncertain:
+                with store.transaction() as db:
+                    db.execute('UPDATE nats_turn_events SET failure=? WHERE id=?', (error.code, event['id']))
+                continue
             raise
         if result.get('id') != event['id'] or result.get('state') != event['state']:
             raise BridgeError('Unexpected NATS turn receipt')

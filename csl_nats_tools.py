@@ -288,6 +288,8 @@ def command(args):
         print(encode(result))
         if result['state'] == 'pending':
             raise BridgeError('Completion queued locally; waiting for control acknowledgment')
+        if result['state'] == 'failed':
+            raise BridgeError('Control rejected completion (' + result['reason'] + ')')
         return
     result = call(args.nats_config, source, operation)
     if args.hub_action == 'latest':

@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import uuid
 
 from csl_bridge_hooks import surface_nats
-from csl_bridge_store import Store
+from csl_bridge_store import BridgeError, Store
 from csl_nats import Client, ControlRejected, receive_loop
 from csl_nats_turns import complete, prepare, record, report
 
@@ -155,6 +155,37 @@ class ControllerTurnTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(event['id'], result['id'])
         self.assertEqual(event['state'], 'complete')
         self.assertEqual(json.loads(event['options']), {'with': 'lead'})
+
+    async def test_definite_complete_refusal_does_not_strand_a_later_turn(self):
+        with self.store.transaction() as db:
+            completion = record(db, self.route, 'complete', {'with': self.route[1]})
+            record(db, self.route, 'running')
+        request = AsyncMock()
+        client = SimpleNamespace(ordered_complete=True, request=request)
+        with self.assertRaisesRegex(BridgeError, 'different agent'):
+            complete({}, self.route[1], {'with': self.route[1]})
+
+        async def response(operation, body, **kwargs):
+            if operation == 'ctl.complete':
+                raise ControlRejected('invalid', 'invalid pair')
+            return body
+
+        request.side_effect = response
+        self.assertTrue(await report(client, self.store, self.route))
+        self.assertEqual([call.args[0] for call in request.await_args_list], ['ctl.complete', 'ctl.turn'])
+        self.assertEqual(self.store.rows('SELECT id,failure FROM nats_turn_events'),
+                         [{'id': completion, 'failure': 'invalid'}])
+
+    async def test_unknown_outcome_leaves_complete_in_fifo(self):
+        with self.store.transaction() as db:
+            completion = record(db, self.route, 'complete', {})
+            record(db, self.route, 'running')
+        request = AsyncMock(side_effect=ControlRejected('invalid', 'control operation unavailable'))
+        with self.assertRaises(ControlRejected):
+            await report(SimpleNamespace(ordered_complete=True, request=request), self.store, self.route)
+        request.assert_awaited_once()
+        self.assertEqual(self.store.rows('SELECT failure FROM nats_turn_events WHERE id=?', (completion,)),
+                         [{'failure': None}])
 
     def test_claude_records_idle_only_when_stop_finishes_the_turn(self):
         from csl_nats import ClaudeInbox
