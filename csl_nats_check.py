@@ -3,7 +3,7 @@ import asyncio
 import uuid
 
 from csl_bridge_rpc import RuntimeRejected, RuntimeUnavailable
-from csl_bridge_store import BridgeError, identifier
+from csl_bridge_store import BridgeError, encode, identifier
 
 CHECK_BODY = 'CSL delivery check.'
 WAIT_SECONDS = 20
@@ -18,15 +18,17 @@ def readiness(connector, agent, endpoint):
         except (BridgeError, OSError):
             return 'agent_not_loaded'
         return None
-    if connector.agents.get(agent) != session or connector.store.agents().get(agent) != session:
+    if (connector.client_only or connector.agents.get(agent) != session
+            or connector.store.agents().get(agent) != session
+            or (connector.attached_threads is not None and session not in connector.attached_threads)):
         return 'agent_not_loaded'
     try:
-        current = connector.current(agent)
+        thread = connector.ready().call('thread/read', {'threadId': session, 'includeTurns': False})['thread']
+        if thread['id'] == session and thread['status']['type'] in ('active', 'idle'):
+            return None
     except (RuntimeUnavailable, RuntimeRejected, KeyError):
-        return 'agent_not_loaded'
-    if current['thread_id'] != session or current['status'] not in ('active', 'idle'):
-        return 'agent_not_loaded'
-    return None
+        pass
+    return 'agent_not_loaded'
 
 
 async def answer(client, ledger, message, envelope, subject, probe):
@@ -71,16 +73,41 @@ async def confirm(client, check_id, step):
         raise BridgeError('Unexpected NATS delivery check receipt')
 
 
-async def check(client, *, agent=None, machine=None):
+def owner_check(args):
+    from csl_nats import run_cli
+    from csl_nats_enrollment import with_owner
+
+    if args.source or args.hub_config or not args.nats_config:
+        raise BridgeError('Owner checks require --nats-config without --from or --hub-config')
+
+    async def operation(client):
+        return await check(client, agent=args.agent, machine=args.machine, owner=True)
+
+    try:
+        result = run_cli(with_owner(args.nats_config, args.owner_creds, operation))
+    except BridgeError:
+        raise
+    except Exception as error:
+        raise BridgeError(f'Owner check outcome unconfirmed ({type(error).__name__})') from None
+    print(encode(result))
+    return 0
+
+
+async def check(client, *, agent=None, machine=None, owner=False):
     from csl_nats import ControlRejected, agent_name
     from csl_nats_enrollment import machine as machine_name
     from nats.errors import TimeoutError as NatsTimeout
+
+    async def dispatch(body, **options):
+        if owner:
+            return await client.request('ctl.admin', dict(body, action='check'), **options)
+        return await client.request('ctl.check', body, **options)
 
     if agent:
         names = [agent_name(agent, registration=True)]
     else:
         selector = {'machine': machine_name(machine)} if machine else {}
-        discovery = await client.request('ctl.check', selector)
+        discovery = await dispatch(selector)
         names = sorted({agent_name(row['name'], registration=True) for row in discovery['agents']})
     loop = asyncio.get_running_loop()
     deadline = loop.time() + WAIT_SECONDS
@@ -88,7 +115,7 @@ async def check(client, *, agent=None, machine=None):
 
     async def request(body):
         async with concurrency:
-            return await client.request('ctl.check', body, timeout=2)
+            return await dispatch(body, timeout=2)
 
     async def one(target):
         check_id = str(uuid.uuid4())

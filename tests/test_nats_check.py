@@ -1,3 +1,5 @@
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 from pathlib import Path
 import sys
@@ -10,6 +12,42 @@ import uuid
 from csl_bridge_store import BridgeError, Store
 from csl_nats import ControlRejected, Ledger, receive_one, recover_acks
 from csl_nats_check import check, readiness
+
+
+class OwnerCheckTests(unittest.TestCase):
+    def test_owner_machine_check_reuses_authenticated_admin_connection(self):
+        from codex_sessions import build_parser
+        from csl_agents import execute
+
+        args = build_parser().parse_args(['agents', 'check', '--machine', 'laptop',
+                                         '--nats-config', '/fixture/config.json', '--owner-creds', '/fixture/owner'])
+        operations = []
+
+        async def request(verb, body, **_):
+            self.assertEqual(verb, 'ctl.admin')
+            self.assertEqual(body['action'], 'check')
+            operations.append(body)
+            if body.get('machine') == 'laptop':
+                return {'agents': [{'name': 'worker', 'machine': 'laptop'}]}
+            if 'to' in body:
+                return {'id': body['id'], 'state': 'queued', 'times': {}}
+            return {'id': body['id'], 'state': 'replied', 'times': {'replied': 'fixture'}}
+
+        async def owner(config, credentials, operation):
+            self.assertEqual((config, credentials), (Path('/fixture/config.json'), Path('/fixture/owner')))
+            return await operation(SimpleNamespace(request=request))
+
+        output = StringIO()
+        with (patch('csl_nats_enrollment.with_owner', side_effect=owner) as connection,
+              patch.dict(sys.modules, {'nats.errors': SimpleNamespace(TimeoutError=TimeoutError)}),
+              patch('csl_nats_check.asyncio.sleep', AsyncMock()),
+              redirect_stdout(output)):
+            execute(args)
+        connection.assert_awaited_once()
+        self.assertEqual(operations[0], {'action': 'check', 'machine': 'laptop'})
+        self.assertEqual(operations[1]['to'], 'worker')
+        self.assertEqual(operations[2], {'action': 'check', 'id': operations[1]['id']})
+        self.assertEqual(json.loads(output.getvalue())['agents'][0]['state'], 'replied')
 
 
 class CheckTests(unittest.IsolatedAsyncioTestCase):
@@ -107,10 +145,15 @@ class CheckTests(unittest.IsolatedAsyncioTestCase):
 
     def test_provider_readiness_is_session_bound(self):
         thread = str(uuid.uuid4())
+        runtime = Mock()
+        runtime.call.return_value = {'thread': {'id': thread, 'status': {'type': 'active'}}}
         connector = SimpleNamespace(agents={'worker': thread}, store=SimpleNamespace(agents=lambda: {'worker': thread}),
-                                    current=Mock(return_value={'thread_id': thread, 'status': 'idle'}))
+                                    client_only=False, attached_threads={thread}, ready=lambda: runtime)
         self.assertIsNone(readiness(connector, 'worker', {'session': thread}))
+        runtime.call.assert_called_once_with('thread/read', {'threadId': thread, 'includeTurns': False})
         self.assertEqual(readiness(connector, 'worker', {'session': str(uuid.uuid4())}), 'agent_not_loaded')
+        runtime.call.return_value['thread']['status']['type'] = 'notLoaded'
+        self.assertEqual(readiness(connector, 'worker', {'session': thread}), 'agent_not_loaded')
         with patch('csl_bridge_claude_notify.endpoint') as endpoint:
             self.assertIsNone(readiness(connector, 'worker', {
                 'cli': 'claude', 'session': thread, 'claude_config': '/fixture',

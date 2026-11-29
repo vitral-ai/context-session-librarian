@@ -404,6 +404,9 @@ def _execute(args):
     if args.hub_action in ('onboard', 'offboard', 'rebind'):
         from csl_nats_enrollment import execute
         return execute(args)
+    if args.hub_action == 'check' and args.owner_creds:
+        from csl_nats_check import owner_check
+        return owner_check(args)
     hub_config = getattr(args, 'hub_config', None)
     if args.hub_action == 'list':
         args.hub_action = 'status'
@@ -551,6 +554,7 @@ def add_commands(subparsers, _):
     latest.add_argument('name', nargs='?', help='Show only this counterpart.')
     check = sub.add_parser('check', help='Check agent delivery without starting a model turn.')
     add_options(check)
+    check.add_argument('--owner-creds', type=Path, help='Use the machine-local owner credential for fleet-wide checks.')
     selection = check.add_mutually_exclusive_group()
     selection.add_argument('--machine')
     selection.add_argument('--agent')

@@ -53,7 +53,7 @@ def request_for(args):
     return request
 
 
-async def call_owner(path, credentials, request):
+async def with_owner(path, credentials, operation):
     try:
         from nats.errors import Error
     except ImportError:
@@ -75,10 +75,17 @@ async def call_owner(path, credentials, request):
                 await close_best_effort(client.connection)
             raise
         try:
-            return await client.request('ctl.admin', request, timeout=OWNER_TIMEOUT)
+            return await operation(client)
         finally:
             await close_best_effort(client.connection)
     raise BridgeError('No configured NATS broker answered the owner control probe')
+
+
+async def call_owner(path, credentials, request):
+    async def operation(client):
+        return await client.request('ctl.admin', request, timeout=OWNER_TIMEOUT)
+
+    return await with_owner(path, credentials, operation)
 
 
 def execute(args):
