@@ -153,7 +153,7 @@ class Receivers:
         from csl_bridge_claude_notify import wake_incarnation
         from csl_nats import ClaudeInbox
 
-        live = wake_incarnation(endpoint['session'], endpoint['claude_config'], missing_ok=True)
+        wake_incarnation(endpoint['session'], endpoint['claude_config'], missing_ok=True)
         store = Store(endpoint['mailbox_home'])
         try:
             route = ClaudeInbox(store, tenant, name, endpoint['session']).route
@@ -161,7 +161,7 @@ class Receivers:
                                  WHERE tenant=? AND agent=? AND session=?''', route)
             pending = store.rows('''SELECT 1 FROM nats_claude_inbox
                                     WHERE tenant=? AND agent=? AND session=? AND surfaced=0 AND body!='' LIMIT 1''', route)
-            return not pending and (live is None or bool(rows and not rows[0]['running'] and not rows[0]['wake_pending']))
+            return not pending and bool(rows and not rows[0]['running'] and not rows[0]['wake_pending'])
         finally:
             store.close()
 
