@@ -184,6 +184,39 @@ class MachineTests(unittest.TestCase):
         self.assertEqual(set(self.receivers.start.call_args.args[0]['agents']), {'entrant'})
         self.assertEqual(self.store.rows('SELECT name FROM nats_provisioning'), [{'name': 'worker'}])
 
+    def test_bad_claude_binding_and_credentials_leave_healthy_receivers_available(self):
+        raw = read_private(self.config)
+        for name in ('claude-mismatch', 'claude-missing-key', 'claude-healthy'):
+            session = str(uuid.uuid4())
+            credentials = self.root / (name + '.creds')
+            if name != 'claude-missing-key':
+                write_private(credentials, 'synthetic credential')
+            mailbox = Store(self.root / name, create=True)
+            try:
+                actual = str(uuid.uuid4()) if name == 'claude-mismatch' else session
+                with mailbox.transaction() as db:
+                    db.execute('INSERT INTO agents VALUES (?,?)', (name, actual))
+            finally:
+                mailbox.close()
+            raw['agents'][name] = {'cli': 'claude', 'session': session,
+                                   'credentials': str(credentials), 'mailbox_home': str(mailbox.home),
+                                   'claude_config': str(self.profile)}
+        credentials = self.root / 'codex-healthy.creds'
+        write_private(credentials, 'synthetic credential')
+        raw['agents']['codex-healthy'] = {'session': self.thread, 'credentials': str(credentials)}
+        self.connector.agents['codex-healthy'] = self.thread
+        write_private(self.config, encode(raw))
+
+        with (patch.dict(os.environ, {'CSL_NATS_MACHINE_CONFIG': ''}),
+              patch.dict(sys.modules, {'nats': SimpleNamespace()}),
+              self.assertLogs('csl_nats', level='WARNING') as warnings):
+            start(self.connector, self.config)
+        self.assertEqual(set(self.connector.nats_receivers.running), {'claude-healthy', 'codex-healthy'})
+        self.assertEqual(self.connector.spawn.call_count, 2)
+        self.assertIn('claude-missing-key', warnings.output[0])
+        self.assertIn('claude-mismatch', warnings.output[1])
+        self.assertEqual(read_private(self.config), raw)
+
     def test_machine_stop_cancels_pending_progress_without_stopping_siblings(self):
         self.connector.stop = Event()
         stop, ready = Event(), Event()

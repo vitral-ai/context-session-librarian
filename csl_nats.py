@@ -89,7 +89,7 @@ def private_file(path):
     return path
 
 
-def config(path, *, load_agents=True, excluded_agents=()):
+def config(path, *, load_agents=True, excluded_agents=(), quarantine=False):
     try:
         settings = json.loads(private_file(path).read_text(encoding='utf-8'))
         if set(settings) != {'tenant', 'servers', 'cafile', 'connector_home', 'agents'}:
@@ -103,24 +103,41 @@ def config(path, *, load_agents=True, excluded_agents=()):
                     url.query or url.fragment or (url.scheme == 'tls' and url.path not in ('', '/'))):
                 raise ValueError
         settings['connector_home'] = Path(settings['connector_home']).expanduser().absolute()
-        settings['agents'] = {agent: endpoint for agent, endpoint in settings['agents'].items()
-                              if load_agents and agent not in excluded_agents}
-        for agent, endpoint in settings['agents'].items():
-            agent_name(agent, registration=True)
-            fields = {'credentials', 'session'}
-            if endpoint.get('cli', 'codex') == 'claude':
-                fields |= {'cli', 'mailbox_home', 'claude_config'}
-                for key in ('mailbox_home', 'claude_config'):
-                    endpoint[key] = Path(endpoint[key]).expanduser().absolute()
-            elif endpoint.get('cli') == 'codex':
-                fields.add('cli')
-            if set(endpoint) != fields:
-                raise ValueError
-            identifier(endpoint['session'])
-            endpoint['credentials'] = private_file(endpoint['credentials'])
+        agents = settings['agents']
+        settings['agents'] = {}
+        if not isinstance(agents, dict):
+            raise ValueError
+        if load_agents:
+            for agent, endpoint in agents.items():
+                if agent in excluded_agents:
+                    continue
+                try:
+                    validate_endpoint(agent, endpoint)
+                except (BridgeError, OSError, AttributeError, KeyError, ValueError, TypeError) as error:
+                    if not quarantine:
+                        raise
+                    LOG.warning('Quarantined invalid NATS receiver configuration for %r (%s)',
+                                agent, type(error).__name__)
+                    continue
+                settings['agents'][agent] = endpoint
         return settings
     except (AttributeError, KeyError, ValueError, TypeError) as error:
         raise BridgeError('Invalid NATS adapter configuration') from error
+
+
+def validate_endpoint(agent, endpoint):
+    agent_name(agent, registration=True)
+    fields = {'credentials', 'session'}
+    if endpoint.get('cli', 'codex') == 'claude':
+        fields |= {'cli', 'mailbox_home', 'claude_config'}
+        for key in ('mailbox_home', 'claude_config'):
+            endpoint[key] = Path(endpoint[key]).expanduser().absolute()
+    elif endpoint.get('cli') == 'codex':
+        fields.add('cli')
+    if set(endpoint) != fields:
+        raise ValueError
+    identifier(endpoint['session'])
+    endpoint['credentials'] = private_file(endpoint['credentials'])
 
 
 def body_text(value):
@@ -1071,7 +1088,7 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
 def start(connector, config_path):
     config_path = Path(config_path).expanduser().absolute()
     machine_config = os.environ.get('CSL_NATS_MACHINE_CONFIG')
-    settings = config(config_path, load_agents=not machine_config)
+    settings = config(config_path, load_agents=False)
     if connector.client_only or settings['connector_home'] != connector.store.home:
         raise BridgeError('NATS adapter requires the configured native Codex connector home')
     try:
@@ -1083,20 +1100,27 @@ def start(connector, config_path):
     receivers = Receivers(connector, config_path)
     connector.nats_receivers = receivers
     machine = Machine(receivers, machine_config) if machine_config else None
-    if machine:
-        failed = machine.resume_pending()
-        settings = config(config_path, excluded_agents=failed)
+    failed = machine.resume_pending() if machine else ()
+    settings = config(config_path, excluded_agents=failed, quarantine=True)
+    healthy = {}
     for agent, endpoint in settings['agents'].items():
-        if endpoint.get('cli') == 'claude':
-            store = Store(endpoint['mailbox_home'])
-            try:
-                ClaudeInbox(store, settings['tenant'], agent, endpoint['session'])
-            finally:
-                store.close()
-        elif connector.agents.get(agent) != endpoint['session']:
-            raise BridgeError(f'NATS registration does not match the local thread for {agent}')
+        try:
+            if endpoint.get('cli') == 'claude':
+                store = Store(endpoint['mailbox_home'])
+                try:
+                    ClaudeInbox(store, settings['tenant'], agent, endpoint['session'])
+                finally:
+                    store.close()
+            elif connector.agents.get(agent) != endpoint['session']:
+                raise BridgeError('NATS registration does not match the local thread')
+        except (BridgeError, OSError, sqlite3.Error) as error:
+            LOG.warning('Quarantined NATS receiver %s after local binding validation (%s)',
+                        agent, type(error).__name__)
+            continue
+        healthy[agent] = endpoint
 
-    for agent, endpoint in settings['agents'].items():
+    settings['agents'] = healthy
+    for agent, endpoint in healthy.items():
         receivers.start(settings, agent, endpoint)
     if machine:
         connector.spawn(lambda: asyncio.run(provision_loop(machine, settings)))
