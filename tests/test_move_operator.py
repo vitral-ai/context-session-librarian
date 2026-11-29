@@ -31,6 +31,7 @@ class MoveOperatorTests(unittest.TestCase):
             root = Path(directory)
             process = root / 'proc' / '123'
             (process / 'fd').mkdir(parents=True)
+            (process / 'fdinfo').mkdir()
             (process / 'comm').write_text('codex\n')
             arguments = process / 'cmdline'
             arguments.write_bytes(b'codex\0resume\0--all\0')
@@ -38,7 +39,11 @@ class MoveOperatorTests(unittest.TestCase):
             rollout.touch()
             unrelated = root / f'rollout-{TARGET}.jsonl'
             unrelated.touch()
+            self.assertTrue(codex_source_may_be_open(SOURCE, rollout, proc=process.parent))
             (process / 'fd' / '3').symlink_to(unrelated)
+            (process / 'fdinfo' / '3').write_text('flags:\t0100000\n')
+            self.assertTrue(codex_source_may_be_open(SOURCE, rollout, proc=process.parent))
+            (process / 'fdinfo' / '3').write_text('flags:\t0100001\n')
             self.assertTrue(codex_source_may_be_open(SOURCE, proc=process.parent))
             self.assertFalse(codex_source_may_be_open(SOURCE, rollout, proc=process.parent))
             (process / 'fd' / '4').symlink_to(rollout)

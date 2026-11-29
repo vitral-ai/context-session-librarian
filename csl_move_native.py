@@ -73,18 +73,34 @@ def codex_may_resume(args, session):
     return True
 
 
-def rollout_open(process, rollout, identity):
+def rollout_confirms_other_session(process, session, identity):
     # Native resume retains an append descriptor. Compare the inode, and also
     # the pathname in case a writer still holds a replaced or unlinked rollout.
+    other_writer = False
     for fd in (process / 'fd').iterdir():
         try:
-            target = os.readlink(fd)
+            target = Path(os.readlink(fd).removesuffix(' (deleted)'))
             info = fd.stat()
         except FileNotFoundError:
             continue  # closed while we inspected it
-        if (info.st_dev, info.st_ino) == identity or target.removesuffix(' (deleted)') == str(rollout):
-            return True
-    return False
+        if ((info.st_dev, info.st_ino) == identity
+                or target.name.endswith(f'{session}.jsonl')):
+            return False
+        if (stat.S_ISREG(info.st_mode) and
+                re.fullmatch(r'rollout-.*[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.jsonl', target.name)):
+            try:
+                fields = (process / 'fdinfo' / fd.name).read_text().splitlines()
+                current = fd.stat()
+            except FileNotFoundError:
+                continue
+            if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+                continue
+            for line in fields:
+                if line.startswith('flags:'):
+                    flags = int(line.split(':', 1)[1], 8)
+                    other_writer |= (flags & os.O_ACCMODE) in (os.O_WRONLY, os.O_RDWR)
+                    break
+    return other_writer
 
 
 def codex_source_may_be_open(session, rollout=None, *, proc=Path('/proc')):
@@ -109,7 +125,7 @@ def codex_source_may_be_open(session, rollout=None, *, proc=Path('/proc')):
                 if any(expected in token.lower() for token in args[1:]):
                     return True
                 if codex_may_resume(args, session):
-                    if identity is None or rollout_open(process, rollout, identity):
+                    if identity is None or not rollout_confirms_other_session(process, session, identity):
                         return True
         except (FileNotFoundError, ProcessLookupError):
             continue
