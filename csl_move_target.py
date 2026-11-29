@@ -71,12 +71,12 @@ def import_target(packages, operation, provider, source, cwd, login, *, runtime=
     return target
 
 
-def target_command(provider, target, *, runtime=None, settings=None, model=None, permission_mode=None):
+def target_command(provider, target, cwd, *, runtime=None, settings=None, model=None, permission_mode=None):
     target = identifier(target)
     if provider == 'codex':
         if runtime is None or not Path(runtime).is_absolute():
             raise BridgeError('Move requires a local shared app-server socket')
-        return ['codex', 'resume', '--remote', 'unix://' + str(runtime),
+        return ['codex', 'resume', '--remote', 'unix://' + str(runtime), '--cd', str(cwd),
                 '--dangerously-bypass-approvals-and-sandbox', '-c', 'approval_policy=never',
                 '-c', 'sandbox_mode=danger-full-access', target]
     if provider == 'claude':
@@ -89,7 +89,7 @@ def target_command(provider, target, *, runtime=None, settings=None, model=None,
 
 def launch_target(machine, provider, target, cwd, operation, **options):
     operation = identifier(operation)
-    argv = target_command(provider, target, **options)
+    argv = target_command(provider, target, cwd, **options)
     if machine == 'laptop':
         # Laptop sessions are opened by the owner in a terminal window.
         return {'state': 'owner_start', 'argv': argv, 'cwd': str(cwd),
@@ -106,20 +106,46 @@ def launch_target(machine, provider, target, cwd, operation, **options):
     return {'state': 'started', 'session': target, 'socket': socket_name}
 
 
-def native_ready(provider, session, runtime, claude_config):
+def waiting_for_codex_cwd(operation):
+    """Recognize the startup picker on the isolated target without copying its output."""
+    try:
+        pane = subprocess.run(
+            ['tmux', '-L', 'csl-move-' + operation, 'capture-pane', '-p', '-t', '=agent:0.0',
+             '-S', '0', '-E', '24'],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=2, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    screen = pane.stdout.lower()
+    return pane.returncode == 0 and all(
+        part in screen for part in (b'working directory', b'session dir', b'current dir')
+    )
+
+
+def native_readiness(provider, session, cwd, runtime, claude_config):
     session = identifier(session)
     try:
         if provider == 'claude':
             from csl_bridge_claude_notify import wake_incarnation
-            return bool(wake_incarnation(session, claude_config))
+            return 'ready' if wake_incarnation(session, claude_config) else None
         connection = Runtime(runtime)
         try:
-            thread = connection.call('thread/read', {'threadId': session}, timeout=2)['thread']
-            return thread['id'] == session and thread['status']['type'] in ('idle', 'active')
+            thread = connection.call('thread/read', {'threadId': session, 'includeTurns': False}, timeout=2)['thread']
+            if thread['id'] != session or thread['status']['type'] not in ('idle', 'active'):
+                return None
+            observed = thread.get('cwd')
+            if not isinstance(observed, str) or not Path(observed).is_absolute():
+                return 'target_cwd_mismatch'
+            try:
+                if Path(observed).resolve(strict=True) != Path(cwd).resolve(strict=True):
+                    return 'target_cwd_mismatch'
+            except (OSError, RuntimeError, ValueError):
+                return 'target_cwd_mismatch'
+            return 'ready'
         finally:
             connection.close()
     except (BridgeError, OSError, RuntimeRejected, RuntimeUnavailable):
-        return False
+        return None
 
 
 def target_hooks(path, agent, session, mailbox, launcher, tenant):
@@ -176,10 +202,16 @@ def stage_locked(manifest, packages, operation, machine, provider, source, cwd, 
     if state['phase'] == 'importing':
         raise BridgeError('Move target import outcome unconfirmed')
     target = identifier(state['target'])
-    if native_ready(provider, target, runtime, claude_config):
+    readiness = native_readiness(provider, target, cwd, runtime, claude_config)
+    if readiness == 'ready':
         return {'state': 'ready', 'thread': target}
+    if readiness == 'target_cwd_mismatch':
+        return {'state': 'busy', 'step': readiness, 'thread': target}
     if state['phase'] == 'starting':
-        return {'state': 'busy', 'step': 'target_ready', 'thread': target}
+        step = 'target_ready'
+        if machine == 'threadripper' and provider == 'codex' and waiting_for_codex_cwd(operation):
+            step = 'target_cwd_prompt'
+        return {'state': 'busy', 'step': step, 'thread': target}
     settings = None
     if provider == 'claude':
         if hook_binding is None:
