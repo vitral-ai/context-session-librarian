@@ -112,6 +112,9 @@ class MachineTests(unittest.TestCase):
                 self.assertEqual(reopened.move_pause('worker', self.thread, operation, resume=True),
                                  {'state': 'busy', 'step': 'receiver_ready'})
             self.assertEqual(reopened.paused('worker')['state'], 'resuming')
+            with patch.object(reopened.running['worker'].ready, 'wait', return_value=True):
+                self.assertEqual(reopened.move_pause('worker', self.thread, operation, resume=True),
+                                 {'state': 'busy', 'step': 'receiver_ready'})
             reopened.running['worker'].ready.set()
             self.assertEqual(reopened.move_pause('worker', self.thread, operation, resume=True),
                              {'state': 'resumed'})
@@ -189,6 +192,7 @@ class MachineTests(unittest.TestCase):
         inbox = ClaudeInbox(self.store, 'vi', 'worker', self.thread)
 
         async def fetch(*args, **kwargs):
+            self.assertTrue(ready.is_set())
             stop.set()
             return []
 
@@ -202,7 +206,7 @@ class MachineTests(unittest.TestCase):
             asyncio.run(asyncio.wait_for(
                 receive_loop(self.connector, settings, 'worker', self.thread, self.config, inbox,
                              stop=stop, ready=ready), timeout=1))
-        self.assertTrue(ready.is_set())
+        self.assertFalse(ready.is_set())
         self.assertFalse(self.connector.stop.is_set())
         connection.close.assert_awaited_once()
 

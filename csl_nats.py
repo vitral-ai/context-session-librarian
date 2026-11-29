@@ -989,6 +989,8 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
         except errors as error:
             LOG.warning('NATS adapter %s will reconnect (%s)', agent, type(error).__name__)
         finally:
+            if ready is not None:
+                ready.clear()
             if progress:
                 progress.cancel()
                 await asyncio.gather(progress, return_exceptions=True)

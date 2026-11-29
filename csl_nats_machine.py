@@ -202,7 +202,8 @@ class Receivers:
         if previous and (run is None or run.stop.is_set() or not run.thread.is_alive()):
             self.stop(name)
             run = self.start_receiver(settings, name, endpoint)
-        if run is None or not run.ready.wait(PROVISION_WAIT) or not run.thread.is_alive() or run.stop.is_set():
+        if (run is None or not run.ready.wait(PROVISION_WAIT) or not run.ready.is_set()
+                or not run.thread.is_alive() or run.stop.is_set()):
             return {'state': 'busy', 'step': 'receiver_ready'}
         if previous:
             with self.connector.store.transaction() as db:
