@@ -133,7 +133,9 @@ class MachineTests(unittest.TestCase):
         settings = {'tenant': 'vi', 'agents': {'worker': {'credentials': Path('/fixture/creds')}}}
         with (patch.dict(sys.modules, {'nats.errors': SimpleNamespace(Error=ConnectionError, TimeoutError=TimeoutError)}),
               patch.object(Client, 'connect_active', AsyncMock(return_value=client)),
-              patch('csl_nats_renewal.renew_if_due', AsyncMock(return_value=False))):
+              patch('csl_nats_renewal.renew_if_due', AsyncMock(return_value=False)),
+              patch('csl_nats_hierarchy.HierarchySubscription.start', AsyncMock()),
+              patch('csl_nats_hierarchy.HierarchySubscription.refresh', AsyncMock())):
             asyncio.run(asyncio.wait_for(
                 receive_loop(self.connector, settings, 'worker', self.thread, self.config, inbox,
                              stop=stop, ready=ready), timeout=1))
