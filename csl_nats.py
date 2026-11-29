@@ -440,6 +440,10 @@ class Client:
         message = await self.connection.request(
             f'{self.root}.{operation}.{self.agent}', encode(body).encode('utf-8'), headers=headers, timeout=timeout,
         )
+        if operation == 'ctl.hierarchy':
+            from csl_nats_hierarchy import MAX_FRAME
+            if len(message.data) > MAX_FRAME:
+                raise BridgeError('Hierarchy response exceeds 64 KiB')
         result = json.loads(message.data)
         if operation == 'ctl.latest' and isinstance(result, list):
             return result

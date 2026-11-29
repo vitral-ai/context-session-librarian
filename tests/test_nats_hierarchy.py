@@ -67,6 +67,46 @@ class HierarchyTests(unittest.IsolatedAsyncioTestCase):
             await HierarchySubscription(self.client, self.document).refresh()
         self.assertFalse(self.path.exists())
 
+    async def test_large_document_installs_only_after_final_utf8_page(self):
+        self.document.install(1, '# Previous')
+        first = 'á' * 23_000
+        second = 'ñ' * 23_000
+        self.client.request.side_effect = [
+            {'revision': 2, 'markdown': first, 'next_offset': 46_000},
+            {'revision': 2, 'markdown': second},
+        ]
+        subscription = HierarchySubscription(self.client, self.document)
+        await subscription.refresh()
+        self.assertEqual(self.document.current(), 1)
+        await subscription.refresh()
+        self.client.request.assert_awaited_with('ctl.hierarchy', {'revision': 2, 'offset': 46_000})
+        self.assertTrue(self.path.read_text().startswith(first + second))
+        self.assertEqual(self.document.current(), 2)
+        self.assertFalse(subscription.pending)
+
+    async def test_changed_revision_discards_partial_snapshot(self):
+        self.document.install(1, '# Previous')
+        self.client.request.side_effect = [
+            {'revision': 2, 'markdown': 'Á', 'next_offset': 2},
+            {'revision': 3, 'restart': True},
+            {'revision': 3, 'markdown': '# New'},
+        ]
+        subscription = HierarchySubscription(self.client, self.document)
+        await subscription.refresh()
+        await subscription.refresh()
+        self.assertEqual(self.document.current(), 1)
+        await subscription.refresh()
+        self.client.request.assert_awaited_with('ctl.hierarchy', {'revision': 1})
+        self.assertTrue(self.path.read_text().startswith('# New'))
+        self.assertEqual(self.document.current(), 3)
+
+    async def test_invalid_offset_does_not_move_revision(self):
+        self.document.install(1, '# Previous')
+        self.client.request.return_value = {'revision': 2, 'markdown': 'Á', 'next_offset': 1}
+        with self.assertRaisesRegex(BridgeError, 'page offset'):
+            await HierarchySubscription(self.client, self.document).refresh()
+        self.assertEqual(self.document.current(), 1)
+
     def test_stale_and_other_tenant_responses_cannot_replace_file(self):
         self.document.install(4, '# Current')
         self.document.install(3, '# Earlier')

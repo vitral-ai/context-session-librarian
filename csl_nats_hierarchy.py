@@ -10,8 +10,8 @@ from tempfile import NamedTemporaryFile
 
 from csl_bridge_store import BridgeError, encode
 
-MAX_DOCUMENT = 64 * 1024
-MARKER = re.compile(r'\n<!-- CSL hierarchy ([a-z0-9-]+) ([0-9]+) -->\n\Z')
+MAX_FRAME = 64 * 1024
+MARKER = re.compile(rb'\n<!-- CSL hierarchy ([a-z0-9-]+) ([0-9]+) -->\n\Z')
 LOG = logging.getLogger(__name__)
 
 
@@ -45,22 +45,22 @@ class Hierarchy:
 
     def current(self):
         try:
-            with os.fdopen(os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK),
-                           encoding='utf-8') as stream:
+            with os.fdopen(os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
                 info = os.fstat(stream.fileno())
                 if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
                     raise BridgeError('Hierarchy requires an owned regular file without shared write access')
-                marker = MARKER.search(stream.read(MAX_DOCUMENT + 150))
+                stream.seek(max(0, info.st_size - 150))
+                marker = MARKER.search(stream.read(150))
         except FileNotFoundError:
             return 0
         if marker is None:
             return 0
-        if marker[1] != self.tenant:
+        if marker[1] != self.tenant.encode('ascii'):
             raise BridgeError('Hierarchy file belongs to a different NATS tenant')
         return revision(int(marker[2]))
 
     def install(self, new_revision, markdown):
-        if not isinstance(markdown, str) or not markdown.strip() or len(markdown.encode('utf-8')) > MAX_DOCUMENT:
+        if not isinstance(markdown, str) or not markdown.strip():
             raise BridgeError('Invalid hierarchy document')
         with self.locked():
             if new_revision <= self.current():
@@ -94,6 +94,12 @@ class HierarchySubscription:
         self.hinted = 0
         self.subscription = None
         self.subscribed = False
+        self.transfer_revision = 0
+        self.transfer = bytearray()
+
+    def reset_transfer(self):
+        self.transfer_revision = 0
+        self.transfer.clear()
 
     async def refresh(self, *, reconcile=False):
         from csl_nats import ControlRejected
@@ -101,18 +107,50 @@ class HierarchySubscription:
         if not (self.pending or reconcile):
             return
         current = self.document.current()
+        if self.transfer_revision <= current:
+            self.reset_transfer()
+        expected = self.transfer_revision
+        offset = len(self.transfer)
+        request = {'revision': expected, 'offset': offset} if expected else (
+            {'revision': current} if current else {})
         try:
-            response = await self.client.request('ctl.hierarchy', {'revision': current} if current else {})
+            response = await self.client.request('ctl.hierarchy', request)
         except ControlRejected as error:
             if error.code == 'not_found' and str(error) == 'unknown control operation':
+                self.reset_transfer()
                 self.pending = False
                 return
+            if error.code == 'invalid' and expected:
+                self.reset_transfer()
             raise
-        if len(encode(response).encode('utf-8')) > MAX_DOCUMENT:
+        if len(encode(response).encode('utf-8')) > MAX_FRAME:
+            self.reset_transfer()
             raise BridgeError('Hierarchy response exceeds 64 KiB')
         remote = revision(response.get('revision'))
+        if expected and remote != expected and response.get('restart') is True:
+            self.reset_transfer()
+            self.pending = True
+            return
+        if (expected and remote != expected) or 'restart' in response:
+            self.reset_transfer()
+            raise BridgeError('Invalid hierarchy page revision')
         if remote > current:
-            self.document.install(remote, response.get('markdown'))
+            markdown = response.get('markdown')
+            if not isinstance(markdown, str) or not markdown:
+                self.reset_transfer()
+                raise BridgeError('Invalid hierarchy page')
+            page = markdown.encode('utf-8')
+            if 'next_offset' in response:
+                following = response['next_offset']
+                if type(following) is not int or following != offset + len(page):
+                    self.reset_transfer()
+                    raise BridgeError('Invalid hierarchy page offset')
+                self.transfer.extend(page)
+                self.transfer_revision = remote
+                self.pending = True
+                return
+            self.document.install(remote, (self.transfer + page).decode('utf-8'))
+            self.reset_transfer()
         self.pending = self.hinted > remote
 
     async def start(self):
