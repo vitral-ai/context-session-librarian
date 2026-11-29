@@ -261,6 +261,8 @@ func (s *Service) control(ctx context.Context, caller, verb string, body []byte)
 		return s.requestEnrollment(ctx, caller, agent, body)
 	case "move":
 		return s.requestMove(ctx, caller, agent, body)
+	case "move_retention":
+		return s.moveRetention(ctx, caller, agent, body)
 	case "pairs":
 		var request pairRequest
 		if err := decode(body, &request); err != nil {

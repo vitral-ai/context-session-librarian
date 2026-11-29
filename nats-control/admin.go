@@ -19,6 +19,8 @@ type adminRequest struct {
 	History       *hubHistoryRow `json:"history,omitempty"`
 	ID            string         `json:"id,omitempty"`
 	FromMachine   string         `json:"from_machine,omitempty"`
+	Thread        string         `json:"thread,omitempty"`
+	Transcript    string         `json:"transcript,omitempty"`
 	Offset        int64          `json:"offset,omitempty"`
 	Allowed       []string       `json:"allowed,omitempty"`
 	From          string         `json:"from,omitempty"`
