@@ -1,6 +1,7 @@
 import json
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -44,6 +45,39 @@ class ControllerTurnTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls[1].args, ('ctl.turn', original))
         self.assertEqual([call.args[1]['state'] for call in calls], ['running', 'running', 'idle'])
         self.assertEqual(reopened.rows('SELECT tenant FROM nats_turn_events'), [{'tenant': 'other'}])
+
+    async def test_wall_clock_rollback_after_ack_and_restart_keeps_increasing_time(self):
+        now = datetime(2026, 11, 29, 12, tzinfo=timezone.utc)
+        request = AsyncMock(side_effect=lambda operation, body, **kwargs: body)
+        with patch('csl_nats_turns.datetime', wraps=datetime) as clock:
+            clock.now.return_value = now
+            with self.store.transaction() as db:
+                record(db, self.route, 'idle')
+            await report(SimpleNamespace(request=request), self.store, self.route)
+            self.assertEqual(self.store.rows('SELECT * FROM nats_turn_events'), [])
+            reopened = Store(self.store.home)
+            self.addCleanup(reopened.close)
+            clock.now.return_value = now - timedelta(minutes=10)
+            with reopened.transaction() as db:
+                prepare(db)
+                record(db, self.route, 'running')
+            await report(SimpleNamespace(request=request), reopened, self.route)
+        first, second = [call.args[1] for call in request.await_args_list]
+        self.assertEqual(datetime.fromisoformat(second['at']) - datetime.fromisoformat(first['at']),
+                         timedelta(microseconds=1))
+
+    def test_migration_normalizes_existing_fifo_without_changing_ids(self):
+        with self.store.transaction() as db:
+            db.execute('DROP TABLE nats_turn_clock')
+            fixtures = [(str(uuid.uuid4()), 'idle', '2026-11-29T12:00:00+00:00'),
+                        (str(uuid.uuid4()), 'running', '2026-11-29T11:50:00+00:00')]
+            db.executemany('INSERT INTO nats_turn_events(tenant,agent,session,id,state,at) VALUES (?,?,?,?,?,?)',
+                           [(*self.route, *event) for event in fixtures])
+            prepare(db)
+        events = self.store.rows('SELECT id,at FROM nats_turn_events ORDER BY seq')
+        self.assertEqual([event['id'] for event in events], [event[0] for event in fixtures])
+        self.assertEqual(events[0]['at'], fixtures[0][2])
+        self.assertEqual(events[1]['at'], '2026-11-29T12:00:00.000001+00:00')
 
     async def test_older_control_keeps_transition_for_after_upgrade(self):
         with self.store.transaction() as db:
