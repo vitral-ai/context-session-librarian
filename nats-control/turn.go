@@ -16,7 +16,7 @@ func (s *Service) recordTurn(ctx context.Context, caller string, body []byte, ag
 	}
 	now := s.clock().UTC()
 	if (event.State != "running" && event.State != "idle") || !messageID.MatchString(event.ID) ||
-		event.At.IsZero() || event.At.After(now.Add(time.Minute)) {
+		event.At.IsZero() {
 		return nil, invalid("invalid turn state event")
 	}
 	result := sendResult{ID: event.ID, State: event.State}
@@ -27,7 +27,7 @@ func (s *Service) recordTurn(ctx context.Context, caller string, body []byte, ag
 	}
 	agent.TurnID, agent.TurnAt = event.ID, event.At.UTC()
 	if agent.TurnState != event.State {
-		agent.TurnState, agent.TurnRecorded, agent.TurnSince = event.State, now, agent.TurnAt
+		agent.TurnState, agent.TurnRecorded = event.State, now
 	}
 	agent.LastSeen = now
 	agent.AdapterSeen = now
@@ -40,4 +40,41 @@ func (s *Service) recordTurn(ctx context.Context, caller string, body []byte, ag
 		return nil, err
 	}
 	return result, nil
+}
+
+func (s *Service) complete(ctx context.Context, caller string, body []byte, agent Agent, revision uint64) (any, error) {
+	var request struct {
+		Task string    `json:"task,omitempty"`
+		With string    `json:"with,omitempty"`
+		ID   string    `json:"id,omitempty"`
+		At   time.Time `json:"at,omitempty"`
+	}
+	if err := decode(body, &request); err != nil {
+		return nil, err
+	}
+	ordered := request.ID != "" || !request.At.IsZero()
+	result := sendResult{ID: request.ID, State: "complete"}
+	if ordered {
+		if !messageID.MatchString(request.ID) || request.At.IsZero() {
+			return nil, invalid("ordered complete requires an event ID and time")
+		}
+		if request.ID == agent.TurnID || !request.At.After(agent.TurnAt) {
+			return result, nil
+		}
+		agent.TurnID, agent.TurnAt = request.ID, request.At.UTC()
+	}
+	if err := s.completePairs(ctx, caller, request.With); err != nil {
+		return nil, err
+	}
+	agent.TaskComplete, agent.Status, agent.LastSeen = true, "idle", s.clock().UTC()
+	if agent.Role == "worker" {
+		agent.TeamFreeAt = agent.LastSeen
+	}
+	if err := writeState(ctx, s.state, "agent."+caller, agent, revision); err != nil {
+		return nil, err
+	}
+	if ordered {
+		return result, nil
+	}
+	return agent, nil
 }

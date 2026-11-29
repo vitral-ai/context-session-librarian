@@ -188,7 +188,7 @@ func renderTeamStatus(coordinator string, workers []teamWorker, lastSent map[[2]
 		sent := lastSent[[2]string{name, coordinator}].Envelope
 		waiting := sent.ID != "" && !replied[[3]string{name, coordinator, sent.ID}]
 		eligibleIdle := agent.TurnState == "idle" && !agent.TurnRecorded.After(slot)
-		since := agent.TurnSince.UTC().Format(time.RFC3339)
+		since := agent.TurnRecorded.UTC().Format(time.RFC3339)
 		switch {
 		case !now.Before(agent.AdapterSeen.Add(teamOfflineAfter)):
 			lines = append(lines, name+": offline")

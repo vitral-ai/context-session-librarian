@@ -1548,12 +1548,21 @@ func TestOperatorMode(t *testing.T) {
 		unrelated.ID, unrelated.To, unrelated.Body = randomID(), "team-codex", "An unrelated update."
 		call(group, "send.team-group", unrelated, "")
 		turn(claude, "team-claude", "running", now)
-		call(claude, "ctl.complete.team-claude", map[string]string{}, "")
+		futureOrder := now.Add(24 * time.Hour)
+		completeID := randomID()
+		completion := map[string]any{"id": completeID, "at": futureOrder}
+		for range 2 {
+			var reply sendResult
+			if err := json.Unmarshal(call(claude, "ctl.complete.team-claude", completion, ""), &reply); err != nil || reply != (sendResult{completeID, "complete"}) {
+				t.Fatalf("unexpected ordered complete acknowledgment: %#v, %v", reply, err)
+			}
+		}
+		turn(claude, "team-claude", "running", futureOrder.Add(-time.Microsecond))
 		advance(time.Second)
-		turn(claude, "team-claude", "idle", now)
+		turn(claude, "team-claude", "idle", futureOrder.Add(time.Microsecond))
 		advance(15*time.Minute - time.Second)
 		turn(codex, "team-codex", "idle", now)
-		turn(claude, "team-claude", "idle", now)
+		turn(claude, "team-claude", "idle", futureOrder.Add(2*time.Microsecond))
 		tick()
 		_, body = read("team-group", true)
 		if !strings.Contains(body, "team-codex: waiting on you") || !strings.Contains(body, "team-claude: free (complete)") {
@@ -1579,6 +1588,12 @@ func TestOperatorMode(t *testing.T) {
 		_, body = read("team-group", true)
 		if strings.Contains(body, "waiting on you") || !strings.Contains(body, "still idle: team-codex") {
 			t.Fatalf("expected exact reply to clear the waiting entry: %s", body)
+		}
+		turn(claude, "team-claude", "running", futureOrder.Add(3*time.Microsecond))
+		call(claude, "ctl.complete.team-claude", completion, "")
+		agent, _, err := readState[Agent](ctx, service.state, "agent.team-claude")
+		if err != nil || agent.TurnState != "running" || !agent.TeamFreeAt.IsZero() || !agent.TurnRecorded.Equal(now) {
+			t.Fatalf("new running did not clear free or a replay reverted it: %#v, %v", agent, err)
 		}
 	})
 
