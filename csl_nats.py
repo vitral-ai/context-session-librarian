@@ -634,12 +634,27 @@ def drained(ledger, claude, *, carry_unsurfaced=False):
     members = ledger.store.rows('''SELECT member_id FROM nats_digest_members m JOIN nats_delivered d
         ON (m.tenant,m.agent,m.digest_id)=(d.tenant,d.agent,d.id)
         WHERE d.tenant=? AND d.agent=? AND d.thread=?''', (*ledger.key, ledger.thread))
-    mailbox = claude.store.rows('''SELECT id FROM nats_claude_inbox
-        WHERE tenant=? AND agent=? AND session=? AND (surfaced!=0 OR (?=0 AND body!=''))
-        UNION SELECT id FROM nats_claude_digests WHERE tenant=? AND agent=? AND session=? AND ?=0''',
-                               (*claude.route, carry_unsurfaced, *claude.route, carry_unsurfaced))
+    mailbox = claude.store.rows('''SELECT id,body,surfaced FROM nats_claude_inbox
+        WHERE tenant=? AND agent=? AND session=? AND (surfaced!=0 OR body!='')
+        UNION SELECT id,'',1 FROM nats_claude_digests WHERE tenant=? AND agent=? AND session=? AND ?=0''',
+                               (*claude.route, *claude.route, carry_unsurfaced))
     acked.update(row['member_id'] for row in members)
-    return all(row['id'] in acked for row in mailbox)
+    return all(row['id'] in acked or (carry_unsurfaced and unshown_claude_member(row)) for row in mailbox)
+
+
+def unshown_claude_member(row):
+    if row['surfaced']:
+        return False
+    try:
+        parts = json.loads(row['body'])
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(parts, list) or len(parts) != 1 or not isinstance(parts[0], str):
+        return False
+    # A pre-member-schema digest may have a tail of one unshown item after
+    # partial rendering. Its frame names the item's ID, not the stored digest.
+    header = parts[0].partition('\n')[0]
+    return header.startswith('CSL from ') and header.endswith(f" ({row['id'][:8]}):")
 
 
 def ci_completion_fingerprint(source, target, body):

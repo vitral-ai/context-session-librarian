@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 import uuid
 
-from csl_bridge_store import BridgeError, Store, encode
+from csl_bridge_store import BridgeError, Store, encode, frame_message
 from csl_nats import ClaudeInbox, Client, Ledger, drained, receive_loop, start
 from csl_nats_machine import Machine, ReceiverDrain, ReceiverRun, Receivers, provision_loop, read_private, write_private
 
@@ -180,10 +180,11 @@ class MachineTests(unittest.TestCase):
         ledger = Ledger(self.store, 'vi', 'worker', self.thread)
         claude = ClaudeInbox(self.store, 'vi', 'worker', self.thread)
         message, operation = str(uuid.uuid4()), str(uuid.uuid4())
+        body = frame_message('sender', message, None, 'unsurfaced fixture')
         with self.store.transaction() as db:
             db.execute('''INSERT INTO nats_claude_inbox
                 (tenant,agent,session,id,fingerprint,body) VALUES (?,?,?,?,?,?)''',
-                       (*claude.route, message, 'fixture', encode(['unsurfaced fixture'])))
+                       (*claude.route, message, 'fixture', encode([body])))
         self.assertFalse(drained(ledger, claude))
         self.assertTrue(claude.move_guard(operation, pause=True))
         reopened = ClaudeInbox(self.store, 'vi', 'worker', self.thread)
@@ -199,11 +200,16 @@ class MachineTests(unittest.TestCase):
         self.assertFalse(reopened.surface(str, seen.append, 10, event='PostToolUse'))
         reopened.move_guard(operation, pause=False)
         self.assertTrue(reopened.surface(str, seen.append, 10, event='PostToolUse'))
-        self.assertEqual(seen, ['unsurfaced fixture'])
+        self.assertEqual(seen, [body])
         self.assertFalse(drained(ledger, reopened, carry_unsurfaced=True))
         ledger.delivered(message, 'fixture', self.thread)
         ledger.mark(message, 'acked', 'fixture')
         self.assertTrue(drained(ledger, reopened, carry_unsurfaced=True))
+        with self.store.transaction() as db:
+            db.execute('''INSERT INTO nats_claude_inbox
+                (tenant,agent,session,id,fingerprint,body) VALUES (?,?,?,?,?,?)''',
+                       (*claude.route, str(uuid.uuid4()), 'legacy partial digest', encode([body])))
+        self.assertFalse(drained(ledger, reopened, carry_unsurfaced=True))
 
     def test_claude_move_drain_timeout_reopens_the_original_mailbox(self):
         mailbox = Store(self.root / 'move-mailbox', create=True)
