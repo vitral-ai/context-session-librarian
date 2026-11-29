@@ -6,6 +6,7 @@ import subprocess
 
 from csl_bridge_store import BridgeError, encode, identifier, private_directory
 from csl_bridge_transport import local_call
+from csl_move_flow import MovePreparationError
 from csl_move_native import source_process
 from csl_move_source import export_source, finish_source, pause_request, verify_source
 from csl_move_target import preflight_target, stage_target, target_operation
@@ -104,8 +105,11 @@ def endpoint(root, operation, request):
         raise BridgeError('The move source no longer matches the pinned binding')
     claude_config = binding.get('claude_config')
     if action == 'export':
-        result = export_source(bridge, root, host['launcher'], name, provider, source, operation,
-                               claude_config=claude_config)
+        try:
+            result = export_source(bridge, root, host['launcher'], name, provider, source, operation,
+                                   claude_config=claude_config)
+        except MovePreparationError as error:
+            return {'state': 'failed', 'step': error.detail['reason'], **error.detail}
         # Package path is reconstructed from the local configured root.
         return {key: value for key, value in result.items() if key != 'bundle'}
     if action == 'verify':

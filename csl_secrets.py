@@ -110,7 +110,8 @@ class SecretReview:
         if announce:
             print(NOTICE, file=sys.stderr)
         if self.findings and not (self.allow or self.scrub) and not sys.stdin.isatty():
-            raise ValueError("Possible secrets found; non-interactive export requires --allow-secrets to retain findings or --scrub-secrets to scrub them locally. No ZIP was created.")
+            count = len(self.findings)
+            raise ValueError(f"Possible secrets found ({count}); non-interactive export requires --allow-secrets to retain findings or --scrub-secrets to scrub them locally. No ZIP was created.")
         for number, (secret, finding) in enumerate(self.findings.items(), 1):
             print(f"Possible secret {number}: {finding['kind']}; {finding['location']}; value [MASKED]; detections={finding['count']}", file=sys.stderr)
             if self.allow or self.scrub:

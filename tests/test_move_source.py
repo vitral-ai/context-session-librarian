@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from csl_bridge_store import BridgeError
+from csl_move_flow import MovePreparationError
 from csl_move_source import export_source
 
 
@@ -64,3 +65,16 @@ class MoveSourceTests(unittest.TestCase):
             with self.assertRaisesRegex(BridgeError, 'history changed'):
                 export_source(*args)
             exporter.assert_called_once()
+
+    def test_noninteractive_secret_review_reports_only_count(self):
+        stderr = b'csl export: Possible secrets found (3); non-interactive export requires a decision\n'
+        with (TemporaryDirectory() as directory,
+              patch('csl_move_source.local_call', return_value={'state': 'paused'}),
+              patch('csl_move_source.source_process', return_value=None),
+              patch('csl_move_source.source_stamp', return_value=(1,)),
+              patch('csl_move_source.subprocess.run', return_value=SimpleNamespace(returncode=2, stderr=stderr))):
+            args = ('/bridge', directory, '/csl', 'worker', 'codex', SESSION, OPERATION)
+            with self.assertRaises(MovePreparationError) as error:
+                export_source(*args)
+            self.assertEqual(error.exception.detail, {'reason': 'export_secret_findings', 'count': 3})
+            self.assertFalse((Path(directory) / 'outgoing' / (OPERATION + '.csl.zip')).exists())
