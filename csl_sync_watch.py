@@ -169,6 +169,21 @@ def pass_error(stderr):
     return None, False
 
 
+def send_stop_notice(args, code):
+    if code == 'invalid_stop_notice_config' or not (args.notice_from and args.notice_machine):
+        return
+    body = f'CSL collector on {args.notice_machine} stopped ({code}); sign the collector in again.'
+    command = [sys.executable, str(Path(__file__).with_name('codex_sessions.py')), 'send',
+               '--from', args.notice_from, '--to', 'comms-orchestrator', '--text', body]
+    try:
+        outcome = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, timeout=20, check=False)
+        if outcome.returncode:
+            raise OSError('not confirmed')
+    except (OSError, subprocess.TimeoutExpired):
+        print(json.dumps({'state': 'notice_unconfirmed'}), file=sys.stderr, flush=True)
+
+
 def watch(args, state, hints):
     """Keep one installation lock while each independent interpreter runs a pass."""
     backoff = 1

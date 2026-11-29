@@ -125,6 +125,24 @@ class WatchTests(unittest.TestCase):
         })
         self.assertEqual(self.state.get('last_error'), 'refresh_outcome_unknown')
 
+    def test_watch_terminal_notice_uses_one_approved_local_send(self):
+        from codex_sessions import main
+        from csl_sync_watch import WATCH_TERMINAL_EXIT
+
+        failure = '{"state":"stopped","error":"refresh_outcome_unknown","retryable":false}'
+        with (patch('csl_sync_watch.run_pass', return_value=(2, '', failure, 123)),
+              patch('csl_version.build_version', return_value='fixture'),
+              patch('csl_sync_watch.subprocess.run', return_value=subprocess.CompletedProcess([], 0)) as send,
+              redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exited):
+            main(['sync', '--home', str(self.state.root), 'watch',
+                  '--notice-from', 'worker-fixture', '--notice-machine', 'threadripper'])
+        self.assertEqual(exited.exception.code, WATCH_TERMINAL_EXIT)
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[0][2:], [
+            'send', '--from', 'worker-fixture', '--to', 'comms-orchestrator', '--text',
+            'CSL collector on threadripper stopped (refresh_outcome_unknown); sign the collector in again.',
+        ])
+
     def test_safe_retryable_error_keeps_the_existing_backoff(self):
         failure = '{"state":"stopped","error":"registry_unavailable","retryable":true}'
         with (patch('csl_sync_watch.run_pass', return_value=(2, '', failure, 123)) as run,

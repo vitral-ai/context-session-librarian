@@ -462,6 +462,13 @@ KillMode=control-group
 WantedBy=default.target
 ```
 
+To notify comms-orchestrator on a terminal stop, add
+`--notice-from LOCAL_AGENT --notice-machine MACHINE` to `ExecStart`. Use an
+enrolled sender with an approved pair to comms-orchestrator. The collector
+attempts one send per terminal stop and keeps exit 78 if it cannot confirm
+the notice.
+
+
 Enable only if desired using `systemctl --user daemon-reload` and
 `systemctl --user enable --now csl-sync`; stop/disable it before signing out.
 Authentication failures still require human sign-in; do not configure an aggressive
