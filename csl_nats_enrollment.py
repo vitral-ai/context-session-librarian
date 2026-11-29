@@ -115,6 +115,10 @@ def execute(args):
             return await client.request('ctl.onboard', request)
 
         result = call(path, source, onboard)
+    if args.hub_action == 'onboard' and result.get('state') != 'failed':
+        from csl_nats_hierarchy import HIERARCHY_PATH
+
+        result = dict(result, hierarchy=HIERARCHY_PATH)
     print(encode(result))
     if result.get('state') == 'failed':
         raise BridgeError('Enrollment failed at ' + str(result.get('step', 'unknown')))

@@ -27,7 +27,7 @@ class EnrollmentTests(unittest.TestCase):
               patch.object(Client, 'connect_active', new=AsyncMock(return_value=client)),
               redirect_stdout(io.StringIO()) as stdout):
             self.assertEqual(main(argv), 0)
-        self.assertEqual(json.loads(stdout.getvalue()), reply)
+        self.assertEqual(json.loads(stdout.getvalue()), dict(reply, hierarchy='~/agent-notes/AGENTS-HIERARCHY.md'))
         request.assert_awaited_once_with('ctl.onboard', {
             'action': 'onboard', 'name': 'worker', 'cli': 'claude', 'machine': 'laptop',
             'thread': self.thread, 'coordinator': 'alice', 'pairs': ['alice', 'bob'],

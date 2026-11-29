@@ -1,11 +1,62 @@
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from csl_bridge_store import BridgeError
-from csl_nats_hierarchy import Hierarchy, HierarchySubscription
+from csl_nats_hierarchy import (INSTRUCTIONS, Hierarchy, HierarchySubscription, has_instructions,
+                                install_instructions, instruction_paths)
+
+
+class InstructionTests(unittest.TestCase):
+    def test_insert_preserves_existing_bytes_mode_and_repeat_does_not_rewrite(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / 'AGENTS.md'
+            before = b'\xef\xbb\xbf# Existing instructions\r\n\r\nKeep this text.\r\n'
+            path.write_bytes(before)
+            path.chmod(0o640)
+            install_instructions(path)
+            after = path.read_bytes()
+            self.assertTrue(has_instructions(after))
+            self.assertTrue(after.startswith(b'\xef\xbb\xbf' + INSTRUCTIONS.replace(b'\n', b'\r\n')))
+            self.assertTrue(after.endswith(before[3:]))
+            original = path.stat()
+            install_instructions(path)
+            self.assertEqual(path.read_bytes(), after)
+            self.assertEqual(path.stat().st_ino, original.st_ino)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+
+    def test_missing_file_is_private_and_symlink_is_never_followed(self):
+        with TemporaryDirectory() as directory:
+            target = Path(directory) / 'CLAUDE.md'
+            install_instructions(target)
+            self.assertEqual(target.read_bytes(), INSTRUCTIONS)
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+            link = Path(directory) / 'AGENTS.md'
+            link.symlink_to(target)
+            with self.assertRaises(OSError):
+                install_instructions(link)
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(target.read_bytes(), INSTRUCTIONS)
+
+    def test_native_homes_include_existing_override_and_explicit_claude_profile(self):
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            with patch.dict(os.environ, {'HOME': directory, 'CODEX_HOME': str(home / 'codex'),
+                                         'CLAUDE_CONFIG_DIR': str(home / 'claude')}):
+                (home / 'codex').mkdir()
+                (home / 'codex/AGENTS.override.md').touch()
+                paths = instruction_paths(home / 'profile')
+            self.assertEqual(set(paths), {home / part for part in (
+                '.codex/AGENTS.md', 'codex/AGENTS.md', 'codex/AGENTS.override.md',
+                '.claude/CLAUDE.md', 'claude/CLAUDE.md', 'profile/CLAUDE.md',
+            )})
+
+    def test_fenced_example_is_not_an_active_hierarchy_section(self):
+        self.assertFalse(has_instructions(b'```markdown\n' + INSTRUCTIONS + b'```\n'))
+        self.assertTrue(has_instructions(b'# Other instructions\n\n' + INSTRUCTIONS))
 
 
 class HierarchyTests(unittest.IsolatedAsyncioTestCase):

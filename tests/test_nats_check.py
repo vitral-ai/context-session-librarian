@@ -92,6 +92,19 @@ class CheckTests(unittest.IsolatedAsyncioTestCase):
         self.client.request.assert_awaited_once_with('ctl.check_result',
             {'id': self.message_id, 'state': 'failed', 'step': 'agent_not_loaded'})
 
+    async def test_missing_instructions_reported_after_delivered_and_ack(self):
+        steps = []
+        self.client.receipt.side_effect = lambda _id, state: steps.append(state)
+        self.message.ack_sync.side_effect = lambda **_: steps.append('jetstream')
+        self.client.request.side_effect = lambda verb, body: steps.append(verb) or body
+        with patch('csl_nats_hierarchy.instruction_paths', return_value=(self.home / 'missing.md',)):
+            await receive_one(self.client, self.ledger, self.message, self.deliver,
+                              check_probe=lambda: readiness(None, 'worker', {'session': self.thread}))
+        self.assertEqual(steps, ['delivered', 'jetstream', 'acked', 'ctl.check_result'])
+        self.client.request.assert_awaited_once_with('ctl.check_result',
+            {'id': self.message_id, 'state': 'failed', 'step': 'hierarchy_instructions_missing'})
+        self.deliver.assert_not_called()
+
     async def test_broker_ack_failure_has_no_control_ack_or_terminal_result(self):
         probe = Mock(return_value=None)
         self.message.ack_sync.side_effect = TimeoutError
@@ -146,6 +159,9 @@ class CheckTests(unittest.IsolatedAsyncioTestCase):
         self.message.ack_sync.assert_not_awaited()
 
     def test_provider_readiness_is_session_bound(self):
+        from csl_nats_hierarchy import INSTRUCTIONS
+
+        files = self.enterContext(patch('csl_nats_hierarchy.read_instructions', return_value=(INSTRUCTIONS, 0o600)))
         thread = str(uuid.uuid4())
         runtime = Mock()
         runtime.call.return_value = {'thread': {'id': thread, 'status': {'type': 'active'}}}
@@ -153,6 +169,10 @@ class CheckTests(unittest.IsolatedAsyncioTestCase):
                                     client_only=False, attached_threads={thread}, ready=lambda: runtime)
         self.assertIsNone(readiness(connector, 'worker', {'session': thread}))
         runtime.call.assert_called_once_with('thread/read', {'threadId': thread, 'includeTurns': False})
+        files.return_value = b'# Other instructions\n', 0o600
+        self.assertEqual(readiness(connector, 'worker', {'session': thread}), 'hierarchy_instructions_missing')
+        runtime.call.assert_called_once()
+        files.return_value = INSTRUCTIONS, 0o600
         self.assertEqual(readiness(connector, 'worker', {'session': str(uuid.uuid4())}), 'agent_not_loaded')
         runtime.call.return_value['thread']['status']['type'] = 'notLoaded'
         self.assertEqual(readiness(connector, 'worker', {'session': thread}), 'agent_not_loaded')
