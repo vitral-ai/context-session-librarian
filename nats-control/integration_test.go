@@ -1529,6 +1529,44 @@ func TestOperatorMode(t *testing.T) {
 		if same := read(next.Revision); same.Revision != next.Revision || same.Markdown != "" {
 			t.Fatalf("identical policy unexpectedly republished the file: %#v", same)
 		}
+		for i := range 480 {
+			name := fmt.Sprintf("hierarchy-growth-%03d", i)
+			agent := Agent{Role: "worker", CLI: "codex", Machine: strings.Repeat("x", 120), Delivery: "immediate"}
+			if err := writeState(ctx, service.state, "agent."+name, agent, 0); err != nil {
+				t.Fatal(err)
+			}
+		}
+		paged := read(next.Revision)
+		if paged.Revision <= next.Revision || paged.NextOffset == 0 || paged.NextOffset != len(paged.Markdown) {
+			t.Fatalf("roster growth did not publish a new paged revision: %d offset %d", paged.Revision, paged.NextOffset)
+		}
+		follow := func(revision uint64, offset int, expected string) hierarchyDocument {
+			t.Helper()
+			raw := call(worker, "ctl.hierarchy.hierarchy-worker", map[string]any{"revision": revision, "offset": offset}, expected)
+			var page hierarchyDocument
+			if err := json.Unmarshal(raw, &page); err != nil || len(raw) > maxHierarchy {
+				t.Fatalf("invalid encoded page with %d bytes: %v", len(raw), err)
+			}
+			return page
+		}
+		follow(paged.Revision, 10000000, "invalid")
+		joined := paged.Markdown
+		for offset := paged.NextOffset; offset != 0; {
+			page := follow(paged.Revision, offset, "")
+			if page.Revision != paged.Revision || page.Restart || page.Markdown == "" {
+				t.Fatal("failed to continue across hierarchy pages")
+			}
+			joined += page.Markdown
+			offset = page.NextOffset
+		}
+		if len(joined) <= maxHierarchy || !strings.Contains(joined, "hierarchy-growth-479") {
+			t.Fatal("paged hierarchy omitted valid roster growth")
+		}
+		register("hierarchy-after-page", "worker")
+		restart := follow(paged.Revision, paged.NextOffset, "")
+		if !restart.Restart || restart.Revision <= paged.Revision || restart.Markdown != "" {
+			t.Fatalf("changed document did not require restart: %#v", restart)
+		}
 	})
 
 	t.Run("MessageSnapshot", func(t *testing.T) {

@@ -2,14 +2,17 @@ package control
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/nats-io/nats.go/jetstream"
 )
@@ -32,8 +35,10 @@ type delegationEntry struct {
 }
 
 type hierarchyDocument struct {
-	Revision uint64 `json:"revision"`
-	Markdown string `json:"markdown,omitempty"`
+	Revision   uint64 `json:"revision"`
+	Markdown   string `json:"markdown,omitempty"`
+	NextOffset int    `json:"next_offset,omitempty"`
+	Restart    bool   `json:"restart,omitempty"`
 }
 
 func (s *Service) delegations(ctx context.Context, action string, update *hierarchyPolicy) (any, error) {
@@ -78,13 +83,10 @@ func (s *Service) delegations(ctx context.Context, action string, update *hierar
 		return nil, err
 	}
 	markdown := renderHierarchy(*update, agents)
-	if err := validateHierarchySize(markdown, s.conn.MaxPayload()); err != nil {
-		return nil, err
-	}
 	if err := writeState(ctx, s.state, delegationsKey, *update, revision); err != nil {
 		return nil, err
 	}
-	if err := s.publishHierarchy(ctx, agents, markdown); err != nil {
+	if _, err := s.publishHierarchy(ctx, agents, markdown); err != nil {
 		return nil, err
 	}
 	return *update, nil
@@ -100,36 +102,92 @@ func hierarchyText(value string, limit int) bool {
 func (s *Service) hierarchy(ctx context.Context, body []byte) (any, error) {
 	var request struct {
 		Revision uint64 `json:"revision,omitempty"`
+		Offset   int    `json:"offset,omitempty"`
 	}
 	if err := decode(body, &request); err != nil {
 		return nil, err
 	}
-	markdown, revision, err := readState[string](ctx, s.state, hierarchyKey)
-	if errors.Is(err, jetstream.ErrKeyNotFound) {
-		return nil, missing("hierarchy has not been published")
+	if request.Offset < 0 || (request.Offset != 0 && request.Revision == 0) {
+		return nil, invalid("hierarchy offset requires a revision and must be nonnegative")
 	}
+	markdown, revision, err := s.currentHierarchy(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if request.Revision >= revision {
-		markdown = ""
+	if revision == 0 {
+		return nil, missing("hierarchy has not been published")
 	}
-	return hierarchyDocument{revision, markdown}, nil
+	if request.Offset != 0 && request.Revision != revision {
+		return hierarchyDocument{Revision: revision, Restart: true}, nil
+	}
+	if request.Offset == 0 && request.Revision >= revision {
+		return hierarchyDocument{Revision: revision}, nil
+	}
+	return hierarchyPage(markdown, revision, request.Offset, int(min(maxHierarchy, s.conn.MaxPayload())))
 }
 
 func (s *Service) refreshHierarchy(ctx context.Context) error {
+	_, _, err := s.currentHierarchy(ctx)
+	return err
+}
+
+func (s *Service) currentHierarchy(ctx context.Context) (string, uint64, error) {
 	policy, _, err := readState[hierarchyPolicy](ctx, s.state, delegationsKey)
 	if errors.Is(err, jetstream.ErrKeyNotFound) {
-		return nil
+		return "", 0, nil
 	}
 	if err != nil {
-		return err
+		return "", 0, err
 	}
 	agents, err := s.hierarchyRoster(ctx)
 	if err != nil {
-		return err
+		return "", 0, err
 	}
-	return s.publishHierarchy(ctx, agents, renderHierarchy(policy, agents))
+	markdown := renderHierarchy(policy, agents)
+	revision, err := s.publishHierarchy(ctx, agents, markdown)
+	return markdown, revision, err
+}
+
+func hierarchyPage(markdown string, revision uint64, offset, limit int) (hierarchyDocument, error) {
+	if offset < 0 || offset >= len(markdown) || !utf8.RuneStart(markdown[offset]) {
+		return hierarchyDocument{}, invalid("hierarchy offset is outside the document or splits a UTF-8 character")
+	}
+	// Bound the search by the frame size, then measure the fully escaped JSON.
+	end := offset + min(limit, len(markdown)-offset)
+	for end < len(markdown) && end > offset && !utf8.RuneStart(markdown[end]) {
+		end--
+	}
+	var boundaries []int
+	for start := range markdown[offset:end] {
+		if start != 0 {
+			boundaries = append(boundaries, offset+start)
+		}
+	}
+	if end > offset {
+		boundaries = append(boundaries, end)
+	}
+	page := func(stop int) hierarchyDocument {
+		result := hierarchyDocument{Revision: revision, Markdown: markdown[offset:stop]}
+		if stop < len(markdown) {
+			result.NextOffset = stop
+		}
+		return result
+	}
+	if end == len(markdown) {
+		result := page(end)
+		raw, _ := json.Marshal(result)
+		if len(raw) <= limit {
+			return result, nil
+		}
+	}
+	firstOverflow := sort.Search(len(boundaries), func(i int) bool {
+		raw, _ := json.Marshal(page(boundaries[i]))
+		return len(raw) > limit
+	})
+	if firstOverflow == 0 {
+		return hierarchyDocument{}, errors.New("broker limit cannot fit a hierarchy page")
+	}
+	return page(boundaries[firstOverflow-1]), nil
 }
 
 func (s *Service) hierarchyRoster(ctx context.Context) (map[string]Agent, error) {
@@ -160,48 +218,34 @@ func (s *Service) hierarchyRoster(ctx context.Context) (map[string]Agent, error)
 	return agents, nil
 }
 
-func validateHierarchySize(markdown string, maxPayload int64) error {
-	// Use the largest possible revision so every emitted response fits.
-	encoded, err := json.Marshal(hierarchyDocument{^uint64(0), markdown})
-	if err != nil {
-		return err
-	}
-	if int64(len(encoded)) > min(maxHierarchy, maxPayload) {
-		return invalid("generated hierarchy exceeds the encoded response limit")
-	}
-	return nil
-}
-
-func (s *Service) publishHierarchy(ctx context.Context, agents map[string]Agent, markdown string) error {
+func (s *Service) publishHierarchy(ctx context.Context, agents map[string]Agent, markdown string) (uint64, error) {
+	fingerprint := fmt.Sprintf("%x", sha256.Sum256([]byte(markdown)))
 	current, revision, err := readState[string](ctx, s.state, hierarchyKey)
 	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
-		return err
+		return 0, err
 	}
-	if markdown != current {
-		if err := validateHierarchySize(markdown, s.conn.MaxPayload()); err != nil {
-			return err
-		}
-		revision, err = s.writeExpiring(ctx, hierarchyKey, markdown, revision, 0)
+	if fingerprint != current {
+		revision, err = s.writeExpiring(ctx, hierarchyKey, fingerprint, revision, 0)
 		if err != nil {
-			return err
+			return 0, err
 		}
 	}
 	if revision == s.hierarchyAnnounced {
-		return nil
+		return revision, nil
 	}
 	hint, err := json.Marshal(struct {
 		Revision uint64 `json:"hierarchy_revision"`
 	}{revision})
 	if err != nil {
-		return err
+		return 0, err
 	}
 	for name := range agents {
 		if err := s.conn.Publish(s.subject("agent."+name+".wake"), hint); err != nil {
-			return err
+			return 0, err
 		}
 	}
 	s.hierarchyAnnounced = revision
-	return nil
+	return revision, nil
 }
 
 func renderHierarchy(policy hierarchyPolicy, agents map[string]Agent) string {
