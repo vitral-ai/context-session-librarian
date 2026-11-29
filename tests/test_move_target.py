@@ -100,15 +100,19 @@ with socket.socket(socket.AF_UNIX) as app, patch('csl_move_target.shutil.which',
             self.assertEqual(stage_target(*args), expected)
             imported.assert_called_once()
 
-    def test_stage_preserves_target_identity_before_waiting_for_native_readiness(self):
+    def test_stage_preserves_target_identity_through_a_codex_cwd_prompt(self):
         with (TemporaryDirectory() as directory,
               patch('csl_move_target.import_target', return_value=TARGET) as imported,
               patch('csl_move_target.native_ready', side_effect=[False, False, True]),
-              patch('csl_move_target.launch_target', return_value={'state': 'started'}) as launch):
+              patch('csl_move_target.launch_target', return_value={'state': 'started'}) as launch,
+              patch('csl_move_target.subprocess.run', return_value=SimpleNamespace(
+                  returncode=0, stdout='Working directory · resume\n  session dir\n  current dir'.encode()
+              )) as capture):
             args = (directory, OPERATION, 'threadripper', 'codex', SOURCE, '/project', '/login')
             self.assertEqual(stage_target(*args)['step'], 'target_ready')
-            self.assertEqual(stage_target(*args)['thread'], TARGET)
+            self.assertEqual(stage_target(*args), {'state': 'busy', 'step': 'target_cwd_prompt', 'thread': TARGET})
             self.assertEqual(stage_target(*args), {'state': 'ready', 'thread': TARGET})
+            self.assertEqual(capture.call_args.args[0][:4], ['tmux', '-L', 'csl-move-' + OPERATION, 'capture-pane'])
             imported.assert_called_once()
             launch.assert_called_once()
 
@@ -131,9 +135,17 @@ with socket.socket(socket.AF_UNIX) as app, patch('csl_move_target.shutil.which',
             result = launch_target('laptop', 'codex', TARGET, '/project', OPERATION, runtime='/bridge/app.sock')
         self.assertEqual(result['state'], 'owner_start')
         self.assertEqual(result['argv'], ['codex', 'resume', '--remote', 'unix:///bridge/app.sock',
+                                         '--cd', '/project',
                                          '--dangerously-bypass-approvals-and-sandbox', '-c', 'approval_policy=never',
                                          '-c', 'sandbox_mode=danger-full-access', TARGET])
         start.assert_not_called()
+
+    def test_threadripper_codex_pins_the_route_cwd_in_the_resume_arguments(self):
+        with patch('csl_move_target.subprocess.run', return_value=SimpleNamespace(returncode=0)) as start:
+            launch_target('threadripper', 'codex', TARGET, '/target project', OPERATION, runtime='/bridge/app.sock')
+        argv = start.call_args.args[0]
+        self.assertEqual(argv[-3:-1], ['-c', '/target project'])
+        self.assertIn(" --cd '/target project' ", argv[-1])
 
     def test_threadripper_claude_keeps_source_flags_in_an_owned_tmux_socket(self):
         with TemporaryDirectory() as directory:

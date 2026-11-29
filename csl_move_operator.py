@@ -145,7 +145,8 @@ def execute(args):
                             stage=lambda op, request: host(target, 'stage', request),
                             verify=verify, rebind=control, rollback=rollback, finish=finish, audit=audit)
         busy_source = result.get('step') in ('source_idle', 'source_drain')
-        if result['state'] != 'busy' or (args.now_if_idle and busy_source) or time.monotonic() >= deadline:
+        if (result['state'] != 'busy' or result.get('step') == 'target_cwd_prompt'
+                or (args.now_if_idle and busy_source) or time.monotonic() >= deadline):
             break
         time.sleep(2)
     print(encode(result))
