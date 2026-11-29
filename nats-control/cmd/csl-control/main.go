@@ -52,6 +52,7 @@ func run() (string, error) {
 	pairPeerCreds := flag.String("pair-peer-credentials", "", "read-only pair-state peer credential")
 	pairPeerInbox := flag.String("pair-peer-inbox-prefix", "", "scoped peer reply prefix")
 	provisionCreds := flag.String("provision-credentials", "", "scoped machine provisioning RPC credential")
+	ownerDelegate := flag.String("owner-delegate", "", "registered orchestrator on the scoped delegated admin subject")
 	flag.Parse()
 	if *broker == "" || *creds == "" || *signerFile == "" {
 		return *tenant, errors.New("nats, credentials and signer-file are required")
@@ -85,7 +86,7 @@ func run() (string, error) {
 		return *tenant, err
 	}
 	defer conn.Close()
-	config := control.Config{Tenant: *tenant, Account: *account, Signer: signer, Upgrade: *upgrade, EraseTenant: *erase}
+	config := control.Config{Tenant: *tenant, Account: *account, Signer: signer, Upgrade: *upgrade, EraseTenant: *erase, OwnerDelegate: *ownerDelegate}
 	if *provisionCreds != "" {
 		if err := verifyCredentialAccount(*provisionCreds, *account); err != nil {
 			return *tenant, err

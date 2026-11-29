@@ -332,13 +332,20 @@ class ClaudeInbox:
                                (*self.route, encode([item['id'] for item in members])))
         return rows[0]['surfaced'] == len(members)
 
+    def reconcile_turn(self):
+        with self.store.transaction() as db:
+            self.require_session(db)
+            row = db.execute('''SELECT running FROM nats_claude_turns
+                WHERE tenant=? AND agent=? AND session=?''', self.route).fetchone()
+            csl_nats_turns.observe(db, self.route, 'running' if row['running'] else 'idle', snapshot=True)
+
     def surface(self, render, emit, limit, *, event=None, wake_prompt=False, session_reopened=False):
         if event == 'UserPromptSubmit':
             with self.store.transaction() as db:
                 self.require_session(db)
                 db.execute('''UPDATE nats_claude_turns SET running=1
                     WHERE tenant=? AND agent=? AND session=?''', self.route)
-                csl_nats_turns.record(db, self.route, 'running')
+                csl_nats_turns.observe(db, self.route, 'running')
         with self.store.transaction() as db:
             self.require_session(db)
             rows = db.execute('''SELECT seq,body FROM nats_claude_inbox
@@ -381,8 +388,8 @@ class ClaudeInbox:
             if session_reopened or (event == 'Stop' and output is None):
                 transitioned = db.execute('''UPDATE nats_claude_turns SET running=0
                     WHERE tenant=? AND agent=? AND session=? AND running=1''', self.route).rowcount
-                if event == 'Stop' and transitioned:
-                    csl_nats_turns.record(db, self.route, 'idle')
+                if transitioned:
+                    csl_nats_turns.observe(db, self.route, 'idle')
             return output is not None
 
 
@@ -446,6 +453,10 @@ class Client:
         message = await self.connection.request(
             f'{self.root}.{operation}.{self.agent}', encode(body).encode('utf-8'), headers=headers, timeout=timeout,
         )
+        if operation == 'ctl.hierarchy':
+            from csl_nats_hierarchy import MAX_FRAME
+            if len(message.data) > MAX_FRAME:
+                raise BridgeError('Hierarchy response exceeds 64 KiB')
         result = json.loads(message.data)
         if operation == 'ctl.latest' and isinstance(result, list):
             return result
@@ -910,6 +921,8 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
     from nats.errors import Error, TimeoutError as NatsTimeout
     from csl_nats_renewal import renew_if_due
 
+    from csl_nats_hierarchy import Hierarchy, HierarchySubscription
+
     stop = stop or connector.stop
 
     def stopping():
@@ -935,6 +948,8 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
         try:
             client = await Client.connect_active(settings, agent)
             inbox = await client.pull()
+            hierarchy = HierarchySubscription(client, Hierarchy(
+                Path.home() / 'agent-notes' / 'AGENTS-HIERARCHY.md', settings['tenant']))
             if ready is not None:
                 ready.set()
             pending = ClaudePending(claude) if claude else None
@@ -952,6 +967,12 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
                 if time.monotonic() >= next_recovery:
                     await recover_acks(client, ledger, errors)
                     await replay_outbox(client, ledger, errors)
+                    try:
+                        if not hierarchy.subscribed:
+                            await hierarchy.start()
+                        await hierarchy.refresh(reconcile=True)
+                    except errors as error:
+                        LOG.debug('NATS hierarchy refresh deferred (%s)', type(error).__name__)
                     try:
                         await csl_nats_turns.report(client, turn_store, turn_route)
                     except errors as error:
@@ -1043,6 +1064,7 @@ def run_receiver(connector, settings, name, endpoint, config_path, stop, ready, 
     store = Store(endpoint['mailbox_home'])
     try:
         inbox = ClaudeInbox(store, settings['tenant'], name, thread)
+        inbox.reconcile_turn()
         asyncio.run(receive_loop(connector, settings, name, thread, config_path, inbox,
                                  stop=stop, ready=ready, drain=drain))
     finally:

@@ -122,6 +122,10 @@ func (s *Service) managesPair(ctx context.Context, caller, a, b string) (bool, e
 }
 
 func (s *Service) pairs(ctx context.Context, caller, role string, request pairRequest) (response any, err error) {
+	return s.pairsAs(ctx, caller, role, caller, request)
+}
+
+func (s *Service) pairsAs(ctx context.Context, caller, role, actor string, request pairRequest) (response any, err error) {
 	if caller != "owner" && role != "orchestrator" {
 		return nil, forbidden("pairs requires a coordinator or owner")
 	}
@@ -132,7 +136,7 @@ func (s *Service) pairs(ctx context.Context, caller, role string, request pairRe
 		return s.listPairs(ctx, caller, request.Pending)
 	}
 	defer func() {
-		s.config.Logger.Info("control pair decision", "tenant", s.config.Tenant, "actor", caller,
+		s.config.Logger.Info("control pair decision", "tenant", s.config.Tenant, "actor", actor,
 			"action", request.Action, "a", request.A, "b", request.B, "success", err == nil)
 	}()
 	if (request.Action != "allow" && request.Action != "deny") || request.Pending ||

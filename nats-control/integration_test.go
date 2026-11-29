@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"os"
 	"os/exec"
@@ -65,9 +66,17 @@ func TestOperatorMode(t *testing.T) {
 			return nats.Connect(url, nats.UserCredentials(path))
 		},
 	}
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	auditFile, err := os.OpenFile(auditPath, os.O_CREATE|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer auditFile.Close()
 	service, err := Open(ctx, control, Config{
-		CreateTenant: provisioner.Create,
-		Tenant:       "vi", Account: public, Signer: account, Domains: []string{"fixture"},
+		Logger:        slog.New(slog.NewJSONHandler(auditFile, nil)),
+		CreateTenant:  provisioner.Create,
+		OwnerDelegate: "comms-orchestrator",
+		Tenant:        "vi", Account: public, Signer: account, Domains: []string{"fixture"},
 		Upgrade: "csl self-upgrade",
 		RevokeUsers: func(ctx context.Context, keys []string, at time.Time) error {
 			for _, key := range keys {
@@ -1485,6 +1494,107 @@ func TestOperatorMode(t *testing.T) {
 		})
 	}
 
+	t.Run("ScopedOwnerDelegate", func(t *testing.T) {
+		ordinary := register("comms-orchestrator", "orchestrator")
+		register("delegated-worker-a", "worker")
+		register("delegated-worker-b", "worker")
+		subject := "csl.vi.delegated.comms-orchestrator"
+		prefix := "_INBOX.csl.vi.delegated.comms-orchestrator"
+		cred := fixtureCredentials(t, account, "delegate-key", []string{subject}, []string{prefix + ".>"})
+		delegate, err := nats.Connect(url, nats.UserJWTAndSeed(cred.JWT, cred.Seed), nats.CustomInboxPrefix(prefix))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer delegate.Close()
+		check := func(request map[string]any, expected string) []byte {
+			t.Helper()
+			raw := fixtureRequest(t, ctx, delegate, subject, request)
+			assertResponseCode(t, raw, expected)
+			return raw
+		}
+		check(map[string]any{"action": "create-tenant", "tenant": "forbidden"}, "forbidden")
+		check(map[string]any{"action": "revoke", "name": "delegated-worker-a"}, "forbidden")
+		check(map[string]any{"action": "pairs", "pair_action": "list"}, "forbidden")
+		check(map[string]any{"action": "pairs", "pair_action": "allow", "a": "delegated-worker-a", "b": "delegated-worker-b"}, "")
+		for _, key := range []string{"pair.delegated-worker-a.delegated-worker-b", "pair.delegated-worker-b.delegated-worker-a"} {
+			value, _, err := readState[bool](ctx, service.state, key)
+			if err != nil || !value {
+				t.Fatalf("delegated pair approval failed for %s: %v", key, err)
+			}
+		}
+		assertBrokerDenies := func(conn *nats.Conn, subject string) {
+			t.Helper()
+			rejected := make(chan error, 1)
+			conn.SetErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
+				select {
+				case rejected <- err:
+				default:
+				}
+			})
+			if err := conn.Publish(subject, []byte("{}")); err != nil {
+				t.Fatal(err)
+			}
+			if err := conn.FlushWithContext(ctx); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-rejected:
+				if !strings.Contains(strings.ToLower(err.Error()), "permissions violation") {
+					t.Fatal(err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("broker did not enforce the delegated subject boundary")
+			}
+		}
+		service.mu.Lock()
+		service.config.ProvisionConn = control
+		service.config.VerifyPairs = func(context.Context, []PairReadback) error { return nil }
+		service.mu.Unlock()
+		const worker = "delegate-audit-worker"
+		const pairPeer = "delegated-worker-a"
+		raw := check(map[string]any{
+			"action": "onboard", "name": worker, "cli": "codex", "machine": "fixture-unavailable",
+			"thread": randomID(), "coordinator": "comms-orchestrator", "pairs": []string{pairPeer},
+		}, "")
+		var partial enrollmentResult
+		if err := json.Unmarshal(raw, &partial); err != nil || partial.State != "failed" || partial.Step != "install_mapping" {
+			t.Fatalf("expected a partially committed enrollment: %s", raw)
+		}
+		allowed, _, err := readState[bool](ctx, service.state, "pair."+worker+"."+pairPeer)
+		if err != nil || !allowed {
+			t.Fatalf("partial enrollment did not commit its pair: %v", err)
+		}
+		logged, err := os.ReadFile(auditPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var pairAudit, partialAudit bool
+		for _, line := range bytes.Split(bytes.TrimSpace(logged), []byte{'\n'}) {
+			var row map[string]any
+			if err := json.Unmarshal(line, &row); err != nil {
+				t.Fatal(err)
+			}
+			if row["msg"] == "control pair decision" && row["a"] == worker && row["b"] == pairPeer {
+				if row["actor"] != "comms-orchestrator for owner" || row["success"] != true {
+					t.Fatalf("committed pair was misattributed: %s", line)
+				}
+				pairAudit = true
+			}
+			if row["msg"] == "control delegated action" && row["action"] == "onboard" && row["agent"] == worker &&
+				row["step"] == "install_mapping" && row["actor"] == "comms-orchestrator for owner" && row["success"] == false {
+				partialAudit = true
+			}
+		}
+		if !pairAudit || !partialAudit {
+			t.Fatalf("missing pair outcome or partial enrollment audit: pair=%t partial=%t", pairAudit, partialAudit)
+		}
+
+		assertBrokerDenies(ordinary, subject)
+		assertBrokerDenies(delegate, "csl.vi.ctl.admin.owner")
+		admin(map[string]any{"action": "settings", "name": "comms-orchestrator", "role": "worker"})
+		check(map[string]any{"action": "pairs", "pair_action": "deny", "a": "delegated-worker-a", "b": "delegated-worker-b"}, "forbidden")
+	})
+
 	t.Run("TeamStatus", func(t *testing.T) {
 		group := register("team-group", "orchestrator")
 		register("team-live", "orchestrator")
@@ -1610,7 +1720,7 @@ func TestOperatorMode(t *testing.T) {
 		call(group, "ctl.expect.team-group", map[string]any{"agent": "team-claude", "clear": true}, "")
 		advance(time.Second)
 		turn(codex, "team-codex", "running", now)
-		question := Envelope{V: 1, ID: randomID(), To: "team-group", Kind: "message", CreatedAt: now, Urgency: "now", Body: "Can you check this? " + strings.Repeat("é", 100), ClientVersion: "1.3.0+abc"}
+		question := Envelope{V: 1, ID: randomID(), To: "team-group", Kind: "message", CreatedAt: now, Urgency: "now", Body: "Can you check this " + strings.Repeat("é", 100) + "?", ClientVersion: "1.3.0+abc"}
 		call(codex, "send.team-codex", question, "")
 		waitID := stableID("team.waiting.team-group.team-codex." + question.ID)
 		if _, _, err := readState[messageRecord](ctx, service.state, "message."+waitID); !errors.Is(err, jetstream.ErrKeyNotFound) {

@@ -126,6 +126,10 @@ func (s *Service) provision(ctx context.Context, machine string, request provisi
 }
 
 func (s *Service) enrollment(ctx context.Context, body []byte) (enrollmentResult, error) {
+	return s.enrollmentAs(ctx, body, "owner")
+}
+
+func (s *Service) enrollmentAs(ctx context.Context, body []byte, actor string) (enrollmentResult, error) {
 	request := enrollmentRequest{}
 	if err := decode(body, &request); err != nil {
 		return enrollmentResult{}, err
@@ -162,7 +166,7 @@ func (s *Service) enrollment(ctx context.Context, body []byte) (enrollmentResult
 		}
 		return enrollmentResult{State: "offboarded", Step: "complete"}, nil
 	}
-	cred, step := s.registerEnrollment(ctx, request)
+	cred, step := s.registerEnrollment(ctx, request, actor)
 	if step != "" {
 		return failed(step), nil
 	}
@@ -242,7 +246,7 @@ func awaitEnrollment(ctx context.Context, check func() (bool, error)) bool {
 	}
 }
 
-func (s *Service) registerEnrollment(ctx context.Context, request enrollmentRequest) (credentials, string) {
+func (s *Service) registerEnrollment(ctx context.Context, request enrollmentRequest, actor string) (credentials, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.validateEnrollment(ctx, request); err != nil {
@@ -262,7 +266,7 @@ func (s *Service) registerEnrollment(ctx context.Context, request enrollmentRequ
 		return credentials{}, "register"
 	}
 	for _, peer := range peers {
-		if _, err := s.pairs(ctx, "owner", "", pairRequest{Action: "allow", A: request.Name, B: peer}); err != nil {
+		if _, err := s.pairsAs(ctx, "owner", "", actor, pairRequest{Action: "allow", A: request.Name, B: peer}); err != nil {
 			return credentials{}, "pair_readback"
 		}
 	}
