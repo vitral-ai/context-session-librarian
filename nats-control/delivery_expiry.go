@@ -70,30 +70,39 @@ func (s *Service) noticeExpiredDelivery(ctx context.Context, env Envelope, expir
 	return s.recordServiceMessage(ctx, serviceEnvelope(expiredNoticeID(env.ID), env.From, "system", body, expiredAt))
 }
 
+type deliveryStatusRequest struct {
+	IDs     []string `json:"ids"`
+	Action  string   `json:"action,omitempty"`
+	Handoff string   `json:"handoff,omitempty"`
+}
+
+type handoffEntry struct {
+	record   messageRecord
+	state    messageState
+	revision uint64
+}
+
 func (s *Service) deliveryStatus(ctx context.Context, caller string, body []byte) (any, error) {
-	var request struct {
-		IDs []string `json:"ids"`
-	}
+	var request deliveryStatusRequest
 	if err := decode(body, &request); err != nil {
 		return nil, err
+	}
+	status := request.Action == "" || request.Action == "status"
+	if status && request.Handoff != "" ||
+		!status && ((request.Action != "admit" && request.Action != "release") || !messageID.MatchString(request.Handoff)) {
+		return nil, invalid("delivery admission and release require a handoff UUID")
 	}
 	if len(request.IDs) == 0 || len(request.IDs) > 128 {
 		return nil, invalid("delivery status requires one to 128 exact message IDs")
 	}
 	seen := make(map[string]bool, len(request.IDs))
+	expired, busy := []string{}, []string{}
+	var pending []handoffEntry
 	for _, id := range request.IDs {
 		if !messageID.MatchString(id) || seen[id] {
 			return nil, invalid("delivery status requires distinct message UUIDs")
 		}
 		seen[id] = true
-	}
-
-	// This RPC shares the delivery lock. Persist expiry before the
-	// receiver settles the original envelope without a native handoff.
-	now := s.clock().UTC()
-	sessions := make(map[string]PairSession)
-	expired := []string{}
-	for _, id := range request.IDs {
 		record, _, err := readState[messageRecord](ctx, s.state, "message."+id)
 		if errors.Is(err, jetstream.ErrKeyNotFound) || err == nil && record.Envelope.To != caller {
 			return nil, missing("message unavailable")
@@ -111,22 +120,69 @@ func (s *Service) deliveryStatus(ctx context.Context, caller string, body []byte
 		if err != nil {
 			return nil, err
 		}
-		if !state.Times["expired"].IsZero() {
+		switch {
+		case !state.Times["expired"].IsZero():
 			expired = append(expired, id)
-		} else if state.State == "queued" {
-			session, err := s.deliverySession(ctx, record, sessions)
-			if err != nil {
-				return nil, err
-			}
-			if conversationExpired(record, session, now) {
-				if _, err := s.expireDelivery(ctx, record, state, revision, now); err != nil {
-					return nil, err
-				}
-				expired = append(expired, id)
-			}
+		case status || state.State != "queued":
+			continue
+		case state.Handoff != "" && state.Handoff != request.Handoff:
+			busy = append(busy, id)
+		default:
+			pending = append(pending, handoffEntry{record, state, revision})
 		}
+	}
+	if status {
+		return struct {
+			Expired []string `json:"expired"`
+		}{expired}, nil
+	}
+	// The entire batch is validated under the same lock as close, expiry,
+	// and receipts. A competing token leaves every member unchanged.
+	if len(busy) == 0 {
+		added, err := s.applyDeliveryHandoff(ctx, request, pending)
+		if err != nil {
+			return nil, err
+		}
+		expired = append(expired, added...)
 	}
 	return struct {
 		Expired []string `json:"expired"`
-	}{expired}, nil
+		Busy    []string `json:"busy"`
+	}{expired, busy}, nil
+}
+
+func (s *Service) applyDeliveryHandoff(ctx context.Context, request deliveryStatusRequest, entries []handoffEntry) ([]string, error) {
+	handoff := request.Handoff
+	if request.Action == "release" {
+		handoff = ""
+	}
+	now := s.clock().UTC()
+	sessions := make(map[string]PairSession)
+	var expired []string
+	for _, entry := range entries {
+		// An exact admit retry recovers the original authorization even
+		// when the pair has closed in the meantime.
+		if handoff != "" && entry.state.Handoff == handoff {
+			continue
+		}
+		session, err := s.deliverySession(ctx, entry.record, sessions)
+		if err != nil {
+			return nil, err
+		}
+		id := entry.record.Envelope.ID
+		if conversationExpired(entry.record, session, now) {
+			entry.state.Handoff = ""
+			if _, err := s.expireDelivery(ctx, entry.record, entry.state, entry.revision, now); err != nil {
+				return nil, err
+			}
+			expired = append(expired, id)
+		} else if entry.state.Handoff != handoff {
+			entry.state.Handoff = handoff
+			ttl := max(time.Second, entry.record.AcceptedAt.Add(messageAge).Sub(now))
+			if _, err := s.writeExpiring(ctx, "msg."+id, entry.state, entry.revision, ttl); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return expired, nil
 }

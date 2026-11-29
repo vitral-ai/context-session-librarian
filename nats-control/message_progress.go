@@ -65,6 +65,7 @@ func (s *Service) recordMessageProgress(ctx context.Context, entry messageRecord
 		}
 		times[stage] = now
 		state.Times = times
+		state.Handoff = ""
 		ttl := max(time.Second, entry.AcceptedAt.Add(messageAge).Sub(now))
 		if _, err := s.writeExpiring(ctx, key, state, revision, ttl); err != nil {
 			return deliveryReceipt{}, err
@@ -137,16 +138,18 @@ func (s *Service) noticeQueued(ctx context.Context, entries []messageEntry, now 
 		if state.State != "queued" {
 			return nil
 		}
-		session, err := s.deliverySession(ctx, record, sessions)
-		if err != nil {
-			return err
-		}
-		if conversationExpired(record, session, now) {
-			expiredAt, err := s.expireDelivery(ctx, record, state, entry.Revision(), now)
+		if state.Handoff == "" {
+			session, err := s.deliverySession(ctx, record, sessions)
 			if err != nil {
 				return err
 			}
-			return s.noticeExpiredDelivery(ctx, env, expiredAt)
+			if conversationExpired(record, session, now) {
+				expiredAt, err := s.expireDelivery(ctx, record, state, entry.Revision(), now)
+				if err != nil {
+					return err
+				}
+				return s.noticeExpiredDelivery(ctx, env, expiredAt)
+			}
 		}
 		if existing[stableID("queued-notice."+id)] || now.Before(record.ReadyAt.Add(delay)) || now.Before(state.At.Add(delay)) {
 			return nil

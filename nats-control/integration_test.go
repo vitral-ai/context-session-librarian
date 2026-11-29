@@ -1339,11 +1339,10 @@ func TestOperatorMode(t *testing.T) {
 	})
 
 	t.Run("UnloadedDelivery", func(t *testing.T) {
-		a := register("expiry-sender", "worker")
-		b := register("expiry-recipient", "worker")
-		admin(map[string]any{"action": "pairs", "pair_action": "allow", "a": "expiry-sender", "b": "expiry-recipient"})
 		service.mu.Lock()
-		originalClock := service.clock
+		originalClock, originalAccepted := service.clock, service.lastAccepted
+		verifyPairs := service.config.VerifyPairs
+		service.config.VerifyPairs = func(context.Context, []PairReadback) error { return nil }
 		now := time.Now().UTC()
 		if !now.After(service.lastAccepted) {
 			now = service.lastAccepted.Add(time.Minute)
@@ -1352,9 +1351,13 @@ func TestOperatorMode(t *testing.T) {
 		service.mu.Unlock()
 		t.Cleanup(func() {
 			service.mu.Lock()
-			service.clock = originalClock
+			service.clock, service.lastAccepted = originalClock, originalAccepted
+			service.config.VerifyPairs = verifyPairs
 			service.mu.Unlock()
 		})
+		a := register("expiry-sender", "worker")
+		b := register("expiry-recipient", "worker")
+		admin(map[string]any{"action": "pairs", "pair_action": "allow", "a": "expiry-sender", "b": "expiry-recipient"})
 		advance := func(delta time.Duration) {
 			service.mu.Lock()
 			now = now.Add(delta)
@@ -1373,6 +1376,16 @@ func TestOperatorMode(t *testing.T) {
 			var result struct{ Expired []string }
 			if err := json.Unmarshal(raw, &result); err != nil || !slices.Equal(result.Expired, want) {
 				t.Fatalf("delivery status %s, want expired %v", raw, want)
+			}
+		}
+		admit := func(ids []string, action, handoff string, wantExpired, wantBusy []string) {
+			t.Helper()
+			raw := call(b, "ctl.delivery_status.expiry-recipient",
+				deliveryStatusRequest{IDs: ids, Action: action, Handoff: handoff}, "")
+			var result struct{ Expired, Busy []string }
+			if err := json.Unmarshal(raw, &result); err != nil || !slices.Equal(result.Expired, wantExpired) ||
+				!slices.Equal(result.Busy, wantBusy) {
+				t.Fatalf("%s handoff result %s, want expired %v busy %v", action, raw, wantExpired, wantBusy)
 			}
 		}
 		noticePass := func() {
@@ -1436,13 +1449,44 @@ func TestOperatorMode(t *testing.T) {
 		advance(2 * time.Hour)
 		later := send("new activity extends the same pair session")
 		advance(2 * time.Hour)
+		noticePass()
 		status([]string{first, later}, nil)
+
+		resuming := send("admitted native outcome is unconfirmed")
+		releasable := send("admitted but never invoked")
+		protected := []string{resuming, releasable}
+		token, competitor := randomID(), randomID()
+		admit(protected, "admit", token, nil, nil)
+		admit([]string{first, resuming}, "admit", competitor, nil, []string{resuming})
+		unclaimed, _, err := readState[messageState](ctx, service.state, "msg."+first)
+		if err != nil || unclaimed.Handoff != "" {
+			t.Fatal("busy digest request partially admitted another member")
+		}
+
 		call(a, "ctl.close.expiry-sender", map[string]string{"with": "expiry-recipient"}, "")
-		status([]string{first}, []string{first})
+		status([]string{first}, nil) // Read-only status does not commit a new expiry.
+		admit([]string{first}, "admit", competitor, []string{first}, nil)
+		admit(protected, "admit", token, nil, nil)
+		admit([]string{releasable}, "release", competitor, nil, []string{releasable})
+		admit([]string{releasable}, "release", token, []string{releasable}, nil)
 		advance(time.Second)
 		fresh := send("new pair session")
-		status([]string{first, later, fresh}, []string{first, later})
+		admit([]string{later}, "admit", competitor, []string{later}, nil)
 		noticePass()
+		status([]string{first, later, fresh, resuming, releasable}, []string{first, later, releasable})
+		// Reopening and scheduler passes cannot expire the exact admitted
+		// operation before its delayed native receipt arrives.
+		admit([]string{resuming}, "admit", token, nil, nil)
+		raw := call(b, "ctl.receipt.expiry-recipient", sendResult{resuming, "delivered"}, "")
+		var deliveredReceipt deliveryReceipt
+		if err := json.Unmarshal(raw, &deliveredReceipt); err != nil ||
+			deliveredReceipt.State != "delivered" || deliveredReceipt.Times["delivered"].IsZero() {
+			t.Fatalf("recovered delivery failed after close: %s", raw)
+		}
+		resolved, _, err := readState[messageState](ctx, service.state, "msg."+resuming)
+		if err != nil || resolved.Handoff != "" {
+			t.Fatal("delivered receipt did not resolve its admission")
+		}
 		once := readNotice(expiredNoticeID(first))
 		if !strings.Contains(once.Envelope.Body, "expired undelivered") {
 			t.Fatal("expiry notice omitted its reason")
@@ -1467,8 +1511,8 @@ func TestOperatorMode(t *testing.T) {
 			t.Fatal(err)
 		}
 		advance(pairIdleLimit + time.Second)
-		status([]string{fresh, delivered, systemID}, []string{fresh})
 		noticePass()
+		status([]string{fresh, delivered, systemID, resuming}, []string{fresh})
 		readNotice(expiredNoticeID(fresh))
 	})
 

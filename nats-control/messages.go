@@ -69,9 +69,10 @@ type messageRecord struct {
 }
 
 type messageState struct {
-	State string               `json:"state"`
-	At    time.Time            `json:"at"`
-	Times map[string]time.Time `json:"times,omitempty"`
+	State   string               `json:"state"`
+	At      time.Time            `json:"at"`
+	Times   map[string]time.Time `json:"times,omitempty"`
+	Handoff string               `json:"handoff,omitempty"`
 }
 
 type sendResult struct {
