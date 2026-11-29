@@ -15,7 +15,7 @@ from threading import Event, RLock, Thread
 
 from csl_bridge_rpc import RuntimeRejected, RuntimeUnavailable
 from csl_bridge_store import BridgeError, Store, decode, encode, identifier, private_directory
-from csl_nats import agent_name, close_best_effort, config, private_file, report_nats_error, run_receiver
+from csl_nats import Client, agent_name, close_best_effort, config, private_file, report_nats_error, run_receiver
 from csl_nats_enrollment import machine
 from csl_nats_renewal import JWT_START, SEED_START, claims
 
@@ -146,6 +146,25 @@ class Receivers:
         if endpoint['session'] != session:
             raise BridgeError('Move endpoint does not match the configured session')
         return settings, endpoint
+
+    def move_retention(self, name, session, operation):
+        from nats.errors import Error
+
+        name = agent_name(name, registration=True)
+        settings, _ = self.move_endpoint(name, identifier(session))
+        request = {'id': identifier(operation)}
+
+        async def read():
+            client = await Client.connect_active(settings, name)
+            try:
+                return await client.request('ctl.move_retention', request, timeout=4)
+            finally:
+                await close_best_effort(client.connection)
+
+        try:
+            return asyncio.run(read())
+        except (Error, OSError):
+            raise BridgeError('Move retention authority could not be verified') from None
 
     def source_idle(self, name, endpoint, tenant):
         if endpoint.get('cli') != 'claude':

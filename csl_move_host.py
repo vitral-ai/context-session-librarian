@@ -8,7 +8,7 @@ from csl_bridge_store import BridgeError, encode, identifier, private_directory
 from csl_bridge_transport import local_call
 from csl_move_flow import MovePreparationError
 from csl_move_native import source_process
-from csl_move_source import export_source, finish_source, pause_request, verify_source
+from csl_move_source import export_source, finish_source, pause_request, source_stamp, transcript_identity, verify_source
 from csl_move_target import preflight_target, stage_target, target_operation
 from csl_nats import agent_name
 from csl_nats_machine import read_private, write_private
@@ -61,9 +61,12 @@ def endpoint(root, operation, request):
         if binding is None:
             raise BridgeError('Agent is not enrolled on the move source')
         route = host['agents'].get(name, {})
-        return {'thread': identifier(binding['session']), 'provider': binding.get('cli', 'codex'),
-                'machine': host['machine'], 'model': route.get('model'),
-                'permission_mode': route.get('permission_mode')}
+        source = {'thread': identifier(binding['session']), 'provider': binding.get('cli', 'codex'),
+                  'machine': host['machine'], 'model': route.get('model'),
+                  'permission_mode': route.get('permission_mode')}
+        if request.get('retain_secret_findings') is True:
+            source['transcript'] = transcript_identity(source_stamp(source['provider'], source['thread']))
+        return source
 
     plan = request['plan']
     if plan['name'] != name:
@@ -73,6 +76,7 @@ def endpoint(root, operation, request):
     retain = plan.get('retain_secret_findings', False)
     if type(retain) is not bool:
         raise BridgeError('Invalid move retention choice')
+    transcript = plan.get('transcript') if retain else None
     if provider not in ('codex', 'claude'):
         raise BridgeError('Unsupported native move provider')
     if action in ('target_preflight', 'stage', 'discard'):
@@ -101,7 +105,7 @@ def endpoint(root, operation, request):
         committed = local_call(bridge, pause_request('_move_commit', name, source, operation))
         if committed.get('state') != 'finished':
             raise BridgeError('Move source route cleanup is still pending')
-        warning = finish_source(root, operation, name, provider, source, retain_secret_findings=retain)
+        warning = finish_source(root, operation, name, provider, source, retention_transcript=transcript)
         return {'state': 'finished', 'warning': warning}
     if (host['machine'] != plan['from_machine'] or binding is None or binding['session'] != source
             or binding.get('cli', 'codex') != provider):
@@ -110,13 +114,20 @@ def endpoint(root, operation, request):
     if action == 'export':
         if retain:
             actor = plan.get('retention_actor')
+            audit = 'retain-secret-findings by ' + actor if isinstance(actor, str) else None
             if (actor not in ('owner', 'comms-orchestrator for owner')
-                    or plan.get('retention_audit') != 'retain-secret-findings by ' + actor
+                    or plan.get('retention_audit') != audit
                     or {host['machine'], plan['machine']} != {'laptop', 'threadripper'}):
                 raise BridgeError('Opted-in move lacks its recorded retention audit')
+            actual = local_call(bridge, pause_request('_move_retention', name, source, operation))
+            expected = {'id': operation, 'state': 'recorded', 'actor': actor, 'audit': audit,
+                        'name': name, 'from_machine': host['machine'], 'machine': plan['machine'],
+                        'thread': source, 'transcript': transcript}
+            if actual != expected or transcript != transcript_identity(source_stamp(provider, source)):
+                raise BridgeError('Move retention authority does not match the exact source transcript')
         try:
             result = export_source(bridge, root, host['launcher'], name, provider, source, operation,
-                                   claude_config=claude_config, retain_secret_findings=retain)
+                                   claude_config=claude_config, retention_transcript=transcript)
         except MovePreparationError as error:
             return {'state': 'failed', 'step': error.detail['reason'], **error.detail}
         # Package path is reconstructed from the local configured root.
@@ -124,7 +135,7 @@ def endpoint(root, operation, request):
     if action == 'verify':
         if local_call(bridge, pause_request('_move_pause', name, source, operation)).get('state') != 'paused':
             raise BridgeError('Move source is no longer idle')
-        verify_source(root, operation, name, provider, source, retain_secret_findings=retain)
+        verify_source(root, operation, name, provider, source, retention_transcript=transcript)
         return {'state': 'ready'}
     if action == 'resume':
         return local_call(bridge, pause_request('_move_resume', name, source, operation))

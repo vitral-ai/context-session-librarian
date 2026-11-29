@@ -1,5 +1,6 @@
 """Pause an idle source and stage an exact private CSL session export."""
 import os
+import hashlib
 from dataclasses import asdict
 from pathlib import Path
 import re
@@ -36,15 +37,19 @@ def pause_request(op, agent, session, operation):
             'session': identifier(session), 'operation': identifier(operation)}
 
 
-def source_binding(agent, provider, session, retain_secret_findings):
+def transcript_identity(stamp):
+    return hashlib.sha256(encode(stamp).encode('utf-8')).hexdigest()
+
+
+def source_binding(agent, provider, session, transcript=None):
     result = {'agent': agent, 'provider': provider, 'session': session}
-    if retain_secret_findings:
-        result['retain_secret_findings'] = True
+    if transcript:
+        result.update(retain_secret_findings=True, transcript=transcript)
     return result
 
 
 def export_source(bridge_home, packages, launcher, agent, provider, session, operation, *,
-                  claude_config=None, retain_secret_findings=False):
+                  claude_config=None, retention_transcript=None):
     if provider not in ('claude', 'codex'):
         raise BridgeError('Unsupported native move provider')
     paused = local_call(bridge_home, pause_request('_move_pause', agent, session, operation))
@@ -57,21 +62,24 @@ def export_source(bridge_home, packages, launcher, agent, provider, session, ope
     # before rebind and must never resume the receiver on an uncertain outcome.
     bundle = package_path(packages, 'outgoing', operation)
     manifest = bundle.with_suffix('.source.json')
-    binding = source_binding(agent, provider, session, retain_secret_findings)
+    before = list(source_stamp(provider, session))
+    if retention_transcript and transcript_identity(before) != retention_transcript:
+        raise MovePreparationError('source_changed', message='Move source differs from its retention audit')
+    binding = source_binding(agent, provider, session, retention_transcript)
     try:
         state = read_private(manifest)
     except FileNotFoundError:
         if bundle.exists() or bundle.is_symlink():
             raise BridgeError('Source bundle has no move record to reconcile')
         source = source_process(provider, session, claude_config=claude_config)
-        state = {'binding': binding, 'stamp': list(source_stamp(provider, session)),
+        state = {'binding': binding, 'stamp': before,
                  'source_process': asdict(source) if source else None,
                  'claude_config': str(claude_config) if claude_config else None}
         write_private(manifest, encode(state))
     else:
         if state['binding'] != binding:
             raise BridgeError('Move source operation is already bound to different inputs')
-        if list(source_stamp(provider, session)) != state['stamp']:
+        if before != state['stamp']:
             raise BridgeError('Move source history changed after the snapshot')
     if bundle.exists() or bundle.is_symlink():
         with package_reader(bundle):
@@ -80,7 +88,7 @@ def export_source(bridge_home, packages, launcher, agent, provider, session, ope
     with TemporaryDirectory(prefix='.move-export-', dir=bundle.parent) as directory:
         staged = Path(directory) / bundle.name
         argv = [str(launcher), 'export', session, '--provider', provider, '--raw', '--to', str(staged)]
-        if retain_secret_findings:
+        if retention_transcript:
             argv.append('--allow-secrets')
         try:
             completed = subprocess.run(
@@ -109,19 +117,19 @@ def export_source(bridge_home, packages, launcher, agent, provider, session, ope
     return {'state': 'exported', 'bundle': bundle}
 
 
-def verify_source(packages, operation, agent, provider, session, *, retain_secret_findings=False):
+def verify_source(packages, operation, agent, provider, session, *, retention_transcript=None):
     bundle = package_path(packages, 'outgoing', operation)
     state = read_private(bundle.with_suffix('.source.json'))
-    if state['binding'] != source_binding(agent, provider, session, retain_secret_findings):
+    if state['binding'] != source_binding(agent, provider, session, retention_transcript):
         raise BridgeError('Move source operation is already bound to different inputs')
     if list(source_stamp(provider, session)) != state['stamp']:
         raise BridgeError('Move source history changed after the snapshot')
 
 
-def finish_source(packages, operation, agent, provider, session, *, retain_secret_findings=False):
+def finish_source(packages, operation, agent, provider, session, *, retention_transcript=None):
     bundle = package_path(packages, 'outgoing', operation)
     state = read_private(bundle.with_suffix('.source.json'))
-    if state['binding'] != source_binding(agent, provider, session, retain_secret_findings):
+    if state['binding'] != source_binding(agent, provider, session, retention_transcript):
         raise BridgeError('Move source operation is already bound to different inputs')
     source = SourceProcess(**state['source_process']) if state['source_process'] else None
     return stop_source(provider, session, source, claude_config=state['claude_config'])

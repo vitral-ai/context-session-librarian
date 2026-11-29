@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from csl_bridge_store import BridgeError
 from csl_move_flow import MovePreparationError
-from csl_move_source import export_source
+from csl_move_source import export_source, transcript_identity
 
 
 SESSION = 'efc917ed-b52f-4fab-aa2e-4c5a50d1219f'
@@ -93,8 +93,9 @@ class MoveSourceTests(unittest.TestCase):
               patch('csl_move_source.source_stamp', return_value=(1,)),
               patch('csl_move_source.subprocess.run', side_effect=export) as exporter):
             args = ('/bridge', directory, '/csl', 'worker', 'codex', SESSION, OPERATION)
-            self.assertEqual(export_source(*args, retain_secret_findings=True)['state'], 'exported')
-            self.assertEqual(export_source(*args, retain_secret_findings=True)['state'], 'exported')
+            transcript = transcript_identity((1,))
+            self.assertEqual(export_source(*args, retention_transcript=transcript)['state'], 'exported')
+            self.assertEqual(export_source(*args, retention_transcript=transcript)['state'], 'exported')
             with self.assertRaisesRegex(BridgeError, 'different inputs'):
                 export_source(*args)
             exporter.assert_called_once()

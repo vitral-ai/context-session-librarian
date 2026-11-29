@@ -147,7 +147,7 @@ class MoveFlowTests(unittest.TestCase):
             '--delegate-creds', str(root/'delegate.creds'), '--id', OPERATION,
             '--retain-secret-findings',
         ])
-        binding = {'machine': 'laptop', 'thread': SOURCE, 'provider': 'codex'}
+        binding = {'machine': 'laptop', 'thread': SOURCE, 'provider': 'codex', 'transcript': 'a' * 64}
         receipt = {'id': OPERATION, 'state': 'recorded', 'actor': actor, 'audit': audit}
         local = Mock(side_effect=[binding, {'state': 'busy', 'step': 'source_idle'}])
         control = AsyncMock(side_effect=[dict(receipt, id=SOURCE), receipt])
@@ -165,7 +165,7 @@ class MoveFlowTests(unittest.TestCase):
             self.assertEqual(_execute(args), 0)
         self.assertEqual(control.await_args.args[2], {
             'action': 'move-retain-findings', 'id': OPERATION, 'name': 'worker',
-            'from_machine': 'laptop', 'machine': 'threadripper',
+            'from_machine': 'laptop', 'machine': 'threadripper', 'thread': SOURCE, 'transcript': 'a' * 64,
         })
         self.assertEqual(remote.call_args.args[3]['action'], 'target_preflight')
         self.assertEqual(local.call_args.args[2]['plan']['retention_audit'], audit)

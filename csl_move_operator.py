@@ -71,14 +71,15 @@ def execute(args):
     except FileNotFoundError:
         if args.confirm_target_closed:
             raise BridgeError('No saved operation awaiting target cleanup') from None
-        binding = host(source, 'lookup')
+        binding = host(source, 'lookup', retain_secret_findings=retain)
         if binding['machine'] != source:
             raise BridgeError('Move source is not on the expected machine')
         plan = {'name': name, 'thread': binding['thread'], 'provider': binding['provider'],
                 'from_machine': source, 'machine': target, 'model': binding.get('model'),
                 'permission_mode': binding.get('permission_mode')}
         if retain:
-            plan.update(retain_secret_findings=True, retention_actor=retention_actor)
+            plan.update(retain_secret_findings=True, retention_actor=retention_actor,
+                        transcript=binding['transcript'])
     else:
         plan = saved['request']
         if args.confirm_target_closed and saved['phase'] not in ('rollback', 'failed'):
@@ -119,7 +120,8 @@ def execute(args):
 
     def audit(op, request):
         receipt = control({'action': 'move-retain-findings', 'id': op, 'name': request['name'],
-                           'from_machine': request['from_machine'], 'machine': request['machine']})
+                           'from_machine': request['from_machine'], 'machine': request['machine'],
+                           'thread': request['thread'], 'transcript': request['transcript']})
         expected = 'retain-secret-findings by ' + retention_actor
         if (receipt.get('id'), receipt.get('state'), receipt.get('actor'), receipt.get('audit')) != (
                 op, 'recorded', retention_actor, expected):
