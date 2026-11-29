@@ -41,7 +41,7 @@ class MailboxTests(unittest.TestCase):
         self.factory.assert_not_called()
         self.temp.cleanup()
 
-    def exchange(self, config, peer, request):
+    def exchange(self, config, peer, request, *, helpers=None):
         destination = self.connectors[Path(config['home']).name]
         return destination.incoming(peer, request)
 
@@ -171,7 +171,7 @@ class MailboxTests(unittest.TestCase):
         view = self.receive(self.a, agent='alice', outbox=True)['messages'][0]
         self.assertEqual(view['delivery']['state'], 'uncertain')
         delivered = []
-        def lose_receipt(config, peer, request):
+        def lose_receipt(config, peer, request, *, helpers=None):
             delivered.append(request['action'])
             result = self.exchange(config, peer, request)
             if request['action'] == 'send':

@@ -9,6 +9,8 @@ import (
 )
 
 type adminRequest struct {
+	Delegations *hierarchyPolicy `json:"delegations,omitempty"`
+
 	Coordinators  *[]string      `json:"coordinators,omitempty"`
 	PairAction    string         `json:"pair_action,omitempty"`
 	A             string         `json:"a,omitempty"`
@@ -53,6 +55,10 @@ func (s *Service) adminAs(ctx context.Context, body []byte, actor string) (respo
 			"action", request.Action, "agent", request.Name, "target_tenant", request.Tenant, "notices_to", request.NoticesTo, "success", err == nil, "at", s.clock().UTC())
 	}()
 	switch request.Action {
+	case "delegations-show", "delegations-set":
+		return s.delegations(ctx, request.Action, request.Delegations)
+	case "check":
+		return s.performCheck(ctx, "owner", Agent{}, checkRequest{ID: request.ID, To: request.To, Machine: request.Machine})
 	case "pairs":
 		return s.pairsAs(ctx, "owner", "", actor, pairRequest{request.PairAction, request.A, request.B, request.Pending})
 	case "set-coordinators":
@@ -175,6 +181,11 @@ func (s *Service) register(ctx context.Context, request adminRequest) (any, erro
 	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
 		return nil, err
 	}
+	if blocked, err := s.rebindBlocksIssuance(ctx, request.Name, existing); err != nil {
+		return nil, err
+	} else if blocked {
+		return nil, forbidden("agent rebind is in progress")
+	}
 	if request.Coordinators != nil {
 		if err := s.validateCoordinators(ctx, request.Name, *request.Coordinators); err != nil {
 			return nil, err
@@ -219,14 +230,27 @@ func (s *Service) agentConsumerConfig(name string) jetstream.ConsumerConfig {
 }
 
 func (s *Service) issue(ctx context.Context, name string, agent Agent) (any, error) {
+	if blocked, err := s.rebindBlocksIssuance(ctx, name, agent); err != nil {
+		return nil, err
+	} else if blocked {
+		return nil, forbidden("agent rebind is in progress")
+	}
+	cred, _, err := s.issueForAgent(ctx, name, agent)
+	return cred, err
+}
+
+func (s *Service) issueForAgent(ctx context.Context, name string, agent Agent) (credentials, string, error) {
 	cred, key, err := issueCredentials(s.config.Signer, s.config.Account, s.config.Tenant, name, agent, s.clock(), s.config.Domains...)
 	if err != nil {
-		return nil, err
+		return credentials{}, "", err
+	}
+	if _, err := s.writeExpiring(ctx, "credential_issued."+name+"."+key, cred.IssuedAt, 0, credentialLifetime); err != nil {
+		return credentials{}, "", err
 	}
 	if _, err := s.writeExpiring(ctx, "credential."+name+"."+key, cred.ExpiresAt, 0, credentialLifetime); err != nil {
-		return nil, err
+		return credentials{}, "", err
 	}
-	return cred, nil
+	return cred, key, nil
 }
 
 func (s *Service) adminSettings(ctx context.Context, request adminRequest) (any, error) {

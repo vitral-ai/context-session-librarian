@@ -52,7 +52,8 @@ class PullMailTests(unittest.TestCase):
             return client(self.root / 'laptop', 'remote', self.request, exchange or self.exchange)
 
     def flush(self):
-        with patch('csl_bridge_transport.exchange', side_effect=lambda config, peer, req: cached_result(self.cache, req)):
+        with patch('csl_bridge_transport.exchange',
+                   side_effect=lambda config, peer, req, **_: cached_result(self.cache, req)):
             self.remote.mailbox.flush('laptop')
 
     def test_ssh_rejects_stale_silent_streams_and_reopens_on_demand(self):

@@ -395,6 +395,12 @@ def resolve_pinned_nats_reply(args):
 
 
 def _execute(args):
+    if args.hub_action == 'move':
+        if args.move_config is not None:
+            from csl_move_operator import execute
+            return execute(args)
+        if args.owner_creds or args.delegate_creds or args.confirm_target_closed:
+            raise BridgeError('Direct move credentials require --move-config')
     if args.hub_action in ('onboard', 'offboard', 'rebind'):
         from csl_nats_enrollment import execute
         return execute(args)
@@ -403,7 +409,7 @@ def _execute(args):
         args.hub_action = 'status'
     nats_tool = ((args.hub_action == 'status' and hub_config is None and getattr(args, 'owner', None) is None)
                  or args.hub_action in ('versions', 'close', 'complete', 'put', 'fetch', 'pairs', 'latest', 'watch',
-                                        'expect'))
+                                        'expect', 'move'))
     dual_tool = args.hub_action in ('history', 'allow', 'deny')
     if nats_tool or dual_tool or args.hub_action == 'status':
         if args.nats_config is not None and hub_config is not None:
@@ -543,6 +549,18 @@ def add_commands(subparsers, _):
     latest = sub.add_parser('latest', help='Show the latest message for one or all counterparts.')
     add_options(latest)
     latest.add_argument('name', nargs='?', help='Show only this counterpart.')
+    move = sub.add_parser('move', help='Request approval to move an agent to another machine.')
+    add_options(move)
+    move.add_argument('name')
+    move.add_argument('--to', required=True, metavar='MACHINE')
+    move.add_argument('--now-if-idle', action='store_true')
+    move.add_argument('--id', help='Reuse this operation UUID to retry the same move request.')
+    move.add_argument('--move-config', type=Path, help='Use the owner-configured direct move route from the laptop.')
+    move.add_argument('--confirm-target-closed', action='store_true',
+                      help='Resume rollback after closing the exact owner-opened laptop target.')
+    authority = move.add_mutually_exclusive_group()
+    authority.add_argument('--owner-creds', type=Path)
+    authority.add_argument('--delegate-creds', type=Path)
     watch = sub.add_parser('watch', help='Create, list or cancel one-shot promise reminders.')
     add_options(watch)
     mode = watch.add_mutually_exclusive_group(required=True)

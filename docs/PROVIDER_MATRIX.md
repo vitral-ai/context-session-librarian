@@ -64,6 +64,7 @@ registry. Update implementation, tests and this document in the same change.
 
 | Command | Codex | Claude Code | Antigravity CLI |
 | --- | --- | --- | --- |
+| `admin` | experimental | experimental | not-integrated |
 | `agents` | experimental | experimental | not-integrated |
 | `annotate` | supported | not-integrated | not-integrated |
 | `backup` | experimental | not-integrated | not-integrated |

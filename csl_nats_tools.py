@@ -7,6 +7,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import sys
 from tempfile import TemporaryFile
 import uuid
 
@@ -262,8 +263,18 @@ def call(path, source, operation, *, validate_settings=None):
 def command(args):
     builders = {'watch': watch_request, 'expect': expect_request}
     request_body = builders[args.hub_action](args) if args.hub_action in builders else None
+    move = None
+    if args.hub_action == 'move':
+        from csl_nats_enrollment import machine
+        move = {'id': identifier(args.id) if args.id else str(uuid.uuid4()),
+                'name': agent_name(args.name, registration=True), 'to': machine(args.to)}
+        if args.now_if_idle:
+            move['now_if_idle'] = True
 
     async def operation(client):
+        if move:
+            print('operation_id=' + move['id'], file=sys.stderr)
+            return await client.request('ctl.move', move)
         if args.hub_action == 'history':
             return await history(client, partner=args.partner, message_id=args.message_id, last=args.last,
                                  since=args.since)
