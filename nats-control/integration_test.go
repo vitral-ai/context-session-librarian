@@ -1596,6 +1596,8 @@ func TestOperatorMode(t *testing.T) {
 		done := map[string]string{"id": id, "state": "replied"}
 		call(outsider, "ctl.check_result.check-other", done, "not_found")
 		call(outsider, "ctl.check.check-other", checkRequest{ID: id}, "not_found")
+		call(worker, "ctl.receipt.check-worker", sendResult{id, "acked"}, "invalid")
+		call(worker, "ctl.receipt.check-worker", sendResult{id, "woken"}, "invalid")
 		call(worker, "ctl.check_result.check-worker", done, "invalid")
 		for _, stage := range []string{"delivered", "acked"} {
 			call(worker, "ctl.receipt.check-worker", sendResult{id, stage}, "")
@@ -1616,9 +1618,12 @@ func TestOperatorMode(t *testing.T) {
 		failed := randomID()
 		call(coordinator, "ctl.check.check-orch", checkRequest{ID: failed, To: "check-worker"}, "")
 		call(worker, "ctl.receipt.check-worker", sendResult{failed, "delivered"}, "")
-		call(worker, "ctl.check_result.check-worker", map[string]string{
+		outcome := map[string]string{
 			"id": failed, "state": "failed", "step": "agent_not_loaded",
-		}, "")
+		}
+		call(worker, "ctl.check_result.check-worker", outcome, "invalid")
+		call(worker, "ctl.receipt.check-worker", sendResult{failed, "acked"}, "")
+		call(worker, "ctl.check_result.check-worker", outcome, "")
 		raw = call(coordinator, "ctl.check.check-orch", checkRequest{ID: failed}, "")
 		receipt = checkReceipt{}
 		if err := json.Unmarshal(raw, &receipt); err != nil || receipt.State != "failed" ||

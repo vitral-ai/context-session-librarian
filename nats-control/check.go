@@ -180,10 +180,13 @@ func (s *Service) checkResult(ctx context.Context, caller string, body []byte) (
 	if err != nil || result.State == "failed" || result.State == "replied" {
 		return result, err
 	}
+	if result.Times["delivered"].IsZero() {
+		return nil, invalid("check must be delivered before reporting an outcome")
+	}
+	if result.Times["acked"].IsZero() {
+		return nil, invalid("check must be acknowledged before reporting an outcome")
+	}
 	if req.State == "replied" {
-		if result.Times["acked"].IsZero() {
-			return nil, invalid("check must be acknowledged before replying")
-		}
 		return s.recordMessageProgress(ctx, record, "replied", s.clock().UTC())
 	}
 	ttl := max(time.Second, record.AcceptedAt.Add(messageAge).Sub(s.clock()))
