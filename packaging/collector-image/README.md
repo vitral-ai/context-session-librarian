@@ -233,6 +233,16 @@ commands print only the workload thumbprint and local enrollment state. The
 collector keeps the resulting registry credential in its private state and uses
 the regular runner for collection and refresh.
 
+The pool collector also accepts `vitral-collector-assignment-enroll-stable-v2`.
+It requires `mode=stable`, a canonical lowercase full gallery-version ARM
+`pool_image_id`, a canonical assignment UUID, and a separate one-use request
+UUID. The existing proof nonce and enrollment endpoint stay the same. These
+local checks only validate consistency: the issuer verifies the signature,
+qualified image, live assignment and current authority before granting access.
+Host assertions are not collector assertions. Legacy pool and Connect
+enrollment retain their existing audiences; a v2 refusal never falls back to
+legacy enrollment. Images shipping CSL 0.5.12 or earlier cannot enroll with v2.
+
 Para un entorno de Vitral Connect usa `--connect-identity` para obtener la
 clave pública JWK y su huella. Pasa la aserción firmada de Vitral Connect a
 `--enroll-connect` por la entrada estándar. Usa el estado privado del mismo

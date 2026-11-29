@@ -22,6 +22,12 @@ from csl_workload_identity import AUDIENCE, CLIENT_ID, SCOPES, WorkloadKey, b64,
 
 DEVICE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code'
 MANAGED_AUDIENCE = 'vitral-collector-assignment-enroll'
+STABLE_MANAGED_AUDIENCE = 'vitral-collector-assignment-enroll-stable-v2'
+POOL_IMAGE_ID = re.compile(
+    r'/subscriptions/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
+    r'/resourcegroups/[a-z0-9_.()-]+/providers/microsoft\.compute'
+    r'/galleries/[a-z0-9_.-]+/images/[a-z0-9_.-]+/versions/[0-9]+\.[0-9]+\.[0-9]+'
+)
 REPLAY_SECONDS = 30
 TERMINAL = {'invalid_grant', 'session_revoked', 'access_denied'}
 JOURNAL_FIELDS = {'version', 'binding', 'thumbprint', 'phase', 'boot', 'deadline', 'device_code', 'nonce',
@@ -49,6 +55,23 @@ def managed_binding(value):
             or type(generation) is not int or not 0 < generation < 2**64):
         raise ValueError('Invalid managed assignment')
     return value
+
+
+def managed_audience(claims, issuer):
+    if claims['aud'] == STABLE_MANAGED_AUDIENCE:
+        image = claims.get('pool_image_id')
+        assignment, request = claims.get('assignment_id'), claims.get('jti')
+        if (issuer != POOL_ISSUER or claims.get('mode') != 'stable'
+                or not isinstance(image, str) or len(image) > 512
+                or POOL_IMAGE_ID.fullmatch(image) is None
+                or not isinstance(assignment, str) or str(UUID(assignment)) != assignment
+                or not isinstance(request, str) or str(UUID(request)) != request or request == assignment
+                or type(claims.get('iat')) is not int or type(claims.get('exp')) is not int
+                or not 0 < claims['exp'] - claims['iat'] <= 300):
+            raise ValueError('Invalid stable pool assignment')
+    elif (claims['aud'] != MANAGED_AUDIENCE
+          or any(key in claims for key in ('mode', 'pool_image_id', 'assignment_id'))):
+        raise ValueError('Invalid managed assignment audience')
 
 
 def boot_clock():
@@ -251,9 +274,10 @@ class WorkloadTokens:
                 if len(token_text(assertion)) > 8192:
                     raise ValueError()
                 claims = jwt_payload(assertion)
+                managed_audience(claims, issuer)
                 assignment = managed_binding({key: claims[key] for key in ('environment_id', 'generation')})
                 account = claims['sub']
-                if (claims['iss'] != issuer or claims['aud'] != MANAGED_AUDIENCE
+                if (claims['iss'] != issuer
                         or claims['owner_issuer'] != self.origin.issuer or claims['workload_jkt'] != b64(thumb)
                         or not re.fullmatch(r'[a-f0-9]{24}', account)):
                     raise ValueError()
@@ -264,6 +288,14 @@ class WorkloadTokens:
                         or current.get('managed_issuer', POOL_ISSUER) != issuer):
                     raise SyncError('workload_identity_binding_changed')
                 if current['phase'] in ('ready', 'refresh_inflight'):
+                    if claims['aud'] == STABLE_MANAGED_AUDIENCE:
+                        retained = jwt_payload(current['access_token'])
+                        if (not pool_device(current.get('device_id'), current)
+                                or retained.get('device_id') != current['device_id']
+                                or retained.get('managed_assignment') != {
+                                    'environment_id': assignment['environment_id'],
+                                    'generation': str(assignment['generation'])}):
+                            raise SyncError('workload_identity_binding_changed')
                     return
                 raise SyncError('credential_revoked')
             public, _ = self._public(current)
@@ -277,7 +309,7 @@ class WorkloadTokens:
                        'managed_assignment': assignment, 'account_id': account}
             if issuer == CONNECT_ISSUER:
                 binding['managed_issuer'] = issuer
-            self._accept(response, binding)
+            self._accept(response, binding, require_stable=claims['aud'] == STABLE_MANAGED_AUDIENCE)
 
     def begin(self, *, timeout=600):
         timeout = number(timeout, 600)
@@ -311,7 +343,7 @@ class WorkloadTokens:
             self._public(value); self._check(value['deadline']); self._write(value)
             return {'user_code': code, 'verification_uri': uri, 'expires_in': expires, 'interval': interval}
 
-    def _accept(self, response, value, deadline=None):
+    def _accept(self, response, value, deadline=None, *, require_stable=False):
         if not isinstance(response, dict) or str(response.get('token_type', '')).lower() != 'bearer':
             raise SyncError('workload_auth_response_refused')
         access = token_text(response.get('access_token'))
@@ -319,6 +351,8 @@ class WorkloadTokens:
         lifetime = number(response.get('expires_in'), 3600)
         account, device, sid = response.get('account'), response.get('device_id'), response.get('session_id')
         stable_pool = pool_device(device, value)
+        if require_stable and not stable_pool:
+            raise SyncError('workload_identity_binding_changed')
         if (not isinstance(account, dict) or not isinstance(account.get('id'), str)
                 or not re.fullmatch(r'[a-f0-9]{24}', account['id']) or not isinstance(device, str)
                 or not (session_id(device) or stable_pool) or not session_id(sid)
