@@ -60,6 +60,7 @@ type messageRecord struct {
 	PublishFrom uint64    `json:"publish_from,omitempty"`
 	HeldUntil   time.Time `json:"held_until,omitzero"`
 	OnboardKey  string    `json:"onboard_key,omitempty"`
+	CheckCaller string    `json:"check_caller,omitempty"`
 }
 
 type messageState struct {
@@ -425,7 +426,7 @@ func (s *Service) publish(ctx context.Context, envelope Envelope) (uint64, error
 }
 
 func (s *Service) publishRecord(ctx context.Context, record messageRecord, revision uint64) error {
-	if (record.Envelope.Kind == "digest" || !record.HeldUntil.IsZero()) && record.PublishFrom == 0 {
+	if (record.Envelope.Kind == "digest" || !record.HeldUntil.IsZero() || record.CheckCaller != "") && record.PublishFrom == 0 {
 		info, err := s.stream.Info(ctx)
 		if err != nil {
 			return err

@@ -53,6 +53,8 @@ func (s *Service) adminAs(ctx context.Context, body []byte, actor string) (respo
 			"action", request.Action, "agent", request.Name, "target_tenant", request.Tenant, "notices_to", request.NoticesTo, "success", err == nil, "at", s.clock().UTC())
 	}()
 	switch request.Action {
+	case "check":
+		return s.performCheck(ctx, "owner", Agent{}, checkRequest{ID: request.ID, To: request.To, Machine: request.Machine})
 	case "pairs":
 		return s.pairsAs(ctx, "owner", "", actor, pairRequest{request.PairAction, request.A, request.B, request.Pending})
 	case "set-coordinators":

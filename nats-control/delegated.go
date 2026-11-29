@@ -74,7 +74,7 @@ func (s *Service) delegatedAuthority(ctx context.Context, caller string) error {
 
 func (s *Service) delegatedOperation(ctx context.Context, actor, action string, body []byte) (any, error) {
 	switch action {
-	case "pairs", "set-coordinators", "versions", "revoke":
+	case "pairs", "set-coordinators", "versions", "revoke", "check":
 		var request adminRequest
 		if err := decode(body, &request); err != nil {
 			return nil, err

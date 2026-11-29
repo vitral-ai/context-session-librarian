@@ -1575,6 +1575,58 @@ func TestOperatorMode(t *testing.T) {
 		check(map[string]any{"action": "pairs", "pair_action": "deny", "a": "delegated-worker-a", "b": "delegated-worker-b"}, "forbidden")
 	})
 
+	t.Run("DeliveryCheck", func(t *testing.T) {
+		coordinator := register("check-orch", "orchestrator")
+		worker := register("check-worker", "worker")
+		outsider := register("check-other", "worker")
+		admin(map[string]any{"action": "set-coordinators", "name": "check-worker", "coordinators": []string{"check-orch"}})
+		discovery := call(coordinator, "ctl.check.check-orch", map[string]string{"machine": "fixture"}, "")
+		if !bytes.Contains(discovery, []byte(`"name":"check-worker"`)) || bytes.Contains(discovery, []byte(`"name":"check-other"`)) {
+			t.Fatalf("incorrect check discovery scope: %s", discovery)
+		}
+		id := randomID()
+		create := checkRequest{ID: id, To: "check-worker"}
+		call(outsider, "ctl.check.check-other", create, "forbidden")
+		call(coordinator, "ctl.check.check-orch", create, "")
+		record, _, err := readState[messageRecord](ctx, service.state, "message."+id)
+		if err != nil || record.Sequence == 0 || record.CheckCaller != "check-orch" ||
+			record.Envelope.Kind != "check" || record.Envelope.From != "csl-control" || record.Envelope.Body != "CSL delivery check." {
+			t.Fatalf("incorrect control-authored delivery check: %#v, %v", record, err)
+		}
+		done := map[string]string{"id": id, "state": "replied"}
+		call(outsider, "ctl.check_result.check-other", done, "not_found")
+		call(outsider, "ctl.check.check-other", checkRequest{ID: id}, "not_found")
+		call(worker, "ctl.check_result.check-worker", done, "invalid")
+		for _, stage := range []string{"delivered", "acked"} {
+			call(worker, "ctl.receipt.check-worker", sendResult{id, stage}, "")
+		}
+		call(worker, "ctl.check_result.check-worker", done, "")
+		var receipt checkReceipt
+		raw := call(coordinator, "ctl.check.check-orch", checkRequest{ID: id}, "")
+		if err := json.Unmarshal(raw, &receipt); err != nil || receipt.State != "replied" ||
+			!receipt.Times["acked"].After(receipt.Times["delivered"]) || !receipt.Times["replied"].After(receipt.Times["acked"]) {
+			t.Fatalf("check result missed ordered progress: %s", raw)
+		}
+		call(worker, "ctl.check_result.check-worker", done, "")
+		call(coordinator, "ctl.check.check-orch", create, "")
+		same, _, err := readState[messageRecord](ctx, service.state, "message."+id)
+		if err != nil || same.Sequence != record.Sequence {
+			t.Fatalf("check retry published a second envelope: %#v, %v", same, err)
+		}
+		failed := randomID()
+		call(coordinator, "ctl.check.check-orch", checkRequest{ID: failed, To: "check-worker"}, "")
+		call(worker, "ctl.receipt.check-worker", sendResult{failed, "delivered"}, "")
+		call(worker, "ctl.check_result.check-worker", map[string]string{
+			"id": failed, "state": "failed", "step": "agent_not_loaded",
+		}, "")
+		raw = call(coordinator, "ctl.check.check-orch", checkRequest{ID: failed}, "")
+		receipt = checkReceipt{}
+		if err := json.Unmarshal(raw, &receipt); err != nil || receipt.State != "failed" ||
+			receipt.Step != "agent_not_loaded" || receipt.Times["delivered"].IsZero() {
+			t.Fatalf("failed check did not retain its exact step: %s", raw)
+		}
+	})
+
 	t.Run("MessageSnapshot", func(t *testing.T) {
 		const count = 512
 		want := make(map[string]uint64, count)

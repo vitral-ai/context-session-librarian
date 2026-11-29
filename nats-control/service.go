@@ -265,6 +265,10 @@ func (s *Service) control(ctx context.Context, caller, verb string, body []byte)
 		return s.unread(ctx, caller, body)
 	case "receipt":
 		return s.receipt(ctx, caller, body)
+	case "check":
+		return s.check(ctx, caller, agent, body)
+	case "check_result":
+		return s.checkResult(ctx, caller, body)
 	case "put", "fetch", "file-acl":
 		return s.file(ctx, caller, verb, body)
 	case "hello", "renew":
