@@ -60,6 +60,10 @@ class CheckTests(unittest.IsolatedAsyncioTestCase):
         self.client.receipt.assert_awaited_once_with(self.message_id, 'delivered')
         self.client.request.assert_not_awaited()
         self.assertEqual(self.ledger.pending('east')[0]['ack_state'], 'ack_intent')
+        self.client.broker = 'east-restarted'
+        await recover_acks(self.client, self.ledger, (TimeoutError,))
+        self.client.connection.request.assert_not_awaited()
+        self.client.broker = 'east'
         self.client.connection.request.side_effect = TimeoutError
         await recover_acks(self.client, self.ledger, (TimeoutError,))
         self.client.request.assert_not_awaited()
@@ -71,18 +75,21 @@ class CheckTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.ledger.pending('east'), [])
         probe.assert_called_once_with()
 
-    async def test_lost_terminal_receipt_reopens_ledger_and_retries_same_outcome(self):
+    async def test_lost_terminal_receipt_recovers_after_adapter_and_broker_restart(self):
         probe = Mock(return_value='agent_not_loaded')
         terminal = {'id': self.message_id, 'state': 'failed', 'step': 'agent_not_loaded'}
         self.client.request.side_effect = [TimeoutError, terminal]
         with self.assertRaises(TimeoutError):
             await receive_one(self.client, self.ledger, self.message, self.deliver, check_probe=probe)
         self.assertEqual(self.ledger.pending('east')[0]['ack_state'], 'broker_acked')
+        self.client.broker = 'east-restarted'
         reopened = Store(self.home)
         try:
             ledger = Ledger(reopened, 'vi', 'worker', self.thread)
             await recover_acks(self.client, ledger, (TimeoutError,))
-            self.assertEqual(ledger.pending('east'), [])
+            self.assertEqual(ledger.pending('east-restarted'), [])
+            self.assertTrue(ledger.broker_confirmed(self.message_id, 'east'))
+            self.assertFalse(ledger.broker_confirmed(self.message_id, 'east-restarted'))
         finally:
             reopened.close()
         self.assertEqual(self.client.request.await_args_list, [call('ctl.check_result', terminal)] * 2)

@@ -558,9 +558,10 @@ class Ledger:
             AND ack_state IN ('broker_acked','acked')''', (*self.key, message_id, self.thread, broker)))
 
     def pending(self, broker):
-        return self.store.rows('''SELECT id,ack_state,ack_subject,enrollment_test,check_step FROM nats_delivered
+        return self.store.rows('''SELECT id,ack_state,ack_subject,ack_broker,enrollment_test,check_step FROM nats_delivered
             WHERE tenant=? AND agent=? AND thread=? AND ack_state IN ('ack_intent','broker_acked')
-            AND ack_broker=? ORDER BY delivered_at LIMIT 32''', (*self.key, self.thread, broker))
+            AND (ack_broker=? OR (ack_state='broker_acked' AND check_step IS NOT NULL))
+            ORDER BY delivered_at LIMIT 32''', (*self.key, self.thread, broker))
 
 
 def ci_completion_fingerprint(source, target, body):
@@ -730,14 +731,14 @@ def validate_ack_subject(subject, consumer):
     return subject
 
 
-async def confirm_acked(client, ledger, message_id, *, enrollment_test=False, check_step=None):
+async def confirm_acked(client, ledger, message_id, *, enrollment_test=False, check_step=None, ack_broker=None):
     if not enrollment_test:
         for receipt_id in ledger.receipt_ids(message_id):
             await client.receipt(receipt_id, 'acked')
     if check_step is not None:
         from csl_nats_check import confirm
         await confirm(client, message_id, check_step)
-    ledger.mark(message_id, 'acked', client.broker)
+    ledger.mark(message_id, 'acked', ack_broker if ack_broker is not None else client.broker)
 
 
 async def recover_acks(client, ledger, expected_errors):
@@ -748,7 +749,7 @@ async def recover_acks(client, ledger, expected_errors):
                 await client.connection.request(subject, b'+ACK', timeout=1)
                 ledger.mark(row['id'], 'broker_acked', client.broker)
             await confirm_acked(client, ledger, row['id'], enrollment_test=bool(row['enrollment_test']),
-                               check_step=row['check_step'])
+                               check_step=row['check_step'], ack_broker=row['ack_broker'])
         except expected_errors:
             LOG.debug('NATS acknowledgment still pending for %s', row['id'])
 
