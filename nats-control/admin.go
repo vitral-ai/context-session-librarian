@@ -175,7 +175,9 @@ func (s *Service) register(ctx context.Context, request adminRequest) (any, erro
 	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
 		return nil, err
 	}
-	if existing.RebindID != "" {
+	if blocked, err := s.rebindBlocksIssuance(ctx, request.Name, existing); err != nil {
+		return nil, err
+	} else if blocked {
 		return nil, forbidden("agent rebind is in progress")
 	}
 	if request.Coordinators != nil {
@@ -222,7 +224,9 @@ func (s *Service) agentConsumerConfig(name string) jetstream.ConsumerConfig {
 }
 
 func (s *Service) issue(ctx context.Context, name string, agent Agent) (any, error) {
-	if agent.RebindID != "" {
+	if blocked, err := s.rebindBlocksIssuance(ctx, name, agent); err != nil {
+		return nil, err
+	} else if blocked {
 		return nil, forbidden("agent rebind is in progress")
 	}
 	cred, _, err := s.issueForAgent(ctx, name, agent)

@@ -1626,14 +1626,17 @@ func TestOperatorMode(t *testing.T) {
 			}
 			oldState := "dropped"
 			if cli == "claude" {
-				// The ACK reached control after the waiter timed out. Simulate
-				// expiry after preparing completion but before its fence release.
+				// The late signed ACK is durable. Simulate a release write
+				// that committed after expiry and whose response was lost.
 				previous := fixtureConnect(t, url, name, credentials{JWT: installed.JWT, Seed: installed.Seed})
 				call(previous, "ctl.receipt."+name, testReceipt(installed, expiredID), "")
-				op.Phase = "done"
+				op.Phase = "released"
+				op.KeyExpires = time.Now().Add(-time.Second)
 				if err := writeState(ctx, service.state, opKey, op, opRevision); err != nil {
 					t.Fatal(err)
 				}
+				call(owner, "ctl.admin.owner", map[string]any{"action": "register", "name": name,
+					"role": "worker", "cli": cli, "machine": "destination"}, "forbidden")
 				oldState = "acked"
 			}
 			setClock(func() time.Time { return op.KeyExpires.Add(time.Second) })
@@ -1664,11 +1667,17 @@ func TestOperatorMode(t *testing.T) {
 			call(moved, "ctl.receipt."+name, testReceipt(installed, movedID), "forbidden")
 			call(moved, "ctl.receipt."+name, testReceipt(replacement, movedID), "")
 			expectResult(resumed, "rebound")
+			committed, _, committedAt, err := service.readRebind(ctx, opKey)
+			if err != nil || !rebindReleased(committed, committedAt) {
+				t.Fatal("successful release has no valid durable timestamp")
+			}
+			setClock(func() time.Time { return committed.KeyExpires.Add(time.Hour) })
 			expectResult(sendOwner(move), "rebound")
+			setClock(originalClock)
 			move.Thread = randomID()
 			call(owner, "ctl.admin.owner", move, "invalid")
 			agent, _, err := readState[Agent](ctx, service.state, "agent."+name)
-			if err != nil || agent.Machine != "destination" || agent.RebindID != "" ||
+			if err != nil || agent.Machine != "destination" || agent.RebindID != committed.Request.ID ||
 				!slices.Equal(agent.Coordinators, []string{"sender"}) || !slices.Equal(agent.HistoryPins, []string{"fixture"}) {
 				t.Fatal("rebind did not preserve the registry and archive pins")
 			}

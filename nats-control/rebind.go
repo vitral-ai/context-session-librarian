@@ -2,6 +2,7 @@ package control
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -102,18 +103,44 @@ func (s *Service) runEnrollment(ctx context.Context, action string, body []byte,
 	return result, err
 }
 
+func (s *Service) readRebind(ctx context.Context, key string) (rebindOperation, uint64, time.Time, error) {
+	var op rebindOperation
+	entry, err := s.state.Get(ctx, key)
+	if err != nil {
+		return op, 0, time.Time{}, err
+	}
+	err = json.Unmarshal(entry.Value(), &op)
+	return op, entry.Revision(), entry.Created(), err
+}
+
+func rebindReleased(op rebindOperation, committedAt time.Time) bool {
+	return op.Phase == "released" && !committedAt.IsZero() && committedAt.Before(op.KeyExpires)
+}
+
+func (s *Service) rebindBlocksIssuance(ctx context.Context, name string, agent Agent) (bool, error) {
+	if agent.RebindID == "" {
+		return false, nil
+	}
+	op, _, committedAt, err := s.readRebind(ctx, "rebind."+agent.RebindID)
+	if err != nil {
+		return true, err
+	}
+	return op.Request.Name != name || op.Request.Machine != agent.Machine ||
+		!rebindReleased(op, committedAt), nil
+}
+
 func (s *Service) rebind(ctx context.Context, request rebindRequest) (enrollmentResult, error) {
 	pending := func(step string) enrollmentResult {
 		return enrollmentResult{ID: request.ID, State: "pending", Step: step}
 	}
 	key := "rebind." + request.ID
-	op, revision, err := readState[rebindOperation](ctx, s.state, key)
+	op, revision, committedAt, err := s.readRebind(ctx, key)
 	if errors.Is(err, jetstream.ErrKeyNotFound) {
 		err = s.startRebind(ctx, key, request)
 		if err != nil {
 			return pending("preflight"), err
 		}
-		op, revision, err = readState[rebindOperation](ctx, s.state, key)
+		op, revision, committedAt, err = s.readRebind(ctx, key)
 	}
 	if err != nil {
 		return pending("operation_read"), err
@@ -124,8 +151,11 @@ func (s *Service) rebind(ctx context.Context, request rebindRequest) (enrollment
 	if op.Phase == "aborted" {
 		return enrollmentResult{ID: request.ID, State: "failed", Step: "pre_fence", SourceResumeSafe: true}, nil
 	}
-	if op.Phase == "done" || op.Phase == "retiring" {
-		return s.finishRebind(ctx, key, op, revision, op.Phase == "done")
+	if rebindReleased(op, committedAt) {
+		return enrollmentResult{ID: request.ID, State: "rebound", Step: "complete"}, nil
+	}
+	if op.Phase == "released" || op.Phase == "retiring" {
+		return s.finishRebind(ctx, key, op, revision, false)
 	}
 	if s.config.ProvisionConn == nil || s.config.RevokeUsers == nil ||
 		!slices.Contains(s.config.RebindMachines, request.Machine) {
@@ -173,14 +203,9 @@ func (s *Service) finishRebind(ctx context.Context, key string, op rebindOperati
 	}
 	complete := enrollmentResult{ID: request.ID, State: "rebound", Step: "complete"}
 	agentKey := "agent." + request.Name
-	agent, agentRevision, err := readState[Agent](ctx, s.state, agentKey)
+	agent, _, err := readState[Agent](ctx, s.state, agentKey)
 	if err != nil {
 		return pending("registry"), err
-	}
-	if op.Phase == "done" && agent.RebindID != request.ID {
-		// A durable fence release commits the move. Later exact retries
-		// replay that result without renewing or changing the current binding.
-		return complete, nil
 	}
 	if agent.RebindID != request.ID || agent.Machine != request.Machine {
 		return pending("registry"), forbidden("agent rebind fence changed")
@@ -188,31 +213,32 @@ func (s *Service) finishRebind(ctx context.Context, key string, op rebindOperati
 	if err := s.activeAgent(ctx, request.Name); err != nil {
 		return pending("registry"), err
 	}
-	if verified && s.clock().Before(op.KeyExpires) && op.Phase != "done" {
-		op.Phase = "done"
+	if verified && s.clock().Before(op.KeyExpires) {
+		op.Phase = "released"
+		if err := s.saveRebind(ctx, key, op, &revision); err != nil {
+			return pending("operation_write"), err
+		}
+		// The registry points to this immutable operation. This write
+		// releases the issuance fence only if the broker committed it
+		// before expiry. A lost response is reconciled the same way.
+		stored, storedRevision, committedAt, err := s.readRebind(ctx, key)
+		if err != nil || storedRevision != revision {
+			return pending("operation_read"), err
+		}
+		if rebindReleased(stored, committedAt) {
+			return complete, nil
+		}
+	}
+	if op.Phase != "retiring" {
+		op.Phase = "retiring"
 		if err := s.saveRebind(ctx, key, op, &revision); err != nil {
 			return pending("operation_write"), err
 		}
 	}
-	// A prepared completion can outlive its credential if a write was
-	// slow or a process died before releasing the issuance fence.
-	if op.Phase != "done" || !s.clock().Before(op.KeyExpires) {
-		if op.Phase != "retiring" {
-			op.Phase = "retiring"
-			if err := s.saveRebind(ctx, key, op, &revision); err != nil {
-				return pending("operation_write"), err
-			}
-		}
-		if err := s.abandonExpiredWitness(ctx, key, &op, &revision); err != nil {
-			return pending("reconcile_witness"), err
-		}
-		return pending("replace_expired_key"), nil
+	if err := s.abandonExpiredWitness(ctx, key, &op, &revision); err != nil {
+		return pending("reconcile_witness"), err
 	}
-	agent.RebindID = ""
-	if err := writeState(ctx, s.state, agentKey, agent, agentRevision); err != nil {
-		return pending("registry"), err
-	}
-	return complete, nil
+	return pending("replace_expired_key"), nil
 }
 
 func (s *Service) startRebind(ctx context.Context, key string, request rebindRequest) error {
@@ -223,7 +249,9 @@ func (s *Service) startRebind(ctx context.Context, key string, request rebindReq
 	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
 		return err
 	}
-	if agent.RebindID != "" {
+	if blocked, err := s.rebindBlocksIssuance(ctx, request.Name, agent); err != nil {
+		return err
+	} else if blocked {
 		return forbidden("another rebind already fences this agent")
 	}
 	if s.config.ProvisionConn == nil || s.config.RevokeUsers == nil ||
@@ -249,12 +277,20 @@ func (s *Service) fenceRebind(ctx context.Context, key string, op *rebindOperati
 	// Shut off issuance before enumerating the credentials to fence.
 	s.mu.Lock()
 	agent, agentRevision, err := s.rebindAgent(ctx, request)
-	if err == nil && (agent.Machine != request.FromMachine || agent.RebindID != "" && agent.RebindID != request.ID) {
+	if err == nil && agent.Machine != request.FromMachine {
 		err = forbidden("agent source binding changed")
 	}
-	if err == nil && agent.RebindID == "" {
-		agent.RebindID = request.ID
-		err = writeState(ctx, s.state, "agent."+request.Name, agent, agentRevision)
+	if err == nil && agent.RebindID != request.ID {
+		blocked, checkErr := s.rebindBlocksIssuance(ctx, request.Name, agent)
+		switch {
+		case checkErr != nil:
+			err = checkErr
+		case blocked:
+			err = forbidden("another rebind already fences this agent")
+		default:
+			agent.RebindID = request.ID
+			err = writeState(ctx, s.state, "agent."+request.Name, agent, agentRevision)
+		}
 	}
 	s.mu.Unlock()
 	if err != nil {
