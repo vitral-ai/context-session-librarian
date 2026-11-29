@@ -113,6 +113,27 @@ class BridgeTests(unittest.TestCase):
         self.assertFalse(self.runtime.calls)
         self.assertFalse(self.connector.store.rows('SELECT * FROM outbound'))
 
+    def test_close_uses_one_deadline_across_blocked_workers(self):
+        from unittest.mock import Mock, patch
+
+        workers = [Mock() for _ in range(3)]
+        self.connector.threads.extend(workers)
+        clock = [10.0]
+
+        def advance(timeout):
+            clock[0] += min(timeout, 1.25)
+
+        for worker in workers:
+            worker.join.side_effect = advance
+            worker.is_alive.return_value = True
+        with patch('csl_bridge_engine.time.monotonic', side_effect=lambda: clock[0]):
+            self.connector.close()
+        workers[0].join.assert_called_once_with(timeout=2.0)
+        workers[1].join.assert_called_once_with(timeout=.75)
+        workers[2].join.assert_not_called()
+        self.assertEqual(clock[0], 12.0)
+        self.connector.store.close()
+
     def test_pending_never_invoked_task_does_not_trigger_history_scan(self):
         request=self.request()
         self.connector.store.reserve('alice',request)
