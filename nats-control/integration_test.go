@@ -2070,6 +2070,10 @@ func TestOperatorMode(t *testing.T) {
 		check(map[string]any{"action": "create-tenant", "tenant": "forbidden"}, "forbidden")
 		check(map[string]any{"action": "revoke", "name": "delegated-worker-a"}, "forbidden")
 		check(map[string]any{"action": "pairs", "pair_action": "list"}, "forbidden")
+		delegatedChecks := check(map[string]any{"action": "check", "machine": "fixture"}, "")
+		if !bytes.Contains(delegatedChecks, []byte(`"name":"delegated-worker-a"`)) {
+			t.Fatalf("delegated check discovery omitted a worker: %s", delegatedChecks)
+		}
 		check(map[string]any{"action": "pairs", "pair_action": "allow", "a": "delegated-worker-a", "b": "delegated-worker-b"}, "")
 		for _, key := range []string{"pair.delegated-worker-a.delegated-worker-b", "pair.delegated-worker-b.delegated-worker-a"} {
 			value, _, err := readState[bool](ctx, service.state, key)
