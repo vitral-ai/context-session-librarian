@@ -1440,7 +1440,7 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
 
 
 def start(connector, config_path):
-    from csl_nats_hierarchy import install_instructions, instruction_paths
+    from csl_nats_hierarchy import install_instructions
 
     config_path = Path(config_path).expanduser().absolute()
     machine_config = os.environ.get('CSL_NATS_MACHINE_CONFIG')
@@ -1476,12 +1476,10 @@ def start(connector, config_path):
         healthy[agent] = endpoint
 
     settings['agents'] = healthy
-    profiles = (endpoint['claude_config'] for endpoint in healthy.values() if endpoint.get('cli') == 'claude')
-    for path in instruction_paths(*profiles):
-        try:
-            install_instructions(path)
-        except (BridgeError, OSError) as error:
-            LOG.warning('Could not install the CSL hierarchy instructions in %s (%s)', path.name, type(error).__name__)
+    try:
+        install_instructions()
+    except (BridgeError, OSError) as error:
+        LOG.warning('Could not install the CSL hierarchy instructions in Codex AGENTS.md (%s)', type(error).__name__)
     for agent, endpoint in healthy.items():
         receivers.start(settings, agent, endpoint)
     if machine:

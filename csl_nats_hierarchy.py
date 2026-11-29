@@ -26,18 +26,8 @@ The current owner, orchestrators, delegations and each agent's coordinators are 
 BOM = b'\xef\xbb\xbf'
 
 
-def instruction_paths(*claude_configs):
-    from csl_sync_providers import provider_home
-
-    paths = []
-    for codex in dict.fromkeys((provider_home('codex', '~/.codex'), provider_home('codex'))):
-        paths.append(codex / 'AGENTS.md')
-        override = codex / 'AGENTS.override.md'
-        if override.exists() or override.is_symlink():
-            paths.append(override)
-    paths.extend(provider_home('claude', profile) / 'CLAUDE.md'
-                 for profile in ('~/.claude', None, *filter(None, claude_configs)))
-    return tuple(dict.fromkeys(paths))
+def instruction_path():
+    return Path.home() / '.codex' / 'AGENTS.md'
 
 
 def read_instructions(path):
@@ -67,7 +57,8 @@ def has_instructions(content):
     return False
 
 
-def install_instructions(path):
+def install_instructions():
+    path = instruction_path()
     with Hierarchy(path, None).locked('.csl-hierarchy-instructions.lock'):
         content, mode = read_instructions(path)
         if has_instructions(content):

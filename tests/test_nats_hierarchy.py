@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, patch
 
 from csl_bridge_store import BridgeError
 from csl_nats_hierarchy import (INSTRUCTIONS, Hierarchy, HierarchySubscription, has_instructions,
-                                install_instructions, instruction_paths)
+                                install_instructions, instruction_path)
 
 
 class InstructionTests(unittest.TestCase):
@@ -17,42 +17,48 @@ class InstructionTests(unittest.TestCase):
             before = b'\xef\xbb\xbf# Existing instructions\r\n\r\nKeep this text.\r\n'
             path.write_bytes(before)
             path.chmod(0o640)
-            install_instructions(path)
+            with patch('csl_nats_hierarchy.instruction_path', return_value=path):
+                install_instructions()
             after = path.read_bytes()
             self.assertTrue(has_instructions(after))
             self.assertTrue(after.startswith(b'\xef\xbb\xbf' + INSTRUCTIONS.replace(b'\n', b'\r\n')))
             self.assertTrue(after.endswith(before[3:]))
             original = path.stat()
-            install_instructions(path)
+            with patch('csl_nats_hierarchy.instruction_path', return_value=path):
+                install_instructions()
             self.assertEqual(path.read_bytes(), after)
             self.assertEqual(path.stat().st_ino, original.st_ino)
             self.assertEqual(path.stat().st_mode & 0o777, 0o640)
 
     def test_missing_file_is_private_and_symlink_is_never_followed(self):
         with TemporaryDirectory() as directory:
-            target = Path(directory) / 'CLAUDE.md'
-            install_instructions(target)
+            target = Path(directory) / 'AGENTS.md'
+            with patch('csl_nats_hierarchy.instruction_path', return_value=target):
+                install_instructions()
             self.assertEqual(target.read_bytes(), INSTRUCTIONS)
             self.assertEqual(target.stat().st_mode & 0o777, 0o600)
-            link = Path(directory) / 'AGENTS.md'
+            link = Path(directory) / 'linked.md'
             link.symlink_to(target)
-            with self.assertRaises(OSError):
-                install_instructions(link)
+            with (patch('csl_nats_hierarchy.instruction_path', return_value=link), self.assertRaises(OSError)):
+                install_instructions()
             self.assertTrue(link.is_symlink())
             self.assertEqual(target.read_bytes(), INSTRUCTIONS)
 
-    def test_native_homes_include_existing_override_and_explicit_claude_profile(self):
+    def test_default_codex_file_is_the_only_path_even_with_native_overrides(self):
         with TemporaryDirectory() as directory:
             home = Path(directory)
             with patch.dict(os.environ, {'HOME': directory, 'CODEX_HOME': str(home / 'codex'),
                                          'CLAUDE_CONFIG_DIR': str(home / 'claude')}):
-                (home / 'codex').mkdir()
-                (home / 'codex/AGENTS.override.md').touch()
-                paths = instruction_paths(home / 'profile')
-            self.assertEqual(set(paths), {home / part for part in (
-                '.codex/AGENTS.md', 'codex/AGENTS.md', 'codex/AGENTS.override.md',
-                '.claude/CLAUDE.md', 'claude/CLAUDE.md', 'profile/CLAUDE.md',
-            )})
+                (home / '.codex').mkdir()
+                override = home / '.codex/AGENTS.override.md'
+                override.write_bytes(b'Owner override\n')
+                self.assertEqual(instruction_path(), home / '.codex/AGENTS.md')
+                install_instructions()
+                self.assertTrue(has_instructions(instruction_path().read_bytes()))
+            self.assertEqual(override.read_bytes(), b'Owner override\n')
+            self.assertFalse((home / 'claude').exists())
+            self.assertFalse((home / 'codex').exists())
+            self.assertFalse((home / '.claude').exists())
 
     def test_fenced_example_is_not_an_active_hierarchy_section(self):
         self.assertFalse(has_instructions(b'```markdown\n' + INSTRUCTIONS + b'```\n'))

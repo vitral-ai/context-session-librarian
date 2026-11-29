@@ -10,11 +10,10 @@ WAIT_SECONDS = 20
 
 
 def readiness(connector, agent, endpoint):
-    from csl_nats_hierarchy import has_instructions, instruction_paths, read_instructions
+    from csl_nats_hierarchy import has_instructions, instruction_path, read_instructions
 
     try:
-        if not all(has_instructions(read_instructions(path)[0])
-                   for path in instruction_paths(endpoint.get('claude_config'))):
+        if not has_instructions(read_instructions(instruction_path())[0]):
             return 'hierarchy_instructions_missing'
     except (BridgeError, OSError):
         return 'hierarchy_instructions_missing'

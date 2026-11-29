@@ -67,9 +67,9 @@ class MachineTests(unittest.TestCase):
             self.assertEqual(self.apply('onboard', 'codex'), {'state': 'ready', 'step': 'onboarded'})
             self.assertEqual(self.connector.agents, {'worker': self.thread})
         creds = self.root / 'creds' / 'worker.creds'
-        from csl_nats_hierarchy import has_instructions, instruction_paths
-        for path in instruction_paths():
-            self.assertTrue(has_instructions(path.read_bytes()))
+        from csl_nats_hierarchy import has_instructions, instruction_path
+        self.assertTrue(has_instructions(instruction_path().read_bytes()))
+        self.assertFalse((self.root / '.claude').exists())
         self.assertEqual(creds.stat().st_mode & 0o777, 0o600)
         self.assertEqual(read_private(self.routes)['senders'], {'worker': str(self.config)})
         for _ in range(2):
@@ -327,6 +327,8 @@ class MachineTests(unittest.TestCase):
         self.assertEqual(self.store.rows('SELECT name FROM nats_provisioning'), [{'name': 'worker'}])
 
     def test_bad_claude_binding_and_credentials_leave_healthy_receivers_available(self):
+        global_claude = self.root / '.claude' / 'CLAUDE.md'
+        write_private(global_claude, 'Personal instructions\n')
         raw = read_private(self.config)
         for name in ('claude-mismatch', 'claude-missing-key', 'claude-healthy'):
             session = str(uuid.uuid4())
@@ -358,9 +360,10 @@ class MachineTests(unittest.TestCase):
         self.assertIn('claude-missing-key', warnings.output[0])
         self.assertIn('claude-mismatch', warnings.output[1])
         self.assertEqual(read_private(self.config), raw)
-        from csl_nats_hierarchy import has_instructions, instruction_paths
-        for path in instruction_paths(self.profile):
-            self.assertTrue(has_instructions(path.read_bytes()))
+        from csl_nats_hierarchy import has_instructions, instruction_path
+        self.assertTrue(has_instructions(instruction_path().read_bytes()))
+        self.assertEqual(global_claude.read_bytes(), b'Personal instructions\n')
+        self.assertFalse((self.profile / 'CLAUDE.md').exists())
 
     def test_machine_stop_cancels_pending_progress_without_stopping_siblings(self):
         self.connector.stop = Event()
