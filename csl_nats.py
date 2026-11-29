@@ -797,6 +797,11 @@ async def abandoned_enrollment_witness(client, message_id):
     return result['state'] == 'abandoned'
 
 
+def is_enrollment_test(envelope):
+    return (envelope['kind'] == 'system' and envelope['from'] == 'csl-control'
+            and envelope['body'] == ENROLLMENT_TEST_BODY)
+
+
 async def receive_one(client, ledger, message, deliver, *, retry_delay=60, woken_ids=None,
                       staged=False, hold=None):
     if message.subject != f'{client.root}.agent.{client.agent}.inbox':
@@ -805,8 +810,7 @@ async def receive_one(client, ledger, message, deliver, *, retry_delay=60, woken
     envelope = json.loads(message.data)
     members = delivery_members(envelope, client.agent, len(message.data))
     message_id = envelope['id']
-    enrollment_test = (envelope['kind'] == 'system' and envelope['from'] == 'csl-control'
-                       and envelope['body'] == ENROLLMENT_TEST_BODY)
+    enrollment_test = is_enrollment_test(envelope)
     fingerprint = delivery_fingerprint(envelope)
     row = ledger.get(message_id, fingerprint, raw_fingerprint(envelope), members)
     if enrollment_test and (row is None or row['ack_state'] != 'acked'):
@@ -887,12 +891,16 @@ class ClaudePending:
             try:
                 if ledger.broker_confirmed(message_id, client.broker):
                     continue
-                while entry.delivery_receipts:
-                    await client.receipt(entry.delivery_receipts[0], 'delivered')
-                    entry.delivery_receipts.pop(0)
-                if self.inbox.surfaced(entry.envelope):
-                    await receive_one(client, ledger, entry.message, deliver, woken_ids=self.inbox.woken_ids,
-                                      staged=True, hold=self.hold)
+                surfaced = self.inbox.surfaced(entry.envelope)
+                if not (surfaced and is_enrollment_test(entry.envelope)):
+                    while entry.delivery_receipts:
+                        await client.receipt(entry.delivery_receipts[0], 'delivered')
+                        entry.delivery_receipts.pop(0)
+                if surfaced:
+                    settled = await receive_one(client, ledger, entry.message, deliver, woken_ids=self.inbox.woken_ids,
+                                                staged=True, hold=self.hold)
+                    if settled:
+                        self.messages.pop(message_id, None)
                     continue
                 woken = [value for value in self.inbox.woken_ids(entry.envelope)
                          if value not in entry.reported_wakes]

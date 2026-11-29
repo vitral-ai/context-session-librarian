@@ -389,6 +389,23 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.message.ack_sync.assert_awaited_once()
         self.assertEqual(self.rows(), [])
 
+    async def test_abandoned_held_claude_witness_is_released_without_a_ledger_row(self):
+        envelope = dict(json.loads(self.message.data), kind='system', body='CSL onboarding delivery test.',
+                        **{'from': 'csl-control'})
+        self.message.data = encode(envelope).encode()
+        self.message.in_progress = AsyncMock()
+        self.message.ack_sync.side_effect = None
+        self.client.request = AsyncMock(return_value={'id': self.id, 'state': 'abandoned'})
+        self.client.receipt = AsyncMock()
+        pending = ClaudePending(SimpleNamespace(surfaced=lambda _: True, woken_ids=lambda _: []))
+        await pending.hold(self.message, envelope, [self.id])
+        await pending.settle(self.client, self.ledger, self.deliver, (TimeoutError,))
+        self.assertEqual(pending.messages, {})
+        self.assertEqual(self.rows(), [])
+        self.message.ack_sync.assert_awaited_once()
+        self.deliver.assert_not_called()
+        self.client.receipt.assert_not_awaited()
+
     async def test_uncertain_witness_status_leaves_the_envelope_unacknowledged(self):
         envelope = dict(json.loads(self.message.data), kind='system', body='CSL onboarding delivery test.')
         self.message.data = encode(dict(envelope, **{'from': 'csl-control'})).encode()
