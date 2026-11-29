@@ -303,9 +303,10 @@ class Connector:
                             turns = runtime.call('thread/turns/list', {
                                 'threadId': thread, 'limit': 1, 'itemsView': 'notLoaded', 'sortDirection': 'desc',
                             }, timeout=2)['data']
-                            if turns and turns[0]['status'] == 'inProgress':
-                                native_id = turns[0]['id']
-                                self.turns[thread] = native_id
+                            if not turns or turns[0]['status'] != 'inProgress':
+                                continue
+                            native_id = turns[0]['id']
+                            self.turns[thread] = native_id
                         ok = self.record_nats_turn(agent, thread, 'running', native_id, snapshot=True)
                     elif state == 'idle':
                         ok = self.record_nats_turn(agent, thread, 'idle', snapshot=True)

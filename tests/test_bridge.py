@@ -226,6 +226,25 @@ class BridgeTests(unittest.TestCase):
         self.assertTrue(all(params['includeTurns'] is False for method, params in self.runtime.calls
                             if method == 'thread/read'))
 
+    def test_paginated_attachment_retries_when_active_turn_finishes_during_read(self):
+        from csl_nats_turns import prepare
+
+        connector = self.connector
+        with connector.store.transaction() as db:
+            prepare(db)
+        connector.nats_turn_routes['worker', self.thread] = 'vi'
+        self.runtime.history_mode = 'paginated'
+        self.runtime.turn = uid()
+        self.runtime.history = [{'id': self.runtime.turn, 'status': 'completed'}]
+        connector.refresh_loaded(self.runtime)
+        observed = set()
+        connector.reconcile_nats_turns(self.runtime, observed)
+        self.assertFalse(observed)
+        self.runtime.turn = None
+        connector.reconcile_nats_turns(self.runtime, observed)
+        self.assertEqual(observed, {('worker', self.thread)})
+        self.assertEqual(connector.store.rows('SELECT state FROM nats_turn_events'), [])
+
     def test_idle_attachment_reconciles_a_legacy_running_fifo_after_complete(self):
         from csl_nats_turns import prepare, record
 
