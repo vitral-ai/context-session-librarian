@@ -619,6 +619,12 @@ func (s *Service) recordServiceMessage(ctx context.Context, envelope Envelope) e
 	if record.Sequence != 0 {
 		return nil
 	}
+	if record.PublishFrom != 0 {
+		sequence, err := s.recoverPublication(ctx, messageEntry{record, revision})
+		if err != nil || sequence != 0 {
+			return err
+		}
+	}
 	if err := s.ensureMessageState(ctx, record); err != nil {
 		return err
 	}
@@ -778,6 +784,12 @@ func (s *Service) deliveryTick(ctx context.Context) error {
 			}
 		}
 		if entry.record.ReadyAt.Equal(entry.record.AcceptedAt) {
+			if entry.record.TeamWait || !entry.record.TeamSlot.IsZero() {
+				if err := s.recordServiceMessage(ctx, env); err != nil {
+					return err
+				}
+				continue
+			}
 			if err := s.publishRecord(ctx, entry.record, entry.revision); err != nil {
 				return err
 			}
@@ -788,6 +800,11 @@ func (s *Service) deliveryTick(ctx context.Context) error {
 		}
 		groups[env.To] = append(groups[env.To], entry)
 	}
+	teamRecipients, err := s.teamStatus(ctx, entries, groups, now)
+	if err != nil {
+		return err
+	}
+	dueRecipients = append(dueRecipients, teamRecipients...)
 	for _, name := range dueRecipients {
 		if err := s.flushGroup(ctx, name, groups[name], now); err != nil {
 			return err
