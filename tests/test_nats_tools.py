@@ -106,6 +106,7 @@ class NatsToolsTests(unittest.IsolatedAsyncioTestCase):
             (['--reason', ' '], '512 UTF-8 bytes'),
             (['--reason', 'é' * 257], '512 UTF-8 bytes'),
             (['--reason', 'Deploy', '--until', '2099-11-29T13:01:00'], 'RFC3339'),
+            (['--reason', 'Deploy', '--until', '2099-11-29T13:01:00+00:60'], 'RFC3339'),
             (['--reason', 'Deploy', '--until', '2000-11-29T13:01:00Z'], 'in the future'),
         ):
             with self.subTest(error=error):
