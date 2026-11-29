@@ -170,7 +170,7 @@ def pass_error(stderr):
 
 
 def send_stop_notice(args, code):
-    if code == 'invalid_stop_notice_config' or not (args.notice_from and args.notice_machine):
+    if code == 'invalid_stop_notice_config' or not getattr(args, 'notice_from', None):
         return
     body = f'CSL collector on {args.notice_machine} stopped ({code}); sign the collector in again.'
     command = [str(args.notice_csl.expanduser().absolute()), 'send', '--again',

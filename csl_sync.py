@@ -166,10 +166,11 @@ def command(args, csl):
                 if not getattr(args, 'follow', False): return
                 time.sleep(args.interval)
         if action == 'watch':
-            if bool(args.notice_from) != bool(args.notice_machine):
-                raise SyncError('invalid_stop_notice_config')
-            if args.notice_from and not all(re.fullmatch(r'[a-z0-9][a-z0-9-]{1,62}', value)
-                                            for value in (args.notice_from, args.notice_machine)):
+            notice_from = getattr(args, 'notice_from', None)
+            notice_machine = getattr(args, 'notice_machine', None)
+            if (notice_from or notice_machine) and not all(
+                    isinstance(value, str) and re.fullmatch(r'[a-z0-9][a-z0-9-]{1,62}', value)
+                    for value in (notice_from, notice_machine)):
                 raise SyncError('invalid_stop_notice_config')
             settings = state.get('settings', {})
             if not settings.get('enabled') or not Tokens(state.root, settings).status()['signed_in']:
