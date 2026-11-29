@@ -292,15 +292,21 @@ class Connector:
                 if self.agents.get(agent) != thread:
                     continue
                 try:
-                    state = runtime.call('thread/read', {'threadId': thread}, timeout=2)['thread']['status']['type']
+                    native = runtime.call('thread/read', {'threadId': thread, 'includeTurns': False},
+                                          timeout=2)['thread']
+                    state = native['status']['type']
                     if state == 'active':
-                        turns = runtime.call('thread/turns/list', {
-                            'threadId': thread, 'limit': 1, 'itemsView': 'notLoaded', 'sortDirection': 'desc',
-                        }, timeout=2)['data']
-                        if not turns or turns[0]['status'] != 'inProgress':
-                            continue
-                        native_id = turns[0]['id']
-                        self.turns[thread] = native_id
+                        native_id = None
+                        # Legacy app servers can replay the entire rollout even
+                        # for one turn shell. Their live status already proves activity.
+                        if native.get('historyMode') == 'paginated':
+                            turns = runtime.call('thread/turns/list', {
+                                'threadId': thread, 'limit': 1, 'itemsView': 'notLoaded', 'sortDirection': 'desc',
+                            }, timeout=2)['data']
+                            if not turns or turns[0]['status'] != 'inProgress':
+                                continue
+                            native_id = turns[0]['id']
+                            self.turns[thread] = native_id
                         ok = self.record_nats_turn(agent, thread, 'running', native_id, snapshot=True)
                     elif state == 'idle':
                         ok = self.record_nats_turn(agent, thread, 'idle', snapshot=True)

@@ -57,6 +57,14 @@ def record(db, route, state, options=None):
 def observe(db, route, state, native_id=None, *, snapshot=False):
     previous = db.execute('''SELECT state,native_id FROM nats_native_turn
         WHERE tenant=? AND agent=? AND session=?''', route).fetchone()
+    if previous is not None and previous['state'] == state == 'running':
+        if snapshot and native_id is None:
+            return
+        if native_id is not None and previous['native_id'] is None:
+            # Adopt the exact ID when an event follows a metadata-only start.
+            db.execute('UPDATE nats_native_turn SET native_id=? WHERE tenant=? AND agent=? AND session=?',
+                       (native_id, *route))
+            return
     if snapshot and state == 'idle':
         if previous is None:
             # A pre-upgrade FIFO may still contain a running event. Reconcile

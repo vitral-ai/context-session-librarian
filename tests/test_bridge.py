@@ -36,6 +36,7 @@ class FakeRuntime:
         self.events = queue.Queue()
         self.turn = None
         self.history = []
+        self.history_mode = 'legacy'
         self.calls = []
         self.lose_ack = False
 
@@ -48,7 +49,8 @@ class FakeRuntime:
         if method == 'thread/loaded/list':
             return {'data': [self.thread], 'nextCursor': None}
         if method == 'thread/read':
-            return {'thread': {'id': self.thread, 'status': {'type': 'active' if self.turn else 'idle'}}}
+            return {'thread': {'id': self.thread, 'historyMode': self.history_mode,
+                               'status': {'type': 'active' if self.turn else 'idle'}}}
         if method == 'thread/turns/list':
             return {'data': list(reversed(self.history)), 'nextCursor': None}
         if method in ('turn/start', 'turn/steer'):
@@ -187,6 +189,7 @@ class BridgeTests(unittest.TestCase):
         connector.nats_turn_routes['worker', self.thread] = 'vi'
         turn = uid()
         self.runtime.turn = turn
+        self.runtime.history_mode = 'paginated'
         self.runtime.history = [{'id': turn, 'status': 'inProgress'}]
         connector.refresh_loaded(self.runtime)
         connector.reconcile_nats_turns(self.runtime, set())
@@ -201,6 +204,46 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(connector.store.rows('SELECT state FROM nats_turn_events ORDER BY seq'),
                          [{'state': 'running'}, {'state': 'complete'}, {'state': 'idle'}])
         self.assertTrue(all(not method.startswith('turn/') for method, _ in self.runtime.calls))
+
+    def test_legacy_active_attachment_reads_only_metadata(self):
+        from csl_nats_turns import prepare, record
+
+        connector = self.connector
+        route = ('vi', 'worker', self.thread)
+        with connector.store.transaction() as db:
+            prepare(db)
+        connector.nats_turn_routes['worker', self.thread] = 'vi'
+        self.runtime.turn = uid()
+        connector.refresh_loaded(self.runtime)
+        connector.reconcile_nats_turns(self.runtime, set())
+        with connector.store.transaction() as db:
+            record(db, route, 'complete', {})
+        connector.record_nats_turn('worker', self.thread, 'running', self.runtime.turn)
+        connector.reconcile_nats_turns(self.runtime, set())
+        self.assertEqual(connector.store.rows('SELECT state FROM nats_turn_events ORDER BY seq'),
+                         [{'state': 'running'}, {'state': 'complete'}])
+        self.assertTrue(all(method != 'thread/turns/list' for method, _ in self.runtime.calls))
+        self.assertTrue(all(params['includeTurns'] is False for method, params in self.runtime.calls
+                            if method == 'thread/read'))
+
+    def test_paginated_attachment_retries_when_active_turn_finishes_during_read(self):
+        from csl_nats_turns import prepare
+
+        connector = self.connector
+        with connector.store.transaction() as db:
+            prepare(db)
+        connector.nats_turn_routes['worker', self.thread] = 'vi'
+        self.runtime.history_mode = 'paginated'
+        self.runtime.turn = uid()
+        self.runtime.history = [{'id': self.runtime.turn, 'status': 'completed'}]
+        connector.refresh_loaded(self.runtime)
+        observed = set()
+        connector.reconcile_nats_turns(self.runtime, observed)
+        self.assertFalse(observed)
+        self.runtime.turn = None
+        connector.reconcile_nats_turns(self.runtime, observed)
+        self.assertEqual(observed, {('worker', self.thread)})
+        self.assertEqual(connector.store.rows('SELECT state FROM nats_turn_events'), [])
 
     def test_idle_attachment_reconciles_a_legacy_running_fifo_after_complete(self):
         from csl_nats_turns import prepare, record
