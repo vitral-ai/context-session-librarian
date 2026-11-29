@@ -107,14 +107,14 @@ def verify_local_owner(units, home):
 
 
 def timer_active(timer):
-    return system('systemctl', '--user', 'show', timer + '.timer',
+    return system('systemctl', '--user', 'show', timer + '.service',
                   '-p', 'ActiveState', '--value') == 'active'
 
 
 def cancel_timer(timer):
     if timer_active(timer):
         try:
-            system('systemctl', '--user', 'stop', timer + '.timer')
+            system('systemctl', '--user', 'stop', timer + '.service')
         except BridgeError:
             if timer_active(timer):
                 raise
@@ -125,6 +125,42 @@ def remaining(receipt, elapsed):
     if not 0 < seconds <= MAX_SECONDS:
         raise BridgeError('Confirmed drain lease has no usable restart interval')
     return seconds
+
+
+def boot_time():
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
+def wait_until_boot_time(deadline):
+    # clock_nanosleep with CLOCK_BOOTTIME counts time spent suspended. An
+    # absolute deadline is independent of wall-clock edits and process startup.
+    import ctypes
+    import errno
+
+    class Timespec(ctypes.Structure):
+        _fields_ = [('seconds', ctypes.c_long), ('nanoseconds', ctypes.c_long)]
+
+    seconds, nanoseconds = divmod(deadline, 1_000_000_000)
+    expires = Timespec(seconds, nanoseconds)
+    clock_nanosleep = ctypes.CDLL(None).clock_nanosleep
+    while True:
+        result = clock_nanosleep(time.CLOCK_BOOTTIME, 1, ctypes.byref(expires), None)
+        if result == 0:
+            return
+        if result != errno.EINTR:
+            raise OSError(result, os.strerror(result))
+
+
+def restart_guard():
+    _, machine, deadline, standby = sys.argv
+    if machine not in UNITS or standby not in ('0', '1') or not deadline.isdecimal():
+        raise SystemExit('Invalid connector restart guard')
+    unit = UNITS[machine]
+    units = [unit + '.service']
+    if standby == '1':
+        units.append(unit + '-standby.service')
+    wait_until_boot_time(int(deadline))
+    os.execvp('systemctl', ['systemctl', '--user', 'start', *units])
 
 
 def receipt_for(call, machine, mode, lease=None, **fields):
@@ -183,41 +219,47 @@ def manage(args, call, home, path):
         until = utc(observed['now']) + timedelta(seconds=args.duration)
     until_wire = until.astimezone(timezone.utc).isoformat(timespec='microseconds').replace('+00:00', 'Z')
     print(f'drain_id={lease} until={until_wire}', file=sys.stderr, flush=True)
-    started = time.monotonic()
+    started = boot_time()
     fields = {'until': until_wire}
     if args.force:
         fields['force'] = True
     result = receipt_for(call, machine, mode, lease, **fields)
     if result.get('state') != 'active' or utc(result.get('expires_at')) != until:
         raise BridgeError('Control did not confirm the exact active drain deadline')
-    checked = time.monotonic()
-    restart_at = checked + remaining(result, checked - started)
+    checked = boot_time()
+    restart_at = math.floor((checked + remaining(result, checked - started)) * 1_000_000_000)
     suffix = sha256(until_wire.encode()).hexdigest()[:16]
     timer = prefix + lease + '-' + suffix
-    if previous.get('id') == lease and previous.get('timer') == timer:
-        return result  # replays do not stop a receiver after its timer already fired
+    exact_replay = previous.get('id') == lease and previous.get('timer') == timer
+    if exact_replay:
+        if previous.get('stop_confirmed') or args.renew:
+            return result
+        restart_at = min(restart_at, previous['restart_at'])
     all_timers = list(dict.fromkeys([*timers, timer]))
-    write_private(path, encode({'id': lease, 'timers': all_timers}))
+    if not exact_replay:
+        write_private(path, encode({'id': lease, 'timers': all_timers}))
     if not timer_active(timer):
-        milliseconds = math.floor((restart_at - time.monotonic()) * 1000)
-        if milliseconds <= 0:
+        if exact_replay or restart_at <= boot_time() * 1_000_000_000:
             raise BridgeError('Drain lease elapsed before the local restart was armed')
-        system('systemd-run', '--user', '--unit=' + timer, '--on-active=' + str(milliseconds) + 'ms',
-               '--timer-property=AccuracySec=1us', '--property=Type=oneshot',
-               'systemctl', '--user', 'start', *units)
-    if not timer_active(timer) or time.monotonic() >= restart_at:
+        system('systemd-run', '--user', '--unit=' + timer, '--property=Type=exec',
+               sys.executable, str(Path(__file__).resolve()), machine, str(restart_at), str(int(len(units) > 1)))
+    if not timer_active(timer) or boot_time() * 1_000_000_000 >= restart_at:
         raise BridgeError('Local restart timer is not active')
-    write_private(path, encode({'id': lease, 'timers': all_timers, 'timer': timer}))
+    entry = {'id': lease, 'timers': all_timers, 'timer': timer, 'restart_at': restart_at,
+             'stop_confirmed': args.renew}
+    write_private(path, encode(entry))
     if not args.renew:
         try:
             system('systemctl', '--user', 'stop', *units)
         finally:
-            if not timer_active(timer):
+            if boot_time() * 1_000_000_000 >= restart_at or not timer_active(timer):
                 restart_units(units, home)
+        entry['stop_confirmed'] = True
+        write_private(path, encode(entry))
     for old_timer in timers:
         if old_timer != timer:
             cancel_timer(old_timer)
-    write_private(path, encode({'id': lease, 'timers': [timer], 'timer': timer}))
+    write_private(path, encode(dict(entry, timers=[timer])))
     return result
 
 
@@ -254,3 +296,7 @@ def execute(args):
     except (BridgeError, KeyError, OSError, ValueError) as exc:
         raise SystemExit(str(exc)) from None
     print(encode(result))
+
+
+if __name__ == '__main__':
+    restart_guard()

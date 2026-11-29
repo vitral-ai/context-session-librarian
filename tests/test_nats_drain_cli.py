@@ -39,9 +39,9 @@ class DrainTests(unittest.TestCase):
         if program == 'systemd-run':
             self.events.append('arm')
             self.timers.add(action.split('=', 1)[1])
-        elif args[0].endswith('.timer'):
+        elif args[0].startswith(drain.TIMER_PREFIX):
             self.events.append('cancel')
-            self.timers.remove(args[0][:-6])
+            self.timers.remove(args[0].removesuffix('.service'))
         else:
             self.events.append(action)
 
@@ -98,6 +98,41 @@ class DrainTests(unittest.TestCase):
         self.assertEqual(self.events, ['start-and-verify', 'release'])
         self.assertEqual(self.path.read_bytes(), previous)
         self.assertEqual(len(self.timers), 1)
+
+    def test_exact_retry_reconciles_a_rejected_stop_while_guard_is_active(self):
+        def first_stop_fails(program, user, action, *args):
+            if action == 'stop':
+                raise BridgeError('Local stop refused')
+            return self.system(program, user, action, *args)
+
+        with (patch.object(drain, 'system', side_effect=first_stop_fails),
+              self.assertRaisesRegex(BridgeError, 'Local stop refused')):
+            drain.manage(self.args, self.control, self.home, self.path)
+        entry = drain.read_private(self.path)
+        self.assertFalse(entry['stop_confirmed'])
+        self.events.clear()
+        self.args.duration, self.args.until = None, '2026-11-29T12:01:00Z'
+        drain.manage(self.args, self.control, self.home, self.path)
+        self.assertEqual(self.events, ['acquire', 'stop'])
+        self.assertTrue(drain.read_private(self.path)['stop_confirmed'])
+
+    def test_unconfirmed_stop_cannot_rearm_after_the_restart_guard_fires(self):
+        def first_stop_fails(program, user, action, *args):
+            if action == 'stop':
+                raise BridgeError('Local stop refused')
+            return self.system(program, user, action, *args)
+
+        with (patch.object(drain, 'system', side_effect=first_stop_fails), self.assertRaises(BridgeError)):
+            drain.manage(self.args, self.control, self.home, self.path)
+        self.timers.clear()
+        self.events.clear()
+        self.args.duration, self.args.until = None, '2026-11-29T12:01:00Z'
+        previous = self.path.read_bytes()
+        for _ in range(2):
+            with self.assertRaisesRegex(BridgeError, 'elapsed'):
+                drain.manage(self.args, self.control, self.home, self.path)
+        self.assertEqual(self.events, ['acquire', 'acquire'])
+        self.assertEqual(self.path.read_bytes(), previous)
 
     def test_unconfirmed_control_or_timer_never_stops_receiver(self):
         def bad_control(request):
