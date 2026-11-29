@@ -1,4 +1,4 @@
-"""Owner-installed boundary notifications. Never ACK, activate or execute mail."""
+"""Owner-installed boundary notifications for local and NATS Claude inboxes."""
 import argparse
 import json
 import sqlite3
@@ -92,7 +92,7 @@ def surface(home, agent, event, payload, include_body=False, limit=10, session_b
         store.close()
 
 
-def surface_nats(home, tenant, agent, event, payload, limit, emit):
+def surface_nats(home, tenant, agent, event, payload, limit, emit, nats_config=None):
     from csl_nats import ClaudeInbox, agent_name, tenant_name
     session = hook_session(event, payload, limit, ignore_reentrant_stop=False)
     store = Store(home)
@@ -101,9 +101,14 @@ def surface_nats(home, tenant, agent, event, payload, limit, emit):
         prompt = payload.get('prompt')
         wake_prompt = isinstance(prompt, str) and (prompt == WAKE_TEXT or prompt.startswith(
             f'Another Claude session sent a message:\n{WAKE_TEXT}\n\n'))
-        inbox.surface(lambda text: hook_output(event, text), emit, limit,
-                      event=event, wake_prompt=wake_prompt,
-                      session_reopened=event == 'SessionStart' and payload.get('source') in ('startup', 'resume'))
+        def surface_boundary():
+            inbox.surface(lambda text: hook_output(event, text), emit, limit,
+                          event=event, wake_prompt=wake_prompt,
+                          session_reopened=event == 'SessionStart' and payload.get('source') in ('startup', 'resume'))
+
+        from csl_nats_claude_fallback import surface_offline
+        if not surface_offline(inbox, limit, surface_boundary, nats_config):
+            surface_boundary()
     finally:
         store.close()
 
@@ -119,21 +124,22 @@ def main(argv=None):
     parser.add_argument('--session-binding', help='Explicit owner-only harness-session binding override for this profile')
     parser.add_argument('--nats-hook-session', help='Ignore other sessions in a shared Claude profile')
     parser.add_argument('--nats-tenant', help='Use the registered NATS Claude inbox for this tenant')
+    parser.add_argument('--nats-config', help='Explicit local NATS configuration for Claude inbox fallback')
     args = parser.parse_args(argv)
     try:
         raw = sys.stdin.buffer.read(65537)
         if len(raw) > 65536:
             raise BridgeError('Hook input exceeds limit')
         payload = json.loads(raw)
-        if args.nats_hook_session and args.nats_tenant is None:
-            raise BridgeError('A NATS hook session requires --nats-tenant')
+        if (args.nats_hook_session or args.nats_config) and args.nats_tenant is None:
+            raise BridgeError('NATS hook settings require --nats-tenant')
         if args.nats_tenant is not None:
             if args.session_binding:
                 raise BridgeError('NATS hook requires the exact registered session')
             if args.nats_hook_session and isinstance(payload, dict) and payload.get('session_id') != identifier(args.nats_hook_session):
                 return 0
             surface_nats(args.home, args.nats_tenant, args.agent, args.event, payload, args.limit,
-                         lambda text: print(text, flush=True))
+                         lambda text: print(text, flush=True), args.nats_config)
             return 0
         output = surface(args.home, args.agent, args.event, payload, args.include_body, args.limit, args.session_binding)
         if output:

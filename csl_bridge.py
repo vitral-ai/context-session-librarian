@@ -164,6 +164,8 @@ def run(args):
                 values += ['--nats-tenant', args.nats_tenant]
             if args.nats_hook_session is not None:
                 values += ['--nats-hook-session', args.nats_hook_session]
+            if args.nats_config is not None:
+                values += ['--nats-config', args.nats_config]
             raise SystemExit(hook_main(values))
         if args.action in ('init', 'agent', 'peer', 'peer-session', 'peer-sources', 'grant', 'grant-revoke', 'grant-list', 'grant-show'):
             result = configure(args)
@@ -326,13 +328,14 @@ def add_commands(subparsers, csl):
     status.add_argument('--agent', required=True)
     status.add_argument('--after', type=int, default=0)
     status.add_argument('--limit', type=int, default=20)
-    hook = sub.add_parser('hook', help='Claude turn-boundary hook; metadata by default, never acknowledgement, model wake or work authority.')
+    hook = sub.add_parser('hook', help='Render Claude turn-boundary notifications from the configured inbox.')
     hook.add_argument('--agent', required=True)
     hook.add_argument('--event', required=True, choices=['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop'])
     hook.add_argument('--limit', type=int, default=10)
     hook.add_argument('--session-binding', help='Explicit owner-supplied UUID binding override for isolated tests; never inferred from message contents.')
     hook.add_argument('--nats-hook-session', help='Ignore other sessions in a shared Claude profile.')
     hook.add_argument('--nats-tenant', help='Use the registered NATS Claude inbox for this tenant.')
+    hook.add_argument('--nats-config', help='Explicit local NATS configuration for Claude inbox fallback.')
     hook.add_argument('--include-body', action='store_true', help='Explicit local owner opt-in to surface bounded untrusted message bodies at this turn boundary.')
     notify = sub.add_parser('notify', help='Owner-run Codex native queue notification; opt-in and local activate grant required, no work execution.')
     notify.add_argument('--agent', required=True)

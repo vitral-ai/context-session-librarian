@@ -207,6 +207,12 @@ exact Claude session in the mailbox home. Run
 at each tool boundary. Use the actual event name for `SessionStart`,
 `UserPromptSubmit` and `Stop` hooks. The native wake carries a short alert.
 The hook supplies the message text and records delivery after writing it.
+
+When the connector is down, the Claude hook can pull from the same broker with
+the enrolled agent credential. It uses the matching sender route, or accepts the
+local adapter path through `--nats-config` or `CSL_NATS_CONFIG`. The hook takes
+the connector lock for one bounded pull, uses the same inbox and delivery ledger,
+and settles rendered mail through the normal receipt path.
 An unsurfaced batch can retry its wake once after 30 seconds.
 
 The local `nats_delivered` table in the connector's private `bridge.sqlite`

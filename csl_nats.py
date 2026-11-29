@@ -282,6 +282,13 @@ class ClaudeInbox:
                 WHERE tenant=? AND agent=? AND session=? AND move_operation=?''', (*self.route, operation))
             return True
 
+    def move_paused(self):
+        with self.store.transaction() as db:
+            self.require_session(db)
+            row = db.execute('''SELECT move_operation FROM nats_claude_turns
+                WHERE tenant=? AND agent=? AND session=?''', self.route).fetchone()
+            return bool(row['move_operation'])
+
     def retire(self, envelope):
         with self.store.transaction() as db:
             self.require_session(db)
