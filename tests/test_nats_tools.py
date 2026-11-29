@@ -100,6 +100,22 @@ class NatsToolsTests(unittest.IsolatedAsyncioTestCase):
                 client.request.assert_awaited_once_with('ctl.' + verb, body)
                 self.assertEqual(json.loads(stdout.getvalue()), expected)
 
+    def test_move_approval_uses_nats_caller_and_operation_id(self):
+        operation = str(uuid.uuid4())
+        response = {'state': 'pending_approval', 'approval_line': 'csl agents move worker --to threadripper'}
+        client = SimpleNamespace(request=AsyncMock(return_value=response),
+                                 connection=SimpleNamespace(close=AsyncMock()))
+        with (patch('csl_nats_tools.config', return_value={}),
+              patch.object(Client, 'connect_active', new=AsyncMock(return_value=client)),
+              redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr):
+            self.assertEqual(main(['agents', 'move', 'worker', '--to', 'threadripper', '--now-if-idle',
+                                   '--id', operation, '--from', 'alice', '--nats-config', '/private/vi.json']), 0)
+        client.request.assert_awaited_once_with('ctl.move', {
+            'id': operation, 'name': 'worker', 'to': 'threadripper', 'now_if_idle': True,
+        })
+        self.assertEqual(json.loads(stdout.getvalue()), response)
+        self.assertIn('operation_id=' + operation, stderr.getvalue())
+
     def test_expect_rejects_invalid_requests_before_connecting(self):
         for args, error in (
             (['--clear', '--until', '2099-11-29T13:01:00Z'], '--until requires --reason'),
