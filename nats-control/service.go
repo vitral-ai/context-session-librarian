@@ -54,7 +54,7 @@ type Service struct {
 	revocationHelperMu sync.Mutex
 	enrollmentMu       sync.Mutex
 	hierarchyAnnounced uint64
-	drainClock         leaseClock
+	leaseClock         func() (leaseStamp, error)
 }
 
 func Open(ctx context.Context, conn *nats.Conn, config Config) (*Service, error) {

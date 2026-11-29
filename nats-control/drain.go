@@ -29,28 +29,57 @@ type drainState struct {
 	Machines   map[string]drainRecord `json:"machines"`
 	Retired    map[string]time.Time   `json:"retired,omitempty"`
 	ObservedAt time.Time              `json:"observed_at,omitzero"`
+	Clock      leaseStamp             `json:"clock,omitzero"`
+	Quarantine leaseStamp             `json:"quarantine,omitzero"`
 }
 
-type leaseClock struct {
-	wall   time.Time
-	steady time.Time
+type leaseStamp struct {
+	Epoch   string        `json:"epoch"`
+	Elapsed time.Duration `json:"elapsed_ns"`
 }
 
-// Preserve elapsed time across a local wall-clock rollback and restore the
-// durable lower bound on restart before making another lease decision.
-func (s *Service) drainTime(floor time.Time) time.Time {
-	wall, steady := s.clock().UTC(), time.Now()
-	anchor := s.drainClock
-	if wall.Before(anchor.wall) {
-		wall = anchor.wall.Add(steady.Sub(anchor.steady))
+func (s *Service) leaseStamp() (leaseStamp, error) {
+	if s.leaseClock != nil {
+		return s.leaseClock()
 	}
-	if wall.Before(floor) {
-		wall = floor
+	return runtimeLeaseStamp()
+}
+
+type drainObservation struct {
+	at        time.Time
+	stamp     leaseStamp
+	uncertain bool
+}
+
+// An elapsed-clock epoch survives a control restart but changes across boots.
+// Where elapsed time is unknown, no new stop or extension is authorized.
+func (s *Service) observeLease(ctx context.Context, state *drainState, revision *uint64) (drainObservation, error) {
+	stamp, err := s.leaseStamp()
+	if err != nil {
+		return drainObservation{}, err
 	}
-	if wall.After(anchor.wall) || anchor.steady.IsZero() {
-		s.drainClock = leaseClock{wall, steady}
+	if state.Clock.Epoch == stamp.Epoch && stamp.Elapsed >= state.Clock.Elapsed {
+		return drainObservation{at: state.ObservedAt.Add(stamp.Elapsed - state.Clock.Elapsed), stamp: stamp}, nil
 	}
-	return wall
+	for _, record := range state.Machines {
+		if !record.active(state.ObservedAt) {
+			continue
+		}
+		if state.Quarantine.Epoch != stamp.Epoch || stamp.Elapsed < state.Quarantine.Elapsed {
+			state.Quarantine = stamp
+			*revision, err = s.writeDrains(ctx, *state, *revision)
+			if err != nil {
+				return drainObservation{}, err
+			}
+		}
+		if stamp.Elapsed-state.Quarantine.Elapsed < maxDrain {
+			return drainObservation{at: state.ObservedAt, stamp: state.Clock, uncertain: true}, nil
+		}
+		// Even a lease granted immediately before the clock changed
+		// has now had its full local restart window.
+		return drainObservation{at: later(s.clock().UTC(), state.ObservedAt.Add(maxDrain)), stamp: stamp}, nil
+	}
+	return drainObservation{at: later(s.clock().UTC(), state.ObservedAt), stamp: stamp}, nil
 }
 
 type drainReceipt struct {
@@ -95,14 +124,15 @@ func (s *Service) writeDrains(ctx context.Context, state drainState, revision ui
 
 // A receipt must never expose an observation that a restarted control could
 // forget. Checkpoint time only for a fleet that has a recorded lease.
-func (s *Service) drainReply(ctx context.Context, state drainState, revision uint64, machine string, now time.Time) (drainReceipt, error) {
-	if len(state.Machines) != 0 && now.After(state.ObservedAt) {
-		state.ObservedAt = now
+func (s *Service) drainReply(ctx context.Context, state drainState, revision uint64, machine string, observed drainObservation) (drainReceipt, error) {
+	if len(state.Machines) != 0 && (observed.at.After(state.ObservedAt) || observed.stamp != state.Clock) {
+		state.ObservedAt, state.Clock = observed.at, observed.stamp
+		state.Quarantine = leaseStamp{}
 		if _, err := s.writeDrains(ctx, state, revision); err != nil {
 			return drainReceipt{}, err
 		}
 	}
-	return state.Machines[machine].receipt(machine, now), nil
+	return state.Machines[machine].receipt(machine, observed.at), nil
 }
 
 // Both machines share a CAS record and all mutations run under the control lock.
@@ -134,20 +164,27 @@ func (s *Service) drainLease(ctx context.Context, request adminRequest, actor st
 	if err != nil {
 		return empty, err
 	}
-	now := s.drainTime(state.ObservedAt)
+	observed, err := s.observeLease(ctx, &state, &revision)
+	if err != nil {
+		return empty, err
+	}
+	if observed.uncertain && request.Mode != "release" {
+		return empty, &apiError{"clock_uncertain", "drain expiry cannot be verified after the elapsed clock changed"}
+	}
+	now := observed.at
 	record := state.Machines[request.Machine]
 	if request.Mode == "status" {
-		return s.drainReply(ctx, state, revision, request.Machine, now)
+		return s.drainReply(ctx, state, revision, request.Machine, observed)
 	}
 	if request.Mode == "release" {
 		if record.ID != request.ID {
 			return empty, forbidden("drain lease no longer matches this machine")
 		}
 		if record.Released {
-			return s.drainReply(ctx, state, revision, request.Machine, now)
+			return s.drainReply(ctx, state, revision, request.Machine, observed)
 		}
 		record.Released = true
-		return s.saveDrain(ctx, request, actor, record, state, revision, now)
+		return s.saveDrain(ctx, request, actor, record, state, revision, observed)
 	}
 
 	until := request.Until.UTC()
@@ -157,7 +194,7 @@ func (s *Service) drainLease(ctx context.Context, request adminRequest, actor st
 			if !record.AcquiredUntil.Equal(until) {
 				return empty, invalid("drain lease ID is bound to a different deadline")
 			}
-			return s.drainReply(ctx, state, revision, request.Machine, now)
+			return s.drainReply(ctx, state, revision, request.Machine, observed)
 		}
 		if record.active(now) {
 			return empty, forbidden("this machine already has an active drain lease")
@@ -170,7 +207,7 @@ func (s *Service) drainLease(ctx context.Context, request adminRequest, actor st
 			return empty, forbidden("an active exact drain lease is required to renew")
 		}
 		if record.ExpiresAt.Equal(until) {
-			return s.drainReply(ctx, state, revision, request.Machine, now)
+			return s.drainReply(ctx, state, revision, request.Machine, observed)
 		}
 		if !until.After(record.ExpiresAt) {
 			return empty, invalid("drain renewal must extend the lease")
@@ -200,20 +237,23 @@ func (s *Service) drainLease(ctx context.Context, request adminRequest, actor st
 		record = drainRecord{ID: request.ID, AcquiredUntil: until}
 	}
 	record.ExpiresAt = until
-	return s.saveDrain(ctx, request, actor, record, state, revision, now)
+	return s.saveDrain(ctx, request, actor, record, state, revision, observed)
 }
 
-func (s *Service) saveDrain(ctx context.Context, request adminRequest, actor string, record drainRecord, state drainState, revision uint64, now time.Time) (drainReceipt, error) {
+func (s *Service) saveDrain(ctx context.Context, request adminRequest, actor string, record drainRecord, state drainState, revision uint64, observed drainObservation) (drainReceipt, error) {
 	if state.Machines == nil {
 		state.Machines = make(map[string]drainRecord)
 	}
 	state.Machines[request.Machine] = record
 	for id, until := range state.Retired {
-		if !now.Before(until) {
+		if !observed.at.Before(until) {
 			delete(state.Retired, id)
 		}
 	}
-	state.ObservedAt = now
+	state.ObservedAt, state.Clock = observed.at, observed.stamp
+	if !observed.uncertain {
+		state.Quarantine = leaseStamp{}
+	}
 	revision, err := s.writeDrains(ctx, state, revision)
 	if err != nil {
 		return drainReceipt{}, err
@@ -221,5 +261,15 @@ func (s *Service) saveDrain(ctx context.Context, request adminRequest, actor str
 	s.config.Logger.Info("control drain lease", "tenant", s.config.Tenant, "actor", actor,
 		"action", request.Mode, "machine", request.Machine, "lease_id", record.ID, "force", request.Force,
 		"expires_at", record.ExpiresAt)
-	return s.drainReply(ctx, state, revision, request.Machine, s.drainTime(state.ObservedAt))
+	if observed.uncertain {
+		return record.receipt(request.Machine, observed.at), nil
+	}
+	current, err := s.observeLease(ctx, &state, &revision)
+	if err != nil {
+		return drainReceipt{}, err
+	}
+	if current.uncertain {
+		return drainReceipt{}, &apiError{"clock_uncertain", "drain elapsed clock changed during the request"}
+	}
+	return s.drainReply(ctx, state, revision, request.Machine, current)
 }

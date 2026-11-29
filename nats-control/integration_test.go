@@ -2148,13 +2148,17 @@ func TestOperatorMode(t *testing.T) {
 		assertBrokerDenies(delegate, "csl.vi.ctl.admin.owner")
 		t.Run("DrainLease", func(t *testing.T) {
 			now := time.Now().UTC().Truncate(time.Second)
+			elapsed := 24 * time.Hour
+			boot := func() (leaseStamp, error) { return leaseStamp{"fixture-boot", elapsed}, nil }
 			service.mu.Lock()
-			originalClock := service.clock
+			originalClock, originalLeaseClock := service.clock, service.leaseClock
 			service.clock = func() time.Time { return now }
+			service.leaseClock = boot
 			service.mu.Unlock()
 			t.Cleanup(func() {
 				service.mu.Lock()
 				service.clock = originalClock
+				service.leaseClock = originalLeaseClock
 				service.mu.Unlock()
 			})
 			read := func(conn *nats.Conn, subject string, req map[string]any, id, state string) drainReceipt {
@@ -2217,13 +2221,14 @@ func TestOperatorMode(t *testing.T) {
 			read(delegate, delegateSubject, acquire, laptop, "active")
 			service.mu.Lock()
 			now = now.Add(maxDrain)
+			elapsed += maxDrain
 			service.mu.Unlock()
 			read(owner, ownerSubject, laptopStatus, laptop, "expired")
 			expiredAt := now
 			// An expiry observed via status must survive a process restart
 			// even before a second-machine acquisition persists another write.
 			behind := expiredAt.Add(-time.Second)
-			restarted := &Service{state: service.state, config: service.config, clock: func() time.Time { return behind }}
+			restarted := &Service{state: service.state, config: service.config, leaseClock: boot, clock: func() time.Time { return behind }}
 			statusRequest := adminRequest{Action: "drain", Mode: "status", Machine: "laptop"}
 			assertExpired := func(result drainReceipt, err error) {
 				t.Helper()
@@ -2244,7 +2249,7 @@ func TestOperatorMode(t *testing.T) {
 			var afterRollback drainReceipt
 			err = json.Unmarshal(call(owner, ownerSubject, laptopStatus, ""), &afterRollback)
 			assertExpired(afterRollback, err)
-			restarted = &Service{state: service.state, config: service.config, clock: func() time.Time { return behind }}
+			restarted = &Service{state: service.state, config: service.config, leaseClock: boot, clock: func() time.Time { return behind }}
 			assertExpired(restarted.drainLease(ctx, statusRequest, "owner"))
 			active, err := restarted.drainLease(ctx, adminRequest{Action: "drain", Mode: "status", Machine: "threadripper"}, "owner")
 			if err != nil || active.State != "active" || active.ID != second["id"] {
@@ -2252,6 +2257,7 @@ func TestOperatorMode(t *testing.T) {
 			}
 			service.mu.Lock()
 			now = expiredAt.Add(45 * time.Second)
+			elapsed += 45 * time.Second
 			service.mu.Unlock()
 			threadStatus := map[string]any{"action": "drain", "mode": "status", "machine": "threadripper"}
 			beforeRestart := read(owner, ownerSubject, threadStatus, second["id"].(string), "active")
@@ -2259,12 +2265,66 @@ func TestOperatorMode(t *testing.T) {
 				t.Fatalf("expected 15 seconds before restart, got %s", remaining)
 			}
 			behindActive := now.Add(-40 * time.Second)
-			restarted = &Service{state: service.state, config: service.config, clock: func() time.Time { return behindActive }}
+			restarted = &Service{state: service.state, config: service.config, leaseClock: boot, clock: func() time.Time { return behindActive }}
 			afterRestart, err := restarted.drainLease(ctx, adminRequest{Action: "drain", Mode: "status", Machine: "threadripper"}, "owner")
 			if err != nil || afterRestart.State != "active" || afterRestart.ID != beforeRestart.ID ||
 				!afterRestart.ExpiresAt.Equal(beforeRestart.ExpiresAt) || afterRestart.Now.Before(beforeRestart.Now) ||
 				afterRestart.ExpiresAt.Sub(afterRestart.Now) > 15*time.Second {
 				t.Fatalf("restart increased an active lease's remaining time: %#v -> %#v, %v", beforeRestart, afterRestart, err)
+			}
+			release["id"] = second["id"]
+			read(owner, ownerSubject, release, second["id"].(string), "released")
+			shortID := randomID()
+			read(owner, ownerSubject, map[string]any{"action": "drain", "mode": "acquire", "id": shortID,
+				"machine": "threadripper", "until": now.Add(500 * time.Millisecond)}, shortID, "active")
+			// Time elapses without any status read or mutation before restart.
+			service.mu.Lock()
+			elapsed += 651 * time.Millisecond
+			service.mu.Unlock()
+			threadRequest := adminRequest{Mode: "status", Machine: "threadripper"}
+			expired, err := restarted.drainLease(ctx, threadRequest, "owner")
+			if err != nil || expired.State != "expired" || expired.ID != shortID {
+				t.Fatalf("elapsed time between RPCs was lost: %#v, %v", expired, err)
+			}
+			rebootID := randomID()
+			service.mu.Lock()
+			now = expired.Now
+			service.mu.Unlock()
+			read(owner, ownerSubject, map[string]any{"action": "drain", "mode": "acquire", "id": rebootID,
+				"machine": "threadripper", "until": now.Add(time.Minute)}, rebootID, "active")
+			rebootElapsed := 5 * time.Second
+			reboot := func() (leaseStamp, error) { return leaseStamp{"new-fixture-boot", rebootElapsed}, nil }
+			restarted = &Service{state: service.state, config: service.config, leaseClock: reboot, clock: func() time.Time { return behindActive }}
+			for _, request := range []adminRequest{threadRequest, {Mode: "acquire", Machine: "laptop", ID: randomID(), Until: now.Add(time.Minute), Force: true}} {
+				_, err := restarted.drainLease(ctx, request, "owner")
+				var rejected *apiError
+				if !errors.As(err, &rejected) || rejected.Code != "clock_uncertain" {
+					t.Fatalf("different clock epoch authorized an uncertain drain: %v", err)
+				}
+			}
+			rebootElapsed += maxDrain
+			restarted = &Service{state: service.state, config: service.config, leaseClock: reboot, clock: func() time.Time { return behindActive }}
+			expired, err = restarted.drainLease(ctx, threadRequest, "owner")
+			if err != nil || expired.State != "expired" || expired.ID != rebootID {
+				t.Fatalf("durable clock quarantine did not age out: %#v, %v", expired, err)
+			}
+			real := &Service{state: service.state, config: service.config, clock: time.Now}
+			initial, err := real.drainLease(ctx, threadRequest, "owner")
+			if err != nil {
+				t.Fatal(err)
+			}
+			shortID = randomID()
+			short, err := real.drainLease(ctx, adminRequest{Mode: "acquire", Machine: "threadripper",
+				ID: shortID, Until: initial.Now.Add(500 * time.Millisecond)}, "owner")
+			if err != nil || short.State != "active" {
+				t.Fatalf("could not grant a short runtime-clock lease: %#v, %v", short, err)
+			}
+			time.Sleep(651 * time.Millisecond)
+			real = &Service{state: service.state, config: service.config,
+				clock: func() time.Time { return initial.Now.Add(-40 * time.Second) }}
+			expired, err = real.drainLease(ctx, threadRequest, "owner")
+			if err != nil || expired.State != "expired" || expired.ID != shortID {
+				t.Fatalf("runtime lease outlived its elapsed deadline after restart: %#v, %v", expired, err)
 			}
 		})
 		t.Run("MoveRetentionAudit", func(t *testing.T) {
