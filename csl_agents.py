@@ -399,7 +399,7 @@ def _execute(args):
         if args.move_config is not None:
             from csl_move_operator import execute
             return execute(args)
-        if args.owner_creds or args.delegate_creds:
+        if args.owner_creds or args.delegate_creds or args.confirm_target_closed:
             raise BridgeError('Direct move credentials require --move-config')
     if args.hub_action in ('onboard', 'offboard', 'rebind'):
         from csl_nats_enrollment import execute
@@ -556,6 +556,8 @@ def add_commands(subparsers, _):
     move.add_argument('--now-if-idle', action='store_true')
     move.add_argument('--id', help='Reuse this operation UUID to retry the same move request.')
     move.add_argument('--move-config', type=Path, help='Use the owner-configured direct move route from the laptop.')
+    move.add_argument('--confirm-target-closed', action='store_true',
+                      help='Resume rollback after closing the exact owner-opened laptop target.')
     authority = move.add_mutually_exclusive_group()
     authority.add_argument('--owner-creds', type=Path)
     authority.add_argument('--delegate-creds', type=Path)

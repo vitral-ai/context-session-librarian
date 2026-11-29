@@ -12,7 +12,9 @@ from unittest.mock import patch
 from csl_move_operator import execute
 from csl_bridge_store import BridgeError
 from csl_move_host import discard_target
+from csl_move_native import SourceProcess
 from csl_move_package import package_path
+from csl_move_target import stage_target
 from csl_nats_machine import read_private, write_private
 
 
@@ -32,7 +34,7 @@ class MoveOperatorTests(unittest.TestCase):
                                             'remote_helper': '/configured/csl_move_package.py'}))
             args = SimpleNamespace(nats_config='nats.json', owner_creds='owner.creds', delegate_creds=None,
                                    id=OPERATION, name='worker', to='threadripper', move_config=settings,
-                                   now_if_idle=True)
+                                   now_if_idle=True, confirm_target_closed=False)
             calls = []
             bodies = []
 
@@ -97,3 +99,25 @@ class MoveOperatorTests(unittest.TestCase):
                 socket = ['tmux', '-L', 'csl-move-' + OPERATION]
                 self.assertEqual(commands, [socket + ['has-session', '-t', '=agent'],
                                             socket + ['kill-session', '-t', '=agent']])
+
+    def test_discard_before_staging_blocks_a_delayed_start(self):
+        with TemporaryDirectory() as directory, patch('csl_move_target.import_target') as imported:
+            self.assertEqual(discard_target(directory, OPERATION, 'threadripper', 'codex', SOURCE, '/project'),
+                             {'state': 'discarded'})
+            with self.assertRaisesRegex(BridgeError, 'target was discarded'):
+                stage_target(directory, OPERATION, 'threadripper', 'codex', SOURCE, '/project', '/login')
+            imported.assert_not_called()
+
+    def test_laptop_discard_waits_for_owner_confirmation_and_exact_process_exit(self):
+        with TemporaryDirectory() as directory:
+            manifest = package_path(directory, 'incoming', OPERATION).with_suffix('.target.json')
+            request = {'machine': 'laptop', 'provider': 'codex', 'source': SOURCE, 'cwd': '/project'}
+            write_private(manifest, json.dumps({'request': request, 'phase': 'owner_start', 'target': TARGET}))
+            args = (directory, OPERATION, 'laptop', 'codex', SOURCE, '/project')
+            pending = {'state': 'pending', 'step': 'owner_close_target', 'thread': TARGET}
+            with patch('csl_move_host.source_process', side_effect=[SourceProcess(123, '456'), None]) as native:
+                self.assertEqual(discard_target(*args), pending)
+                native.assert_not_called()
+                self.assertEqual(discard_target(*args, confirmed=True), pending)
+                self.assertEqual(discard_target(*args, confirmed=True), {'state': 'discarded'})
+            self.assertEqual(read_private(manifest)['phase'], 'discarded')

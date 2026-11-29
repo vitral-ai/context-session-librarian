@@ -6,22 +6,29 @@ import subprocess
 
 from csl_bridge_store import BridgeError, encode, identifier, private_directory
 from csl_bridge_transport import local_call
+from csl_move_native import source_process
 from csl_move_source import export_source, finish_source, pause_request, verify_source
 from csl_move_target import preflight_target, stage_target, target_operation
 from csl_nats import agent_name
 from csl_nats_machine import read_private, write_private
 
 
-def discard_target(root, operation, machine, provider, source, cwd):
+def discard_target(root, operation, machine, provider, source, cwd, *, claude_config=None, confirmed=False):
     with target_operation(root, operation) as manifest:
         if manifest is None:
             return {'state': 'busy', 'step': 'target_operation'}
+        pinned = {'machine': machine, 'provider': provider, 'source': source, 'cwd': str(cwd)}
         try:
             state = read_private(manifest)
         except FileNotFoundError:
+            write_private(manifest, encode({'request': pinned, 'phase': 'discarded'}))
             return {'state': 'discarded'}
-        if state['request'] != {'machine': machine, 'provider': provider, 'source': source, 'cwd': str(cwd)}:
+        if state['request'] != pinned:
             raise BridgeError('Move target operation is already bound to different inputs')
+        if state['phase'] == 'owner_start':
+            target = identifier(state['target'])
+            if not confirmed or source_process(provider, target, claude_config=claude_config):
+                return {'state': 'pending', 'step': 'owner_close_target', 'thread': target}
         if state['phase'] == 'starting' and machine == 'threadripper':
             tmux = ['tmux', '-L', 'csl-move-' + operation]
             probe = subprocess.run(tmux + ['has-session', '-t', '=agent'], capture_output=True,
@@ -81,7 +88,9 @@ def endpoint(root, operation, request):
                                 runtime=runtime, claude_config=route.get('claude_config'),
                                 model=plan.get('model'), permission_mode=plan.get('permission_mode'),
                                 hook_binding=hooks)
-        return discard_target(root, operation, host['machine'], provider, source, route['cwd'])
+        return discard_target(root, operation, host['machine'], provider, source, route['cwd'],
+                              claude_config=route.get('claude_config'),
+                              confirmed=request.get('target_closed') is True)
 
     binding = adapter['agents'].get(name)
     if action == 'finish' and host['machine'] == plan['from_machine']:

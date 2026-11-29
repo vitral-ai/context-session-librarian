@@ -187,6 +187,10 @@ def stage_locked(manifest, packages, operation, machine, provider, source, cwd, 
     if machine == 'threadripper':
         state['phase'] = 'starting'
         write_private(manifest, encode(state))
+    elif state['phase'] != 'owner_start':
+        # The owner may act on the command even if its response is delayed.
+        state['phase'] = 'owner_start'
+        write_private(manifest, encode(state))
     started = launch_target(machine, provider, target, cwd, operation, runtime=runtime, settings=settings,
                             model=model, permission_mode=permission_mode)
     if started['state'] == 'owner_start':

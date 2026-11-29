@@ -48,6 +48,8 @@ def execute(args):
     target = args.to
     if target not in ('laptop', 'threadripper'):
         raise BridgeError('Unsupported direct move destination')
+    if args.confirm_target_closed and (target != 'laptop' or not args.id):
+        raise BridgeError('--confirm-target-closed requires a laptop destination and the saved operation ID')
     local = 'laptop'
     source = 'threadripper' if target == local else local
     operator = read_private(args.move_config)
@@ -56,21 +58,27 @@ def execute(args):
     alias, helper = operator['ssh_alias'], operator['remote_helper']
     print('operation_id=' + operation, file=sys.stderr)
 
-    def host(machine, action, plan=None):
-        request = {'action': action, 'name': name, 'plan': plan}
+    def host(machine, action, plan=None, **fields):
+        request = {'action': action, 'name': name, 'plan': plan, **fields}
         if machine == local:
             return endpoint(root, operation, request)
         return call_endpoint(alias, helper, operation, request)
 
     try:
-        plan = read_private(jobs / (operation + '.json'))['request']
+        saved = read_private(jobs / (operation + '.json'))
     except FileNotFoundError:
+        if args.confirm_target_closed:
+            raise BridgeError('No saved operation awaiting target cleanup') from None
         binding = host(source, 'lookup')
         if binding['machine'] != source:
             raise BridgeError('Move source is not on the expected machine')
         plan = {'name': name, 'thread': binding['thread'], 'provider': binding['provider'],
                 'from_machine': source, 'machine': target, 'model': binding.get('model'),
                 'permission_mode': binding.get('permission_mode')}
+    else:
+        plan = saved['request']
+        if args.confirm_target_closed and saved['phase'] not in ('rollback', 'failed'):
+            raise BridgeError('--confirm-target-closed applies only to an operation awaiting rollback')
     if plan['name'] != name or plan['from_machine'] != source or plan['machine'] != target:
         raise BridgeError('Move operation ID is already bound to different inputs')
 
@@ -103,8 +111,8 @@ def execute(args):
 
     def rollback(op, request):
         if host(source, 'resume', request).get('state') != 'resumed':
-            return False
-        return host(target, 'discard', request).get('state') == 'discarded'
+            return {'state': 'pending', 'step': 'source_resume'}
+        return host(target, 'discard', request, target_closed=args.confirm_target_closed)
 
     def finish(op, request):
         result = host(source, 'finish', request)

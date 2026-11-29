@@ -83,8 +83,9 @@ def run_move(path: Path, operation, request, prepare, rebind, rollback, finish):
             return {'id': operation, 'state': 'pending', 'step': receipt.get('step', 'rebind_unconfirmed')}
 
     if journal['phase'] == 'rollback':
-        if not rollback(operation, request):
-            return {'id': operation, 'state': 'pending', 'step': 'source_resume'}
+        cleanup = rollback(operation, request)
+        if cleanup.get('state') != 'discarded':
+            return {**cleanup, 'id': operation, 'state': 'pending'}
         result = {'id': operation, 'state': 'failed', 'step': journal['failure']}
         save('failed', result=result)
         return result

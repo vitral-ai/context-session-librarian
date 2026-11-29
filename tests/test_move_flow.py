@@ -19,7 +19,7 @@ class MoveFlowTests(unittest.TestCase):
         self.root = root.name
         self.prepare = Mock(return_value={'state': 'ready', 'thread': TARGET})
         self.rebind = Mock(return_value={'id': OPERATION, 'state': 'rebound', 'step': 'complete'})
-        self.rollback = Mock(return_value=True)
+        self.rollback = Mock(return_value={'state': 'discarded'})
         self.finish = Mock(return_value=None)
 
     def attempt(self, request=REQUEST):
@@ -45,7 +45,7 @@ class MoveFlowTests(unittest.TestCase):
     def test_only_exact_pre_fence_receipt_allows_rollback(self):
         definitive = {'id': OPERATION, 'state': 'failed', 'step': 'pre_fence', 'source_resume_safe': True}
         self.rebind.side_effect = [dict(definitive, id=SOURCE), dict(definitive, source_resume_safe=1), definitive]
-        self.rollback.side_effect = [False, True]
+        self.rollback.side_effect = [{'state': 'pending', 'step': 'source_resume'}, {'state': 'discarded'}]
         for _ in range(2):
             self.assertEqual(self.attempt()['state'], 'pending')
         self.rollback.assert_not_called()
@@ -59,6 +59,14 @@ class MoveFlowTests(unittest.TestCase):
         self.assertEqual(self.attempt()['state'], 'owner_start')
         self.rebind.assert_not_called()
         self.rollback.assert_not_called()
+        self.finish.assert_not_called()
+
+    def test_owner_target_cleanup_remains_pending_without_a_confirmation(self):
+        self.rebind.return_value = {'id': OPERATION, 'state': 'failed', 'step': 'pre_fence',
+                                   'source_resume_safe': True}
+        self.rollback.return_value = {'state': 'pending', 'step': 'owner_close_target', 'thread': TARGET}
+        self.assertEqual(self.attempt(), {'id': OPERATION, 'state': 'pending', 'step': 'owner_close_target',
+                                         'thread': TARGET})
         self.finish.assert_not_called()
 
     def test_full_package_and_source_check_finish_before_rebind(self):
