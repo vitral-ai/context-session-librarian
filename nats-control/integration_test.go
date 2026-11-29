@@ -2146,6 +2146,91 @@ func TestOperatorMode(t *testing.T) {
 
 		assertBrokerDenies(ordinary, subject)
 		assertBrokerDenies(delegate, "csl.vi.ctl.admin.owner")
+		t.Run("MoveRetentionAudit", func(t *testing.T) {
+			const name = "move-retention-worker"
+			var credential credentials
+			if err := json.Unmarshal(admin(map[string]any{"action": "register", "name": name, "role": "worker",
+				"cli": "codex", "machine": "laptop"}), &credential); err != nil {
+				t.Fatal(err)
+			}
+			source := fixtureConnect(t, url, name, credential)
+			service.mu.Lock()
+			machines := service.config.RebindMachines
+			service.config.RebindMachines = []string{"threadripper"}
+			service.mu.Unlock()
+			t.Cleanup(func() {
+				service.mu.Lock()
+				service.config.RebindMachines = machines
+				service.mu.Unlock()
+			})
+			id := randomID()
+			thread, transcript := randomID(), strings.Repeat("ab", 32)
+			req := map[string]any{"action": "move-retain-findings", "id": id, "name": name,
+				"from_machine": "laptop", "machine": "external", "thread": thread, "transcript": transcript}
+			check(req, "forbidden")
+			req["machine"] = "threadripper"
+			req["from_machine"] = "threadripper"
+			check(req, "forbidden")
+			req["from_machine"] = "laptop"
+			req["transcript"] = "bad hash"
+			check(req, "invalid")
+			req["transcript"] = transcript
+			call(ordinary, "ctl.admin.comms-orchestrator", req, "forbidden")
+			key := "move-retention." + id
+			lookup := map[string]string{"id": id}
+			call(source, "ctl.move_retention."+name, lookup, "not_found")
+			if _, err := service.state.Get(ctx, key); !errors.Is(err, jetstream.ErrKeyNotFound) {
+				t.Fatalf("refused requests wrote an audit: %v", err)
+			}
+			want := moveRetentionReceipt{ID: id, State: "recorded", Actor: "comms-orchestrator for owner",
+				Audit: "retain-secret-findings by comms-orchestrator for owner"}
+			var receipt moveRetentionReceipt
+			if err := json.Unmarshal(check(req, ""), &receipt); err != nil || receipt != want {
+				t.Fatalf("delegated audit receipt: %#v, %v", receipt, err)
+			}
+			saved, revision, err := readState[moveRetentionAudit](ctx, service.state, key)
+			if err != nil || saved.moveRetentionReceipt != want || saved.Name != name ||
+				saved.FromMachine != "laptop" || saved.Machine != "threadripper" ||
+				saved.Thread != thread || saved.Transcript != transcript {
+				t.Fatalf("durable audit: %#v, %v", saved, err)
+			}
+			var record moveRetentionAudit
+			if err := json.Unmarshal(call(source, "ctl.move_retention."+name, lookup, ""), &record); err != nil || record != saved {
+				t.Fatalf("source audit read: %#v, %v", record, err)
+			}
+			call(ordinary, "ctl.move_retention.comms-orchestrator", lookup, "not_found")
+			assertBrokerDenies(ordinary, "csl.vi.ctl.move_retention."+name)
+			check(req, "")
+			call(owner, "ctl.admin.owner", req, "invalid")
+			req["thread"] = randomID()
+			check(req, "invalid")
+			req["thread"] = thread
+			req["transcript"] = strings.Repeat("ba", 32)
+			check(req, "invalid")
+			req["transcript"] = transcript
+			if _, replayRevision, err := readState[moveRetentionAudit](ctx, service.state, key); err != nil || replayRevision != revision {
+				t.Fatalf("replay changed audit revision: %d, %v", replayRevision, err)
+			}
+			if _, err := service.state.Get(ctx, "rebind."+id); !errors.Is(err, jetstream.ErrKeyNotFound) {
+				t.Fatalf("pre-export audit changed rebind state: %v", err)
+			}
+			req["id"] = randomID()
+			if err := json.Unmarshal(admin(req), &receipt); err != nil || receipt.ID != req["id"] ||
+				receipt.Actor != "owner" || receipt.Audit != "retain-secret-findings by owner" {
+				t.Fatalf("owner audit receipt: %#v, %v", receipt, err)
+			}
+			service.mu.Lock()
+			agent, agentRevision, err := readState[Agent](ctx, service.state, "agent."+name)
+			if err == nil {
+				agent.Machine = "threadripper"
+				err = writeState(ctx, service.state, "agent."+name, agent, agentRevision)
+			}
+			service.mu.Unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+			call(source, "ctl.move_retention."+name, lookup, "forbidden")
+		})
 		admin(map[string]any{"action": "settings", "name": "comms-orchestrator", "role": "worker"})
 		check(map[string]any{"action": "pairs", "pair_action": "deny", "a": "delegated-worker-a", "b": "delegated-worker-b"}, "forbidden")
 	})

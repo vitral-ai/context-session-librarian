@@ -18,6 +18,9 @@ type adminRequest struct {
 	Pending       bool           `json:"pending,omitempty"`
 	History       *hubHistoryRow `json:"history,omitempty"`
 	ID            string         `json:"id,omitempty"`
+	FromMachine   string         `json:"from_machine,omitempty"`
+	Thread        string         `json:"thread,omitempty"`
+	Transcript    string         `json:"transcript,omitempty"`
 	Offset        int64          `json:"offset,omitempty"`
 	Allowed       []string       `json:"allowed,omitempty"`
 	From          string         `json:"from,omitempty"`
@@ -55,6 +58,8 @@ func (s *Service) adminAs(ctx context.Context, body []byte, actor string) (respo
 			"action", request.Action, "agent", request.Name, "target_tenant", request.Tenant, "notices_to", request.NoticesTo, "success", err == nil, "at", s.clock().UTC())
 	}()
 	switch request.Action {
+	case "move-retain-findings":
+		return s.recordMoveRetention(ctx, request, actor)
 	case "delegations-show", "delegations-set":
 		return s.delegations(ctx, request.Action, request.Delegations)
 	case "pairs":
