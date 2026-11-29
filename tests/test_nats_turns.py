@@ -116,6 +116,8 @@ class ControllerTurnTests(unittest.IsolatedAsyncioTestCase):
         settings = {'tenant': tenant, 'agents': {agent: {'credentials': Path('/fixture/creds')}}}
         with (patch.dict(sys.modules, {'nats.errors': SimpleNamespace(Error=ConnectionError, TimeoutError=TimeoutError)}),
               patch.object(Client, 'connect_active', AsyncMock(return_value=client)) as connect,
+              patch('csl_nats_hierarchy.HierarchySubscription',
+                    return_value=SimpleNamespace(subscribed=True, refresh=AsyncMock())),
               patch('csl_nats_renewal.renew_if_due', AsyncMock(return_value=False)),
               patch('csl_nats.time', wraps=time) as clock):
             clock.monotonic.side_effect = lambda: ticks
@@ -209,3 +211,18 @@ class ControllerTurnTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.rows('SELECT state FROM nats_turn_events ORDER BY seq'),
                          [{'state': 'running'}, {'state': 'idle'}])
         output.assert_called_once()
+
+    def test_claude_reconciles_legacy_running_state_once_without_clearing_complete(self):
+        from csl_nats import ClaudeInbox
+
+        inbox = ClaudeInbox(self.store, *self.route)
+        inbox.reconcile_turn()
+        self.assertEqual(self.store.rows('SELECT state FROM nats_turn_events'), [])
+        with self.store.transaction() as db:
+            db.execute('UPDATE nats_claude_turns SET running=1')
+        inbox.reconcile_turn()
+        with self.store.transaction() as db:
+            record(db, self.route, 'complete', {})
+        ClaudeInbox(self.store, *self.route).reconcile_turn()
+        self.assertEqual(self.store.rows('SELECT state FROM nats_turn_events ORDER BY seq'),
+                         [{'state': 'running'}, {'state': 'complete'}])

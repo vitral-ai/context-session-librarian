@@ -35,6 +35,7 @@ type Agent struct {
 	TurnRecorded  time.Time `json:"turn_recorded,omitzero"`
 	TeamFreeAt    time.Time `json:"team_free_at,omitzero"`
 	AdapterSeen   time.Time `json:"adapter_seen,omitzero"`
+	TeamLastSent  time.Time `json:"team_last_sent,omitzero"`
 }
 
 func defaultDelivery(role string) string {
