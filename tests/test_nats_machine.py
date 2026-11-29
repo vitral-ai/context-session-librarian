@@ -14,7 +14,7 @@ import uuid
 
 from csl_bridge_store import BridgeError, Store, encode
 from csl_nats import ClaudeInbox, Client, Ledger, drained, receive_loop, start
-from csl_nats_machine import Machine, ReceiverDrain, Receivers, provision_loop, read_private, write_private
+from csl_nats_machine import Machine, ReceiverDrain, ReceiverRun, Receivers, provision_loop, read_private, write_private
 
 
 class MachineTests(unittest.TestCase):
@@ -82,7 +82,7 @@ class MachineTests(unittest.TestCase):
         with (patch.object(receivers, 'move_endpoint', return_value=(settings, endpoint)),
               patch.object(receivers, 'source_idle', return_value=False)):
             self.assertEqual(receivers.move_pause('worker', self.thread, operation)['step'], 'source_idle')
-        receivers.running['worker'] = stop, thread, self.thread, ReceiverDrain()
+        receivers.running['worker'] = ReceiverRun(stop, thread, self.thread, ReceiverDrain(), Event())
         with (patch.object(receivers, 'move_endpoint', return_value=(settings, endpoint)),
               patch.object(receivers, 'source_idle', return_value=True),
               patch('csl_nats_machine.Event') as event):
@@ -96,12 +96,27 @@ class MachineTests(unittest.TestCase):
         reopened = Receivers(self.connector, self.config)
         self.assertFalse(reopened.start(settings, 'worker', endpoint).is_set())
         self.connector.spawn.assert_not_called()
+        restored = Mock()
+        restored.is_alive.return_value = True
+        self.connector.spawn.side_effect = OSError('fixture spawn refused')
         with patch.object(reopened, 'move_endpoint', return_value=(settings, endpoint)):
             with self.assertRaisesRegex(BridgeError, 'Another operation'):
                 reopened.move_pause('worker', self.thread, str(uuid.uuid4()), resume=True)
+            with self.assertRaisesRegex(OSError, 'fixture spawn refused'):
+                reopened.move_pause('worker', self.thread, operation, resume=True)
+            self.assertEqual(reopened.paused('worker')['state'], 'resuming')
+            self.assertEqual(reopened.move_pause('worker', self.thread, operation)['step'], 'receiver_resume')
+            self.connector.spawn.side_effect = None
+            self.connector.spawn.return_value = restored
+            with patch('csl_nats_machine.PROVISION_WAIT', 0):
+                self.assertEqual(reopened.move_pause('worker', self.thread, operation, resume=True),
+                                 {'state': 'busy', 'step': 'receiver_ready'})
+            self.assertEqual(reopened.paused('worker')['state'], 'resuming')
+            reopened.running['worker'].ready.set()
             self.assertEqual(reopened.move_pause('worker', self.thread, operation, resume=True),
                              {'state': 'resumed'})
-        self.connector.spawn.assert_called_once()
+        self.assertIsNone(reopened.paused('worker'))
+        self.assertEqual(self.connector.spawn.call_count, 2)
 
     def test_move_drain_requires_confirmed_ack_for_staged_claude_mail(self):
         with self.store.transaction() as db:
