@@ -36,7 +36,15 @@ def pause_request(op, agent, session, operation):
             'session': identifier(session), 'operation': identifier(operation)}
 
 
-def export_source(bridge_home, packages, launcher, agent, provider, session, operation, *, claude_config=None):
+def source_binding(agent, provider, session, retain_secret_findings):
+    result = {'agent': agent, 'provider': provider, 'session': session}
+    if retain_secret_findings:
+        result['retain_secret_findings'] = True
+    return result
+
+
+def export_source(bridge_home, packages, launcher, agent, provider, session, operation, *,
+                  claude_config=None, retain_secret_findings=False):
     if provider not in ('claude', 'codex'):
         raise BridgeError('Unsupported native move provider')
     paused = local_call(bridge_home, pause_request('_move_pause', agent, session, operation))
@@ -49,7 +57,7 @@ def export_source(bridge_home, packages, launcher, agent, provider, session, ope
     # before rebind and must never resume the receiver on an uncertain outcome.
     bundle = package_path(packages, 'outgoing', operation)
     manifest = bundle.with_suffix('.source.json')
-    binding = {'agent': agent, 'provider': provider, 'session': session}
+    binding = source_binding(agent, provider, session, retain_secret_findings)
     try:
         state = read_private(manifest)
     except FileNotFoundError:
@@ -71,9 +79,12 @@ def export_source(bridge_home, packages, launcher, agent, provider, session, ope
         return {'state': 'exported', 'bundle': bundle}
     with TemporaryDirectory(prefix='.move-export-', dir=bundle.parent) as directory:
         staged = Path(directory) / bundle.name
+        argv = [str(launcher), 'export', session, '--provider', provider, '--raw', '--to', str(staged)]
+        if retain_secret_findings:
+            argv.append('--allow-secrets')
         try:
             completed = subprocess.run(
-                [str(launcher), 'export', session, '--provider', provider, '--raw', '--to', str(staged)],
+                argv,
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                 timeout=900, umask=0o077, check=False,
             )
@@ -98,19 +109,19 @@ def export_source(bridge_home, packages, launcher, agent, provider, session, ope
     return {'state': 'exported', 'bundle': bundle}
 
 
-def verify_source(packages, operation, agent, provider, session):
+def verify_source(packages, operation, agent, provider, session, *, retain_secret_findings=False):
     bundle = package_path(packages, 'outgoing', operation)
     state = read_private(bundle.with_suffix('.source.json'))
-    if state['binding'] != {'agent': agent, 'provider': provider, 'session': session}:
+    if state['binding'] != source_binding(agent, provider, session, retain_secret_findings):
         raise BridgeError('Move source operation is already bound to different inputs')
     if list(source_stamp(provider, session)) != state['stamp']:
         raise BridgeError('Move source history changed after the snapshot')
 
 
-def finish_source(packages, operation, agent, provider, session):
+def finish_source(packages, operation, agent, provider, session, *, retain_secret_findings=False):
     bundle = package_path(packages, 'outgoing', operation)
     state = read_private(bundle.with_suffix('.source.json'))
-    if state['binding'] != {'agent': agent, 'provider': provider, 'session': session}:
+    if state['binding'] != source_binding(agent, provider, session, retain_secret_findings):
         raise BridgeError('Move source operation is already bound to different inputs')
     source = SourceProcess(**state['source_process']) if state['source_process'] else None
     return stop_source(provider, session, source, claude_config=state['claude_config'])

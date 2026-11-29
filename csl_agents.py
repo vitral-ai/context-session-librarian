@@ -399,6 +399,8 @@ def _execute(args):
         if args.move_config is not None:
             from csl_move_operator import execute
             return execute(args)
+        if getattr(args, 'retain_secret_findings', False):
+            raise BridgeError('--retain-secret-findings requires the configured direct SSH move')
         if args.owner_creds or args.delegate_creds or args.confirm_target_closed:
             raise BridgeError('Direct move credentials require --move-config')
     if args.hub_action in ('onboard', 'offboard', 'rebind'):
@@ -567,6 +569,8 @@ def add_commands(subparsers, _):
     move.add_argument('--move-config', type=Path, help='Use the owner-configured direct move route from the laptop.')
     move.add_argument('--confirm-target-closed', action='store_true',
                       help='Resume rollback after closing the exact owner-opened laptop target.')
+    move.add_argument('--retain-secret-findings', action='store_true',
+                      help='Retain scanner findings for this audited, direct SSH move only.')
     authority = move.add_mutually_exclusive_group()
     authority.add_argument('--owner-creds', type=Path)
     authority.add_argument('--delegate-creds', type=Path)

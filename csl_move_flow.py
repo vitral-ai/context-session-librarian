@@ -24,7 +24,7 @@ def prepare_step(reason, callback, *args):
         raise MovePreparationError(reason) from None
 
 
-def coordinate(root, operation, request, *, export, transfer, stage, verify, rebind, rollback, finish):
+def coordinate(root, operation, request, *, export, transfer, stage, verify, rebind, rollback, finish, audit=None):
     def prepare(op, plan):
         packet = prepare_step('source_export', export, op, plan)
         if packet.get('state') == 'failed':
@@ -42,10 +42,10 @@ def coordinate(root, operation, request, *, export, transfer, stage, verify, reb
             prepare_step('source_verify', verify, op, plan)
         return staged
 
-    return move(root, operation, request, prepare=prepare, rebind=rebind, rollback=rollback, finish=finish)
+    return move(root, operation, request, prepare=prepare, rebind=rebind, rollback=rollback, finish=finish, audit=audit)
 
 
-def move(root, operation, request, *, prepare, rebind, rollback, finish):
+def move(root, operation, request, *, prepare, rebind, rollback, finish, audit=None):
     operation = identifier(operation)
     root = private_directory(root, create=True)
     path = root / (operation + '.json')
@@ -54,10 +54,10 @@ def move(root, operation, request, *, prepare, rebind, rollback, finish):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return {'id': operation, 'state': 'pending', 'step': 'operation_busy'}
-        return run_move(path, operation, request, prepare, rebind, rollback, finish)
+        return run_move(path, operation, request, prepare, rebind, rollback, finish, audit)
 
 
-def run_move(path: Path, operation, request, prepare, rebind, rollback, finish):
+def run_move(path: Path, operation, request, prepare, rebind, rollback, finish, audit):
     def save(phase, **fields):
         journal.update(phase=phase, **fields)
         write_private(path, encode(journal))
@@ -73,8 +73,20 @@ def run_move(path: Path, operation, request, prepare, rebind, rollback, finish):
         return journal['result']
 
     if journal['phase'] == 'prepare':
+        plan = request
+        if request.get('retain_secret_findings') is True:
+            expected = 'retain-secret-findings by ' + request['retention_actor']
+            if journal.get('audit') != expected:
+                try:
+                    observed = audit(operation, request) if audit else None
+                except (BridgeError, OSError):
+                    observed = None
+                if observed != expected:
+                    return {'id': operation, 'state': 'pending', 'step': 'export_audit'}
+                save('prepare', audit=observed)
+            plan = dict(request, retention_audit=journal['audit'])
         try:
-            staged = prepare(operation, request)
+            staged = prepare(operation, plan)
             if staged['state'] in ('busy', 'owner_start'):
                 return dict(staged, id=operation)
             if staged['state'] != 'ready':

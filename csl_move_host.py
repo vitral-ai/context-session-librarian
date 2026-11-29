@@ -70,6 +70,9 @@ def endpoint(root, operation, request):
         raise BridgeError('Move request does not match the pinned agent')
     source = identifier(plan['thread'])
     provider = plan['provider']
+    retain = plan.get('retain_secret_findings', False)
+    if type(retain) is not bool:
+        raise BridgeError('Invalid move retention choice')
     if provider not in ('codex', 'claude'):
         raise BridgeError('Unsupported native move provider')
     if action in ('target_preflight', 'stage', 'discard'):
@@ -98,16 +101,22 @@ def endpoint(root, operation, request):
         committed = local_call(bridge, pause_request('_move_commit', name, source, operation))
         if committed.get('state') != 'finished':
             raise BridgeError('Move source route cleanup is still pending')
-        warning = finish_source(root, operation, name, provider, source)
+        warning = finish_source(root, operation, name, provider, source, retain_secret_findings=retain)
         return {'state': 'finished', 'warning': warning}
     if (host['machine'] != plan['from_machine'] or binding is None or binding['session'] != source
             or binding.get('cli', 'codex') != provider):
         raise BridgeError('The move source no longer matches the pinned binding')
     claude_config = binding.get('claude_config')
     if action == 'export':
+        if retain:
+            actor = plan.get('retention_actor')
+            if (actor not in ('owner', 'comms-orchestrator for owner')
+                    or plan.get('retention_audit') != 'retain-secret-findings by ' + actor
+                    or {host['machine'], plan['machine']} != {'laptop', 'threadripper'}):
+                raise BridgeError('Opted-in move lacks its recorded retention audit')
         try:
             result = export_source(bridge, root, host['launcher'], name, provider, source, operation,
-                                   claude_config=claude_config)
+                                   claude_config=claude_config, retain_secret_findings=retain)
         except MovePreparationError as error:
             return {'state': 'failed', 'step': error.detail['reason'], **error.detail}
         # Package path is reconstructed from the local configured root.
@@ -115,7 +124,7 @@ def endpoint(root, operation, request):
     if action == 'verify':
         if local_call(bridge, pause_request('_move_pause', name, source, operation)).get('state') != 'paused':
             raise BridgeError('Move source is no longer idle')
-        verify_source(root, operation, name, provider, source)
+        verify_source(root, operation, name, provider, source, retain_secret_findings=retain)
         return {'state': 'ready'}
     if action == 'resume':
         return local_call(bridge, pause_request('_move_resume', name, source, operation))
