@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -55,7 +56,19 @@ func run() (string, error) {
 	provisionCreds := flag.String("provision-credentials", "", "scoped machine provisioning RPC credential")
 	ownerDelegate := flag.String("owner-delegate", "", "registered orchestrator on the scoped delegated admin subject")
 	disableDeliveryExpiry := flag.Bool("disable-delivery-expiry", false, "keep handoff RPCs active while deferring published-message expiry")
+	telemetryHelper := flag.String("machine-telemetry-helper", "", "absolute path to the node-local machine metrics publisher")
+	telemetryPlacement := flag.String("machine-telemetry-placement", "", "comma-separated verified agent=machine overrides")
 	flag.Parse()
+	placement, err := parseTelemetryPlacement(*telemetryPlacement)
+	if err != nil {
+		return *tenant, err
+	}
+	if *telemetryHelper != "" && !filepath.IsAbs(*telemetryHelper) {
+		return *tenant, errors.New("machine telemetry helper must be an absolute path")
+	}
+	if len(placement) > 0 && *telemetryHelper == "" {
+		return *tenant, errors.New("machine telemetry placement requires its publisher")
+	}
 	if *broker == "" || *creds == "" || *signerFile == "" {
 		return *tenant, errors.New("nats, credentials and signer-file are required")
 	}
@@ -90,6 +103,7 @@ func run() (string, error) {
 	defer conn.Close()
 	config := control.Config{Tenant: *tenant, Account: *account, Signer: signer, Upgrade: *upgrade, EraseTenant: *erase, OwnerDelegate: *ownerDelegate}
 	config.DisableDeliveryExpiry = *disableDeliveryExpiry
+	config.TelemetryPlacement = placement
 	if *provisionCreds != "" {
 		if err := verifyCredentialAccount(*provisionCreds, *account); err != nil {
 			return *tenant, err
@@ -212,13 +226,21 @@ func run() (string, error) {
 			slog.Error("control scheduling pass failed", "tenant", *tenant, "error", err)
 		}
 	}
-	runWork(service.Tick)
+	runMinute := func() {
+		if *telemetryHelper != "" {
+			if err := publishMachineTelemetry(ctx, *telemetryHelper, service.MachineAges); err != nil && ctx.Err() == nil {
+				slog.Error("control machine telemetry failed", "tenant", *tenant, "error", err)
+			}
+		}
+		runWork(service.Tick)
+	}
+	runMinute()
 	for {
 		select {
 		case <-ctx.Done():
 			return *tenant, nil
 		case <-ticker.C:
-			runWork(service.Tick)
+			runMinute()
 		case <-service.RevocationsReady():
 			runWork(service.ApplyRevocations)
 		}

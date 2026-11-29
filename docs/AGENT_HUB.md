@@ -311,6 +311,25 @@ native clients need a live session for the delivery test. For a rebind the owner
 must stop the source receiver and remove that local mapping first. Keep the same
 operation ID and arguments if the rebind is interrupted.
 
+### Owner machine telemetry
+
+On the active control node, `--machine-telemetry-helper=/absolute/path` enables
+one batch per minute. The helper reads a JSON object from stdin with a UTC
+`observed_at`, `heartbeat: 1` and a `machines` array of
+`{"machine":"laptop","age_minutes":0}` samples. It owns the Azure connection
+and authentication. The Azure metrics are `AgentLastSeenAgeMinutes` (dimension
+`Machine`) and the undimensioned `ControlPublishHeartbeat`.
+
+Age uses broker-observed receiver activity for active roster members. Configure
+`--machine-telemetry-placement=agent=machine` for a verified binding whose
+actual host differs from its registry label. Remove the override when the label
+matches. The last observation is persisted and age advances with boot elapsed
+time during wall-clock rollback. A new boot cannot reduce the recorded age.
+A leased machine's age is omitted. On a failed collection, the batch
+contains a heartbeat and an empty machine list. Treat omitted ages as missing
+data and require actual receiver activity for owner recovery. The publisher is
+disabled by default and does not send CSL messages.
+
 ## Published NATS hierarchy
 
 The owner maintains the dated delegation policy with

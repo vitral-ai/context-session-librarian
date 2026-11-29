@@ -35,6 +35,7 @@ type Config struct {
 	OwnerDelegate  string
 
 	DisableDeliveryExpiry bool
+	TelemetryPlacement    map[string]string
 }
 
 type Service struct {
