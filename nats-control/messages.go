@@ -61,6 +61,7 @@ type messageRecord struct {
 	HeldUntil        time.Time `json:"held_until,omitzero"`
 	OnboardKey       string    `json:"onboard_key,omitempty"`
 	OnboardAbandoned bool      `json:"onboard_abandoned,omitempty"`
+	CheckCaller      string    `json:"check_caller,omitempty"`
 	TeamSlot         time.Time `json:"team_slot,omitzero"`
 
 	TeamOffline   map[string]time.Time `json:"team_offline,omitempty"`
@@ -438,7 +439,7 @@ func (s *Service) publish(ctx context.Context, envelope Envelope) (uint64, error
 
 func (s *Service) publishRecord(ctx context.Context, record messageRecord, revision uint64) error {
 	if (record.Envelope.Kind == "digest" || record.Envelope.Kind == "system" || !record.HeldUntil.IsZero() || record.TeamWait ||
-		!record.TeamSlot.IsZero() || record.OnboardKey != "") && record.PublishFrom == 0 {
+		!record.TeamSlot.IsZero() || record.OnboardKey != "" || record.CheckCaller != "") && record.PublishFrom == 0 {
 		info, err := s.stream.Info(ctx)
 		if err != nil {
 			return err
