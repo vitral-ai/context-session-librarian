@@ -249,6 +249,8 @@ class ClaudeInbox:
                 db.execute('ALTER TABLE nats_claude_turns ADD COLUMN wake_boot TEXT')
                 db.execute('''UPDATE nats_claude_turns SET wake_sent_at=?,wake_boot=?
                     WHERE wake_pending=1''', (now, boot))
+            if 'move_operation' not in columns:
+                db.execute('ALTER TABLE nats_claude_turns ADD COLUMN move_operation TEXT')
             db.execute('''INSERT OR IGNORE INTO nats_claude_turns(tenant,agent,session,wake_pending,wake_sent_at,wake_boot)
                 VALUES (?,?,?,EXISTS(SELECT 1 FROM nats_claude_inbox
                     WHERE tenant=? AND agent=? AND session=? AND surfaced=0 AND body!='' AND woke!=0),?,?)''',
@@ -262,6 +264,18 @@ class ClaudeInbox:
         row = db.execute('SELECT thread FROM agents WHERE name=?', (self.route[1],)).fetchone()
         if not row or row['thread'] != self.route[2]:
             raise BridgeError('NATS Claude inbox does not match the registered session')
+
+    def move_guard(self, operation, *, pause):
+        with self.store.transaction() as db:
+            self.require_session(db)
+            if pause:
+                return db.execute('''UPDATE nats_claude_turns SET move_operation=?
+                    WHERE tenant=? AND agent=? AND session=? AND running=0 AND wake_pending=0
+                    AND (move_operation IS NULL OR move_operation=?)''',
+                                  (operation, *self.route, operation)).rowcount == 1
+            db.execute('''UPDATE nats_claude_turns SET move_operation=NULL
+                WHERE tenant=? AND agent=? AND session=? AND move_operation=?''', (*self.route, operation))
+            return True
 
     def retire(self, envelope):
         with self.store.transaction() as db:
@@ -313,10 +327,10 @@ class ClaudeInbox:
         from csl_bridge_claude_notify import wake, wake_incarnation
         with self.store.transaction() as db:
             self.require_session(db)
-            turn = db.execute('''SELECT running,wake_pending,wake_incarnation,wake_sent_at,wake_boot
+            turn = db.execute('''SELECT running,wake_pending,wake_incarnation,wake_sent_at,wake_boot,move_operation
                 FROM nats_claude_turns
                 WHERE tenant=? AND agent=? AND session=?''', self.route).fetchone()
-            if turn['running']:
+            if turn['running'] or turn['move_operation']:
                 return
             waiting = db.execute('''SELECT 1 FROM nats_claude_inbox
                 WHERE tenant=? AND agent=? AND session=? AND surfaced=0 AND body!='' LIMIT 1''', self.route).fetchone()
@@ -376,7 +390,10 @@ class ClaudeInbox:
         with self.store.transaction() as db:
             self.require_session(db)
             rows = db.execute('''SELECT seq,body FROM nats_claude_inbox
-                WHERE tenant=? AND agent=? AND session=? AND surfaced=0 AND body!='' ORDER BY seq LIMIT ?''',
+                WHERE tenant=? AND agent=? AND session=? AND surfaced=0 AND body!=''
+                AND NOT EXISTS(SELECT 1 FROM nats_claude_turns
+                    WHERE (tenant,agent,session)=(nats_claude_inbox.tenant,nats_claude_inbox.agent,nats_claude_inbox.session)
+                    AND move_operation IS NOT NULL) ORDER BY seq LIMIT ?''',
                               (*self.route, limit)).fetchall()
             updates, parts, output = [], [], None
             for row in rows:
@@ -603,7 +620,7 @@ class Ledger:
             AND ack_broker=? ORDER BY delivered_at LIMIT 32''', (*self.key, self.thread, broker))
 
 
-def drained(ledger, claude):
+def drained(ledger, claude, *, carry_unsurfaced=False):
     rows = ledger.store.rows('''SELECT id,ack_state FROM nats_delivered
         WHERE tenant=? AND agent=? AND thread=?''', (*ledger.key, ledger.thread))
     if any(row['ack_state'] != 'acked' for row in rows):
@@ -618,10 +635,9 @@ def drained(ledger, claude):
         ON (m.tenant,m.agent,m.digest_id)=(d.tenant,d.agent,d.id)
         WHERE d.tenant=? AND d.agent=? AND d.thread=?''', (*ledger.key, ledger.thread))
     mailbox = claude.store.rows('''SELECT id FROM nats_claude_inbox
-        WHERE tenant=? AND agent=? AND session=? AND (surfaced!=0 OR body!='')
-        AND (surfaced=1 OR body!='')
-        UNION SELECT id FROM nats_claude_digests WHERE tenant=? AND agent=? AND session=?''',
-                               (*claude.route, *claude.route))
+        WHERE tenant=? AND agent=? AND session=? AND (surfaced!=0 OR (?=0 AND body!=''))
+        UNION SELECT id FROM nats_claude_digests WHERE tenant=? AND agent=? AND session=? AND ?=0''',
+                               (*claude.route, carry_unsurfaced, *claude.route, carry_unsurfaced))
     acked.update(row['member_id'] for row in members)
     return all(row['id'] in acked for row in mailbox)
 
@@ -1048,7 +1064,9 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
                     fetch_size = min(fetch_size, CLAUDE_PENDING_LIMIT - len(pending.messages))
                 if drain is not None and (request := drain.request) is not None:
                     fetch_size = 0
-                    if not request.is_set() and (pending is None or not pending.messages) and drained(ledger, claude):
+                    carry = claude is not None and drain.carry_claude
+                    if (not request.is_set() and (carry or pending is None or not pending.messages)
+                            and drained(ledger, claude, carry_unsurfaced=carry)):
                         request.set()
                 if fetch_size:
                     try:
