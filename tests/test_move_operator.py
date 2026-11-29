@@ -13,7 +13,7 @@ from unittest.mock import patch
 from csl_move_operator import execute
 from csl_bridge_store import BridgeError
 from csl_move_host import discard_target
-from csl_move_native import SourceProcess
+from csl_move_native import SourceProcess, codex_may_resume, codex_resume_target
 from csl_move_package import package_path
 from csl_move_target import preflight_target, stage_target
 from csl_nats_machine import read_private, write_private
@@ -26,6 +26,14 @@ TARGET = '65763018-9fda-4c41-a27e-841a64bde823'
 
 @unittest.skipUnless(find_spec('nats'), 'nats-py is required for the direct operator')
 class MoveOperatorTests(unittest.TestCase):
+    def test_unloaded_source_check_refuses_unknown_resume_forms_without_signalling(self):
+        sid = SOURCE.encode('ascii')
+        mixed = [b'codex', b'-c', b'profile=dev', b'resume', sid]
+        self.assertFalse(codex_resume_target(mixed, SOURCE))
+        self.assertTrue(codex_may_resume(mixed, SOURCE))
+        self.assertTrue(codex_may_resume([b'codex', b'resume', b'--last'], SOURCE))
+        self.assertFalse(codex_may_resume([b'codex', b'resume', TARGET.encode('ascii')], SOURCE))
+
     def test_codex_preflight_uses_the_stable_shared_server_socket_alias(self):
         with TemporaryDirectory() as directory, socket.socket(socket.AF_UNIX) as server:
             root = Path(directory)

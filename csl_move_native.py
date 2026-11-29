@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import re
 import signal
 
 from csl_bridge_claude_notify import start_ticks, wake_incarnation
@@ -14,9 +15,13 @@ class SourceProcess:
     start: str
 
 
+def owned_codex(process):
+    return process.stat(follow_symlinks=False).st_uid == os.getuid() and (process / 'comm').read_text().strip() == 'codex'
+
+
 def codex_resumes(pid, session):
     process = Path('/proc', str(pid))
-    if process.stat().st_uid != os.getuid() or (process / 'comm').read_text().strip() != 'codex':
+    if not owned_codex(process):
         return False
     args = (process / 'cmdline').read_bytes().rstrip(b'\0').split(b'\0')
     return codex_resume_target(args, session)
@@ -52,6 +57,42 @@ def codex_resume_target(args, session):
     return False
 
 
+def codex_may_resume(args, session):
+    expected = session.encode('ascii')
+    if any(expected in token.lower() for token in args[1:]):
+        return True
+    if b'resume' not in args[1:]:
+        return False
+    # An abbreviated/name/picker resume, or an argument form the exact matcher
+    # does not understand, cannot prove the requested source is closed.
+    for token in args[1:]:
+        if re.fullmatch(rb'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', token):
+            if codex_resume_target(args, token.decode('ascii')):
+                return False
+    return True
+
+
+def codex_source_may_be_open(session):
+    session = identifier(session)
+    for process in Path('/proc').iterdir():
+        if not process.name.isdecimal():
+            continue
+        try:
+            if owned_codex(process):
+                args = (process / 'cmdline').read_bytes().rstrip(b'\0').split(b'\0')
+                if codex_may_resume(args, session):
+                    return True
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except PermissionError:
+            try:
+                if process.stat(follow_symlinks=False).st_uid == os.getuid():
+                    return True
+            except FileNotFoundError:
+                pass
+    return False
+
+
 def source_process(provider, session, *, claude_config=None):
     session = identifier(session)
     if provider == 'claude':
@@ -68,7 +109,7 @@ def source_process(provider, session, *, claude_config=None):
             continue
         pid = int(process.name)
         try:
-            if process.stat(follow_symlinks=False).st_uid != os.getuid() or (process / 'comm').read_text().strip() != 'codex':
+            if not owned_codex(process):
                 continue
             start = start_ticks(pid)
             if codex_resumes(pid, session) and start_ticks(pid) == start:

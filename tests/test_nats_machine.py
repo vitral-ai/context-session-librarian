@@ -142,12 +142,12 @@ class MachineTests(unittest.TestCase):
     def test_move_accepts_only_verified_idle_or_unloaded_codex_source(self):
         receivers = Receivers(self.connector, self.config)
         runtime = self.connector.ready.return_value
-        with patch('csl_move_native.source_process', return_value=None) as process:
+        with patch('csl_move_native.codex_source_may_be_open', return_value=False) as process:
             for status, expected in (('idle', True), ('active', False), ('notLoaded', True)):
                 runtime.call.return_value = {'thread': {'id': self.thread, 'status': {'type': status}}}
                 self.assertEqual(receivers.source_idle('worker', {'session': self.thread}, 'vi'), expected)
-            process.assert_called_once_with('codex', self.thread)
-            process.return_value = object()
+            process.assert_called_once_with(self.thread)
+            process.return_value = True
             self.assertFalse(receivers.source_idle('worker', {'session': self.thread}, 'vi'))
             runtime.call.assert_called_with('thread/read', {'threadId': self.thread, 'includeTurns': False})
 
