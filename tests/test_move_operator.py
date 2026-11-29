@@ -3,6 +3,7 @@ from importlib.util import find_spec
 from io import StringIO
 import json
 from pathlib import Path
+import socket
 import subprocess
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -14,7 +15,7 @@ from csl_bridge_store import BridgeError
 from csl_move_host import discard_target
 from csl_move_native import SourceProcess
 from csl_move_package import package_path
-from csl_move_target import stage_target
+from csl_move_target import preflight_target, stage_target
 from csl_nats_machine import read_private, write_private
 
 
@@ -25,6 +26,19 @@ TARGET = '65763018-9fda-4c41-a27e-841a64bde823'
 
 @unittest.skipUnless(find_spec('nats'), 'nats-py is required for the direct operator')
 class MoveOperatorTests(unittest.TestCase):
+    def test_codex_preflight_uses_the_stable_shared_server_socket_alias(self):
+        with TemporaryDirectory() as directory, socket.socket(socket.AF_UNIX) as server:
+            root = Path(directory)
+            actual, alias = root / 'actual.sock', root / 'shared.sock'
+            server.bind(str(actual))
+            alias.symlink_to(actual)
+            login = root / 'login-fixture'
+            login.touch()
+            with patch('csl_move_target.shutil.which', return_value='/fixture-cli'):
+                preflight_target('codex', root, login, alias)
+                with self.assertRaisesRegex(BridgeError, 'shared app server'):
+                    preflight_target('codex', root, login, login)
+
     def test_laptop_to_threadripper_retry_keeps_source_paused_until_exact_receipt(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

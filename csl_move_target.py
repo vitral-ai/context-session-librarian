@@ -27,7 +27,8 @@ def preflight_target(provider, cwd, login, runtime=None):
         raise BridgeError(f'Move preflight failed: {provider} login is missing on target')
     if provider == 'codex':
         try:
-            endpoint = Path(runtime).lstat()
+            # The shared app-server publishes a stable link to its current socket.
+            endpoint = Path(runtime).stat()
         except (TypeError, OSError):
             raise BridgeError('Move preflight failed: target shared app server') from None
         if not stat.S_ISSOCK(endpoint.st_mode) or endpoint.st_uid != os.getuid():
