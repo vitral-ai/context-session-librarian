@@ -93,19 +93,16 @@ func (s *Service) writeDrains(ctx context.Context, state drainState, revision ui
 	return s.state.Update(ctx, drainKey, value, revision)
 }
 
-// A status read normally writes nothing. Before exposing the first terminal
-// expiry it commits its observation, so a restart cannot resurrect the lease.
-func (s *Service) observeDrainTime(ctx context.Context, state *drainState, revision *uint64) (time.Time, error) {
-	now := s.drainTime(state.ObservedAt)
-	for _, record := range state.Machines {
-		if record.active(state.ObservedAt) && !record.active(now) {
-			state.ObservedAt = now
-			var err error
-			*revision, err = s.writeDrains(ctx, *state, *revision)
-			return now, err
+// A receipt must never expose an observation that a restarted control could
+// forget. Checkpoint time only for a fleet that has a recorded lease.
+func (s *Service) drainReply(ctx context.Context, state drainState, revision uint64, machine string, now time.Time) (drainReceipt, error) {
+	if len(state.Machines) != 0 && now.After(state.ObservedAt) {
+		state.ObservedAt = now
+		if _, err := s.writeDrains(ctx, state, revision); err != nil {
+			return drainReceipt{}, err
 		}
 	}
-	return now, nil
+	return state.Machines[machine].receipt(machine, now), nil
 }
 
 // Both machines share a CAS record and all mutations run under the control lock.
@@ -137,20 +134,17 @@ func (s *Service) drainLease(ctx context.Context, request adminRequest, actor st
 	if err != nil {
 		return empty, err
 	}
-	now, err := s.observeDrainTime(ctx, &state, &revision)
-	if err != nil {
-		return empty, err
-	}
+	now := s.drainTime(state.ObservedAt)
 	record := state.Machines[request.Machine]
 	if request.Mode == "status" {
-		return record.receipt(request.Machine, now), nil
+		return s.drainReply(ctx, state, revision, request.Machine, now)
 	}
 	if request.Mode == "release" {
 		if record.ID != request.ID {
 			return empty, forbidden("drain lease no longer matches this machine")
 		}
 		if record.Released {
-			return record.receipt(request.Machine, now), nil
+			return s.drainReply(ctx, state, revision, request.Machine, now)
 		}
 		record.Released = true
 		return s.saveDrain(ctx, request, actor, record, state, revision, now)
@@ -163,7 +157,7 @@ func (s *Service) drainLease(ctx context.Context, request adminRequest, actor st
 			if !record.AcquiredUntil.Equal(until) {
 				return empty, invalid("drain lease ID is bound to a different deadline")
 			}
-			return record.receipt(request.Machine, now), nil
+			return s.drainReply(ctx, state, revision, request.Machine, now)
 		}
 		if record.active(now) {
 			return empty, forbidden("this machine already has an active drain lease")
@@ -176,7 +170,7 @@ func (s *Service) drainLease(ctx context.Context, request adminRequest, actor st
 			return empty, forbidden("an active exact drain lease is required to renew")
 		}
 		if record.ExpiresAt.Equal(until) {
-			return record.receipt(request.Machine, now), nil
+			return s.drainReply(ctx, state, revision, request.Machine, now)
 		}
 		if !until.After(record.ExpiresAt) {
 			return empty, invalid("drain renewal must extend the lease")
@@ -227,9 +221,5 @@ func (s *Service) saveDrain(ctx context.Context, request adminRequest, actor str
 	s.config.Logger.Info("control drain lease", "tenant", s.config.Tenant, "actor", actor,
 		"action", request.Mode, "machine", request.Machine, "lease_id", record.ID, "force", request.Force,
 		"expires_at", record.ExpiresAt)
-	observed, err := s.observeDrainTime(ctx, &state, &revision)
-	if err != nil {
-		return drainReceipt{}, err
-	}
-	return record.receipt(request.Machine, observed), nil
+	return s.drainReply(ctx, state, revision, request.Machine, s.drainTime(state.ObservedAt))
 }

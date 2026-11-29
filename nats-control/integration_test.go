@@ -2250,6 +2250,22 @@ func TestOperatorMode(t *testing.T) {
 			if err != nil || active.State != "active" || active.ID != second["id"] {
 				t.Fatalf("normal second-machine lease changed on rollback: %#v, %v", active, err)
 			}
+			service.mu.Lock()
+			now = expiredAt.Add(45 * time.Second)
+			service.mu.Unlock()
+			threadStatus := map[string]any{"action": "drain", "mode": "status", "machine": "threadripper"}
+			beforeRestart := read(owner, ownerSubject, threadStatus, second["id"].(string), "active")
+			if remaining := beforeRestart.ExpiresAt.Sub(beforeRestart.Now); remaining != 15*time.Second {
+				t.Fatalf("expected 15 seconds before restart, got %s", remaining)
+			}
+			behindActive := now.Add(-40 * time.Second)
+			restarted = &Service{state: service.state, config: service.config, clock: func() time.Time { return behindActive }}
+			afterRestart, err := restarted.drainLease(ctx, adminRequest{Action: "drain", Mode: "status", Machine: "threadripper"}, "owner")
+			if err != nil || afterRestart.State != "active" || afterRestart.ID != beforeRestart.ID ||
+				!afterRestart.ExpiresAt.Equal(beforeRestart.ExpiresAt) || afterRestart.Now.Before(beforeRestart.Now) ||
+				afterRestart.ExpiresAt.Sub(afterRestart.Now) > 15*time.Second {
+				t.Fatalf("restart increased an active lease's remaining time: %#v -> %#v, %v", beforeRestart, afterRestart, err)
+			}
 		})
 		t.Run("MoveRetentionAudit", func(t *testing.T) {
 			const name = "move-retention-worker"
