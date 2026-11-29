@@ -142,7 +142,7 @@ def duration_seconds(value):
 
 def rfc3339(value):
     if not isinstance(value, str) or not re.fullmatch(
-            r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})', value):
+            r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)', value):
         raise BridgeError('Expected an RFC3339 timestamp')
     try:
         return datetime.fromisoformat(value.replace('Z', '+00:00'))
@@ -220,6 +220,24 @@ def watch_request(args):
             'after_seconds': duration_seconds(args.after), 'note': args.note}
 
 
+def expect_request(args):
+    request = {'agent': agent_name(args.agent, registration=True)}
+    if args.clear:
+        if args.until is not None:
+            raise BridgeError('--until requires --reason')
+        return dict(request, clear=True)
+    if not args.reason.strip() or len(args.reason.encode('utf-8')) > 512:
+        raise BridgeError('--reason must contain text and fit within 512 UTF-8 bytes')
+    if contains_findings(args.reason):
+        raise BridgeError('Possible secrets detected; redact the expectation reason')
+    request['reason'] = args.reason
+    if args.until is not None:
+        if rfc3339(args.until) <= datetime.now(timezone.utc):
+            raise BridgeError('--until must be in the future')
+        request['until'] = args.until
+    return request
+
+
 def call(path, source, operation, *, validate_settings=None):
     settings = config(path)
     agent = agent_name(source or os.environ.get('CSL_AGENT'), registration=True)
@@ -242,7 +260,8 @@ def call(path, source, operation, *, validate_settings=None):
 
 
 def command(args):
-    watch = watch_request(args) if args.hub_action == 'watch' else None
+    builders = {'watch': watch_request, 'expect': expect_request}
+    request_body = builders[args.hub_action](args) if args.hub_action in builders else None
 
     async def operation(client):
         if args.hub_action == 'check':
@@ -258,8 +277,8 @@ def command(args):
         if args.hub_action == 'pairs':
             result = await client.request('ctl.pairs', {'action': 'list', 'pending': args.pending})
             return {'pending': result['pending']} if args.pending else result
-        if watch is not None:
-            return await client.request('ctl.watch', watch)
+        if request_body is not None:
+            return await client.request('ctl.' + args.hub_action, request_body)
         if args.hub_action == 'put':
             with args.path.open('rb') as stream:
                 return await put(client, stream, args.path.name, args.to)
@@ -277,6 +296,23 @@ def command(args):
     from csl_agents import nats_source
 
     source = nats_source(args.source, args.nats_config)
+    if args.hub_action == 'complete':
+        from csl_nats_turns import complete
+
+        options = {}
+        if args.partner:
+            options['with'] = agent_name(args.partner, registration=True)
+        if args.task:
+            if contains_findings(args.task):
+                raise BridgeError('Possible secrets detected; redact the completion task')
+            options['task'] = args.task
+        result = complete(config(args.nats_config), source, options)
+        print(encode(result))
+        if result['state'] == 'pending':
+            raise BridgeError('Completion queued locally; waiting for control acknowledgment')
+        if result['state'] == 'failed':
+            raise BridgeError('Control rejected completion (' + result['reason'] + ')')
+        return
     result = call(args.nats_config, source, operation)
     if args.hub_action == 'latest':
         partner = agent_name(args.name, registration=True) if args.name else None

@@ -21,6 +21,7 @@ import uuid
 
 from csl_bridge_rpc import RuntimeRejected, RuntimeUnavailable
 from csl_bridge_store import BridgeError, Store, contains_findings, encode, frame_message, identifier
+import csl_nats_turns
 from csl_version import build_version
 
 ENROLLMENT_TEST_BODY = 'CSL onboarding delivery test.'
@@ -208,6 +209,7 @@ class ClaudeInbox:
         self.route = (tenant, agent, session)
         with store.transaction() as db:
             self.require_session(db)
+            csl_nats_turns.prepare(db)
             db.execute('''CREATE TABLE IF NOT EXISTS nats_claude_inbox (
                 seq INTEGER PRIMARY KEY, tenant TEXT NOT NULL, agent TEXT NOT NULL, session TEXT NOT NULL,
                 id TEXT NOT NULL, fingerprint TEXT NOT NULL, body TEXT NOT NULL,
@@ -336,6 +338,7 @@ class ClaudeInbox:
                 self.require_session(db)
                 db.execute('''UPDATE nats_claude_turns SET running=1
                     WHERE tenant=? AND agent=? AND session=?''', self.route)
+                csl_nats_turns.record(db, self.route, 'running')
         with self.store.transaction() as db:
             self.require_session(db)
             rows = db.execute('''SELECT seq,body FROM nats_claude_inbox
@@ -376,8 +379,10 @@ class ClaudeInbox:
                         WHERE tenant=? AND agent=? AND session=? AND surfaced=0 AND woke!=0))''',
                            (*self.route, session_reopened, *self.route))
             if session_reopened or (event == 'Stop' and output is None):
-                db.execute('''UPDATE nats_claude_turns SET running=0
-                    WHERE tenant=? AND agent=? AND session=?''', self.route)
+                transitioned = db.execute('''UPDATE nats_claude_turns SET running=0
+                    WHERE tenant=? AND agent=? AND session=? AND running=1''', self.route).rowcount
+                if event == 'Stop' and transitioned:
+                    csl_nats_turns.record(db, self.route, 'idle')
             return output is not None
 
 
@@ -425,7 +430,8 @@ class Client:
             try:
                 client = await cls.connect(settings, agent, server=server)
                 # Hello runs through the same control queue as other requests.
-                await client.request('ctl.hello', {'client_version': build_version()})
+                hello = await client.request('ctl.hello', {'client_version': build_version()})
+                client.ordered_complete = isinstance(hello, dict) and hello.get('ordered_complete') is True
                 return client
             except (Error, OSError):
                 if client:
@@ -902,6 +908,10 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
     errors = (Error, OSError, ValueError, RuntimeRejected, RuntimeUnavailable, sqlite3.Error)
     wake_errors = errors + (KeyError, TypeError)
     ledger = Ledger(connector.store, settings['tenant'], agent, thread)
+    turn_store = claude.store if claude else connector.store
+    turn_route = (settings['tenant'], agent, thread)
+    with turn_store.transaction() as db:
+        csl_nats_turns.prepare(db)
     delivery = claude.stage if claude else partial(deliver_codex, connector, thread)
     deliver = partial(delivery, config_path=config_path)
     woken_ids = claude.woken_ids if claude else partial(codex_woken_ids, connector.store, thread)
@@ -934,6 +944,10 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
                 if time.monotonic() >= next_recovery:
                     await recover_acks(client, ledger, errors)
                     await replay_outbox(client, ledger, errors)
+                    try:
+                        await csl_nats_turns.report(client, turn_store, turn_route)
+                    except errors as error:
+                        LOG.debug('NATS turn report for %s deferred (%s)', agent, type(error).__name__)
                     next_recovery = time.monotonic() + 15
                 fetch_size = batch_size
                 if pending:

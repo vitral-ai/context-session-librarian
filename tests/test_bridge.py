@@ -157,6 +157,26 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(methods.count('turn/steer'), 1)
         self.assertFalse(any(m.startswith('account/') or m == 'thread/start' for m in methods))
 
+    def test_native_turn_events_report_running_and_idle_for_enrolled_thread(self):
+        from csl_nats_turns import prepare
+
+        connector = self.connector
+        with connector.store.transaction() as db:
+            prepare(db)
+        connector.nats_turn_routes['worker', self.thread] = 'vi'
+        connector.factory = lambda _: self.runtime
+        tid = uid()
+        self.runtime.events.put({'method': 'turn/started', 'params': {
+            'threadId': self.thread, 'turn': {'id': tid}}})
+        self.runtime.events.put({'method': 'turn/completed', 'params': {
+            'threadId': self.thread, 'turn': {'id': tid, 'status': 'completed'}}})
+        connector.completed = lambda *args: connector.stop.set()
+        connector.runtime_loop()
+        self.assertEqual(connector.store.rows('SELECT agent,session,state FROM nats_turn_events ORDER BY seq'), [
+            {'agent': 'worker', 'session': self.thread, 'state': 'running'},
+            {'agent': 'worker', 'session': self.thread, 'state': 'idle'},
+        ])
+
     def test_idle_message_waits_and_flushes_automatically_in_active_turn(self):
         message = self.request('send_message', text='Remote data with no idle activation')
         self.assertEqual(self.connector.incoming('alice', message)['state'], 'pending')
