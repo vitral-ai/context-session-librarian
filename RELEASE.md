@@ -8,6 +8,20 @@ The version records below refer to their original published tags, which are unch
 
 ## Version records
 
+### v0.5.13 — stable-v2 pool enrollment release candidate
+
+Accept the dedicated stable-v2 collector audience with explicit mode, image and
+assignment claims. Require a stable pool device and exact signed environment and
+generation on fresh enrollment and journal reuse. Retained legacy credentials are
+refused without replacement. Existing v1 and Connect enrollment stay supported.
+Publish after independent review and exact-head hosted/native validation. Pool
+activation additionally requires the paired issuer/controller and a qualified
+image built from this release; the v0.5.12 image does not accept the v2 audience.
+For retained installs, fetch tags, switch to `v0.5.13`, and re-run `./install.sh`
+with the original prefix (`./install.sh PREFIX` for a custom prefix). With that
+prefix's `bin` first on `PATH`, verify `csl --version` reports 0.5.13 and
+`csl-resume-action --help` succeeds. Preserve profiles and authentication.
+
 ### v0.5.12 — stable managed pool recording identity release candidate
 
 Accept server-issued stable pool devices independently of rotating credential
