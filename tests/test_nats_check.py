@@ -60,6 +60,7 @@ class CheckTests(unittest.IsolatedAsyncioTestCase):
                                        data=json.dumps(self.envelope).encode(), ack_sync=AsyncMock())
         self.client = SimpleNamespace(root='csl.vi', agent='worker', consumer='agent-worker',
                                       receipt=AsyncMock(), request=AsyncMock(), broker='east',
+                                      consumer_created='fixture-consumer',
                                       connection=SimpleNamespace(request=AsyncMock()))
         self.deliver = Mock(side_effect=AssertionError('No native delivery for checks'))
         directory = TemporaryDirectory()
@@ -97,7 +98,7 @@ class CheckTests(unittest.IsolatedAsyncioTestCase):
             await receive_one(self.client, self.ledger, self.message, self.deliver, check_probe=probe)
         self.client.receipt.assert_awaited_once_with(self.message_id, 'delivered')
         self.client.request.assert_not_awaited()
-        self.assertEqual(self.ledger.pending('east')[0]['ack_state'], 'ack_intent')
+        self.assertEqual(self.ledger.pending('east', self.client.consumer_created)[0]['ack_state'], 'ack_intent')
         self.client.broker = 'east-restarted'
         await recover_acks(self.client, self.ledger, (TimeoutError,))
         self.client.connection.request.assert_not_awaited()

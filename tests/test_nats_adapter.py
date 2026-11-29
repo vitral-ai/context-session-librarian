@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 from threading import Event, RLock
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import ANY, AsyncMock, Mock, patch
 import uuid
 
 from csl_agents import deliver as deliver_hub
@@ -41,6 +41,7 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.ledger = Ledger(self.store, 'vi', 'alice', self.thread)
         self.connection = SimpleNamespace(request=AsyncMock())
         self.client = Client(self.connection, 'vi', 'alice', broker='primary')
+        self.client.consumer_created = 'fixture-consumer'
         self.calls = []
 
         async def receipt(message_id, state):
@@ -89,7 +90,7 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.client.consumer_created = 'fixture-consumer'
         self.connection.publish = AsyncMock()
         pending.bind(self.client)
-        self.client.request = AsyncMock(return_value={'expired': []})
+        self.client.request = AsyncMock(return_value={'expired': [], 'busy': []})
         probe = Mock(return_value='agent_not_loaded')
         stop = Event()
         self.assertFalse(await receive_one(self.client, self.ledger, self.message, self.deliver,
@@ -150,14 +151,64 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         expired, live = (dict(original, id=value, body=value) for value in (expired_id, live_id))
         digest = dict(original, kind='digest', body='', items=[expired, live], **{'from': 'csl-control'})
         self.message.data = encode(digest).encode()
-        self.client.request = AsyncMock(return_value={'expired': [expired_id]})
+        self.client.request = AsyncMock(return_value={'expired': [expired_id], 'busy': []})
         self.client.receipt = AsyncMock()
         self.assertTrue(await receive_one(self.client, self.ledger, self.message, self.deliver,
                                           check_expiry=True, woken_ids=lambda _: [expired_id, live_id, self.id]))
-        self.client.request.assert_awaited_once_with('ctl.delivery_status', {'ids': [expired_id, live_id]}, timeout=2)
+        self.client.request.assert_awaited_once_with('ctl.delivery_status', {
+            'ids': [expired_id, live_id], 'action': 'admit', 'handoff': ANY,
+        }, timeout=2)
         self.deliver.assert_called_once_with(dict(digest, items=[live]), delivery_fingerprint(digest))
         self.assertEqual(self.ledger.receipt_ids(self.id), [live_id, self.id])
         self.assertTrue(all(call.args[0] != expired_id for call in self.client.receipt.await_args_list))
+
+    async def test_codex_saved_native_receipt_wins_over_expiry_before_ledger_commit(self):
+        envelope = json.loads(self.message.data)
+        message_id = self.id
+        native, _ = self.dual_transport()
+        self.id = message_id
+        self.message.data = encode(envelope).encode()
+        deliver = partial(deliver_codex, native, self.thread, config_path=self.config_path)
+        fingerprint = delivery_fingerprint(envelope)
+        self.ledger.handoff(message_id, fingerprint, [message_id])
+        self.assertEqual(deliver(envelope, fingerprint), self.turn)
+        self.assertEqual(self.rows(), [])
+        self.client.request = AsyncMock(return_value={'expired': [message_id], 'busy': []})
+        self.assertTrue(await receive_one(self.client, self.ledger, self.message, deliver,
+                                          check_expiry=True, native_ready=False,
+                                          recover=partial(deliver, recover_only=True)))
+        self.client.request.assert_not_awaited()
+        native.invoke.assert_called_once()
+        self.assertEqual(self.calls, ['delivered', 'broker ACK', 'acked'])
+        self.assertIsNone(self.ledger.handoff(message_id, fingerprint))
+
+    async def test_admission_reuses_token_through_lost_replies_and_rotates_after_release(self):
+        self.client.request = AsyncMock(side_effect=[
+            OSError('lost admission'), {'expired': [], 'busy': []}, OSError('lost release'),
+            {'expired': [], 'busy': []}, {'expired': [], 'busy': []},
+        ])
+        self.deliver.side_effect = [None, self.turn]
+        original = self.ledger
+        run = partial(receive_one, self.client, original, self.message, self.deliver,
+                      check_expiry=True, uninvoked=lambda _: True, hold=AsyncMock())
+        with self.assertRaises(OSError):
+            await run()
+        self.deliver.assert_not_called()
+        with self.assertRaises(OSError):
+            await run()
+        with self.subTest('resume from durable release intent'):
+            reopened = Store(self.home)
+            self.addCleanup(reopened.close)
+            self.assertFalse(await receive_one(
+                self.client, Ledger(reopened, 'vi', 'alice', self.thread), self.message, self.deliver,
+                check_expiry=True, uninvoked=lambda _: True, hold=AsyncMock(),
+            ))
+        self.assertTrue(await run())
+        bodies = [args.args[1] for args in self.client.request.await_args_list]
+        self.assertEqual([body['action'] for body in bodies],
+                         ['admit', 'admit', 'release', 'release', 'admit'])
+        self.assertEqual(len({body['handoff'] for body in bodies[:4]}), 1)
+        self.assertNotEqual(bodies[0]['handoff'], bodies[-1]['handoff'])
 
     async def test_claude_ignores_expired_digest_member_and_recovers_staged_member(self):
         with self.store.transaction() as db:
@@ -174,11 +225,13 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
                                         **{'from': 'csl-control'})).encode()
         self.message.in_progress = AsyncMock()
         self.client.receipt = AsyncMock()
-        self.client.request = AsyncMock(return_value={'expired': [expired_id]})
+        self.client.request = AsyncMock(return_value={'expired': [expired_id], 'busy': []})
         self.assertFalse(await receive_one(self.client, self.ledger, self.message, deliver,
                                            check_expiry=True, unstaged=inbox.unstaged_ids,
                                            staged=True, hold=pending.hold))
-        self.client.request.assert_awaited_once_with('ctl.delivery_status', {'ids': [expired_id]}, timeout=2)
+        self.client.request.assert_awaited_once_with('ctl.delivery_status', {
+            'ids': [expired_id], 'action': 'admit', 'handoff': ANY,
+        }, timeout=2)
         output = Mock()
         inbox.surface(str, output, 10)
         self.assertIn('still staged', output.call_args.args[0])
@@ -462,6 +515,19 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.connection.request.assert_awaited_once_with(self.message.reply, b'+ACK', timeout=1)
         self.assertEqual(self.rows()[0]['ack_state'], 'acked')
         self.deliver.assert_called_once()
+
+    async def test_raw_ack_waits_for_fresh_delivery_after_consumer_recreation(self):
+        self.message.ack_sync.side_effect = TimeoutError
+        with self.assertRaises(TimeoutError):
+            await receive_one(self.client, self.ledger, self.message, self.deliver)
+        self.client.consumer_created = 'recreated-consumer'
+        await recover_acks(self.client, self.ledger, (TimeoutError,))
+        self.connection.request.assert_not_awaited()
+        self.message.reply = '$JS.ACK.CSL_MSG.agent-alice.1.42.1.1235.0'
+        self.message.ack_sync.side_effect = None
+        await receive_one(self.client, self.ledger, self.message, self.deliver)
+        self.deliver.assert_called_once()
+        self.assertEqual(self.rows()[0]['ack_state'], 'acked')
 
     async def test_enrollment_proof_gates_broker_ack_and_retries_without_second_handoff(self):
         envelope = dict(json.loads(self.message.data), kind='system', body='CSL onboarding delivery test.')
@@ -1435,7 +1501,10 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
             request.assert_not_awaited()
             js.pull_subscribe_bind.assert_awaited_once()
 
-            js.consumer_info.side_effect = NotFoundError(code=404, err_code=10014, description='consumer not found')
+            js.consumer_info.side_effect = [
+                NotFoundError(code=404, err_code=10014, description='consumer not found'),
+                SimpleNamespace(created='new-consumer'),
+            ]
 
             async def bind(**kwargs):
                 request.assert_awaited_once_with('ctl.ensure_consumer', {})
@@ -1445,6 +1514,7 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
 
             js.pull_subscribe_bind.side_effect = bind
             self.assertEqual(await self.client.pull(), 'bound')
+            self.assertEqual(self.client.consumer_created, 'new-consumer')
             js.consumer_info.assert_awaited_with('CSL_MSG', 'agent-alice')
 
     def test_byte_limit(self):
