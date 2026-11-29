@@ -122,6 +122,7 @@ class Connector:
         self.locks = {agent: threading.RLock() for agent in self.agents}
         self.waiters = {agent: 0 for agent in self.agents}
         self.turns, self.answers = {}, {}
+        self.nats_turn_routes = {}
         self.threads = []
         self.server = None
         self.light_lock = threading.Lock()
@@ -155,8 +156,6 @@ class Connector:
         return thread
 
     def start(self):
-        if not self.client_only:
-            self.spawn(self.runtime_loop)
         from csl_agents import config, hub_config_path, loop
         if (hub_path := hub_config_path()) and hub_path.exists():
             settings = config(hub_path)
@@ -168,6 +167,8 @@ class Connector:
         if nats_config:
             from csl_nats import start as start_nats
             start_nats(self, nats_config)
+        if not self.client_only:
+            self.spawn(self.runtime_loop)
         for peer in list(self.peers):
             ops = self.peers[peer].get('allow_ops', [])
             mail_only = 'mail' in ops and 'watch' not in ops
@@ -270,6 +271,17 @@ class Connector:
                 self.changed.notify_all()
         return added
 
+    def record_nats_turn(self, agent, thread, state):
+        tenant = self.nats_turn_routes.get((agent, thread))
+        if tenant is None:
+            return
+        from csl_nats_turns import record
+        try:
+            with self.store.transaction() as db:
+                record(db, (tenant, agent, thread), state)
+        except (sqlite3.Error, OSError):
+            logging.getLogger(__name__).warning('NATS turn event unavailable for %s', agent)
+
     def runtime_loop(self):
         from csl_bridge_event_state import EventConflict
         while not self.stop.is_set():
@@ -307,14 +319,18 @@ class Connector:
                             continue
                         if method == 'turn/started':
                             self.turns[thread] = params['turn']['id']
+                            self.record_nats_turn(agent, thread, 'running')
                             self.flush(agent)
                         elif method == 'item/completed' and params.get('item', {}).get('type') == 'agentMessage':
                             item = params['item']
                             self.answers[(thread, params['turnId'])] = item.get('text', '')[:12000]
                         elif method == 'turn/completed':
                             tid = params['turn']['id']
-                            if self.turns.get(thread) == tid:
+                            active = self.turns.get(thread)
+                            if active == tid:
                                 self.turns.pop(thread, None)
+                            if active is None or active == tid:
+                                self.record_nats_turn(agent, thread, 'idle')
                             self.completed(agent, tid, params['turn']['status'])
             except (BridgeError, EventConflict, RuntimeUnavailable, RuntimeRejected, OSError, KeyError, sqlite3.Error):
                 pass

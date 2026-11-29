@@ -80,17 +80,23 @@ class Receivers:
 
     def start(self, settings, name, endpoint):
         stop, ready = Event(), Event()
+        if endpoint.get('cli') != 'claude':
+            from csl_nats_turns import prepare
+            with self.connector.store.transaction() as db:
+                prepare(db)
+            self.connector.nats_turn_routes[name, endpoint['session']] = settings['tenant']
         thread = self.connector.spawn(run_receiver, self.connector, settings, name, endpoint, self.path, stop, ready)
-        self.running[name] = stop, thread
+        self.running[name] = stop, thread, endpoint['session']
         return ready
 
     def stop(self, name):
         if name in self.running:
-            stop, thread = self.running[name]
+            stop, thread, session = self.running[name]
             stop.set()
             thread.join(timeout=2.5)
             if thread.is_alive():
                 raise BridgeError('Receiver is still stopping; retry enrollment')
+            self.connector.nats_turn_routes.pop((name, session), None)
             del self.running[name]
 
 

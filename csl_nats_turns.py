@@ -1,0 +1,116 @@
+"""Persist native turn transitions for the existing NATS receiver to report."""
+from datetime import datetime, timedelta, timezone
+import json
+import time
+import uuid
+
+
+def next_time(previous, observed):
+    return max(observed, datetime.fromisoformat(previous) + timedelta(microseconds=1)) if previous else observed
+
+
+def save_time(db, key, at):
+    db.execute('''INSERT INTO nats_turn_clock(tenant,agent,at) VALUES (?,?,?)
+        ON CONFLICT(tenant,agent) DO UPDATE SET at=excluded.at''', (*key, at))
+
+
+def prepare(db):
+    db.execute('''CREATE TABLE IF NOT EXISTS nats_turn_events (
+        seq INTEGER PRIMARY KEY, tenant TEXT NOT NULL, agent TEXT NOT NULL, session TEXT NOT NULL,
+        id TEXT NOT NULL UNIQUE, state TEXT NOT NULL, at TEXT NOT NULL, options TEXT, failure TEXT)''')
+    columns = {row['name'] for row in db.execute('PRAGMA table_info(nats_turn_events)')}
+    if 'options' not in columns:
+        db.execute('ALTER TABLE nats_turn_events ADD COLUMN options TEXT')
+    if 'failure' not in columns:
+        db.execute('ALTER TABLE nats_turn_events ADD COLUMN failure TEXT')
+    db.execute('''CREATE INDEX IF NOT EXISTS nats_turn_route
+        ON nats_turn_events(tenant, agent, session, seq)''')
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='nats_turn_clock' AND type='table'").fetchone():
+        return
+    db.execute('''CREATE TABLE nats_turn_clock (
+        tenant TEXT NOT NULL, agent TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY (tenant,agent))''')
+    latest = {}
+    for row in db.execute('SELECT seq,tenant,agent,at FROM nats_turn_events ORDER BY seq'):
+        key = (row['tenant'], row['agent'])
+        at = next_time(latest.get(key), datetime.fromisoformat(row['at'])).isoformat()
+        if at != row['at']:
+            db.execute('UPDATE nats_turn_events SET at=? WHERE seq=?', (at, row['seq']))
+        latest[key] = at
+    for key, at in latest.items():
+        save_time(db, key, at)
+
+
+def record(db, route, state, options=None):
+    key = route[:2]
+    row = db.execute('SELECT at FROM nats_turn_clock WHERE tenant=? AND agent=?', key).fetchone()
+    at = next_time(row['at'] if row else None, datetime.now(timezone.utc)).isoformat()
+    event_id = str(uuid.uuid4())
+    db.execute('''INSERT INTO nats_turn_events(tenant,agent,session,id,state,at,options)
+        VALUES (?,?,?,?,?,?,?)''', (*route, event_id, state, at, None if options is None else json.dumps(options)))
+    save_time(db, key, at)
+    return event_id
+
+
+def complete(settings, agent, options):
+    from csl_bridge_store import BridgeError, Store
+
+    if options.get('with') == agent:
+        raise BridgeError('Completion requires a different agent for --with')
+    endpoint = settings['agents'][agent]
+    home = endpoint['mailbox_home'] if endpoint.get('cli') == 'claude' else settings['connector_home']
+    route = (settings['tenant'], agent, endpoint['session'])
+    store = Store(home)
+    try:
+        with store.transaction() as db:
+            binding = db.execute('SELECT thread FROM agents WHERE name=?', (agent,)).fetchone()
+            if not binding or binding['thread'] != route[2]:
+                raise BridgeError('Local completion does not match the enrolled session')
+            prepare(db)
+            event_id = record(db, route, 'complete', options)
+        deadline = time.monotonic() + 20
+        while rows := store.rows('SELECT failure FROM nats_turn_events WHERE id=?', (event_id,)):
+            if failure := rows[0]['failure']:
+                with store.transaction() as db:
+                    db.execute('DELETE FROM nats_turn_events WHERE id=?', (event_id,))
+                return {'id': event_id, 'state': 'failed', 'reason': failure}
+            if time.monotonic() >= deadline:
+                return {'id': event_id, 'state': 'pending'}
+            time.sleep(0.1)
+        return {'id': event_id, 'state': 'complete'}
+    finally:
+        store.close()
+
+
+async def report(client, store, route):
+    from csl_nats import ControlRejected
+    from csl_bridge_store import BridgeError
+
+    events = store.rows('''SELECT id,state,at,options FROM nats_turn_events
+        WHERE tenant=? AND agent=? AND session=? AND failure IS NULL ORDER BY seq LIMIT 8''', route)
+    for event in events:
+        options = event.pop('options')
+        try:
+            if event['state'] == 'complete':
+                if not getattr(client, 'ordered_complete', False):
+                    from csl_version import build_version
+                    hello = await client.request('ctl.hello', {'client_version': build_version()}, timeout=2)
+                    if hello.get('ordered_complete') is not True:
+                        return False
+                    client.ordered_complete = True
+                body = {'id': event['id'], 'at': event['at'], **json.loads(options)}
+                result = await client.request('ctl.complete', body, timeout=2)
+            else:
+                result = await client.request('ctl.turn', event, timeout=2)
+        except ControlRejected as error:
+            if error.code == 'not_found' and str(error) == 'unknown control operation':
+                return False
+            if event['state'] == 'complete' and error.code in ('invalid', 'forbidden', 'not_found') and not error.uncertain:
+                with store.transaction() as db:
+                    db.execute('UPDATE nats_turn_events SET failure=? WHERE id=?', (error.code, event['id']))
+                continue
+            raise
+        if result.get('id') != event['id'] or result.get('state') != event['state']:
+            raise BridgeError('Unexpected NATS turn receipt')
+        with store.transaction() as db:
+            db.execute('DELETE FROM nats_turn_events WHERE id=?', (event['id'],))
+    return True
