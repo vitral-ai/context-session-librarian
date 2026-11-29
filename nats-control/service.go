@@ -33,6 +33,8 @@ type Config struct {
 	ProvisionConn  *nats.Conn
 	RebindMachines []string
 	OwnerDelegate  string
+
+	DisableDeliveryExpiry bool
 }
 
 type Service struct {
@@ -470,6 +472,7 @@ func (s *Service) fleet(ctx context.Context, verb string, body []byte) (any, err
 		agents[i].PendingUrgent = pending[agents[i].Name]
 	}
 	return struct {
-		Agents []agentStatus `json:"agents"`
-	}{agents}, nil
+		Agents                []agentStatus `json:"agents"`
+		DeliveryExpiryEnabled bool          `json:"delivery_expiry_enabled"`
+	}{agents, !s.config.DisableDeliveryExpiry}, nil
 }

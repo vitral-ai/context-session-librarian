@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
@@ -59,6 +60,17 @@ func (s *Service) expireDelivery(ctx context.Context, record messageRecord, stat
 
 func expiredNoticeID(id string) string {
 	return stableID("expired-undelivered." + id)
+}
+
+// Pending system publications can be recovered independently of the expiry scan.
+// Recognize the control's deterministic notice ID, including notices from older builds.
+func isExpiredDeliveryNotice(env Envelope) bool {
+	if env.Kind != "system" {
+		return false
+	}
+	body, ok := strings.CutPrefix(env.Body, "Message ")
+	id, _, found := strings.Cut(body, " to ")
+	return ok && found && messageID.MatchString(id) && env.ID == expiredNoticeID(id)
 }
 
 func (s *Service) noticeExpiredDelivery(ctx context.Context, env Envelope, expiredAt time.Time) error {
@@ -165,18 +177,22 @@ func (s *Service) applyDeliveryHandoff(ctx context.Context, request deliveryStat
 		if handoff != "" && entry.state.Handoff == handoff {
 			continue
 		}
-		session, err := s.deliverySession(ctx, entry.record, sessions)
-		if err != nil {
-			return nil, err
-		}
 		id := entry.record.Envelope.ID
-		if conversationExpired(entry.record, session, now) {
-			entry.state.Handoff = ""
-			if _, err := s.expireDelivery(ctx, entry.record, entry.state, entry.revision, now); err != nil {
+		if !s.config.DisableDeliveryExpiry {
+			session, err := s.deliverySession(ctx, entry.record, sessions)
+			if err != nil {
 				return nil, err
 			}
-			expired = append(expired, id)
-		} else if entry.state.Handoff != handoff {
+			if conversationExpired(entry.record, session, now) {
+				entry.state.Handoff = ""
+				if _, err := s.expireDelivery(ctx, entry.record, entry.state, entry.revision, now); err != nil {
+					return nil, err
+				}
+				expired = append(expired, id)
+				continue
+			}
+		}
+		if entry.state.Handoff != handoff {
 			entry.state.Handoff = handoff
 			ttl := max(time.Second, entry.record.AcceptedAt.Add(messageAge).Sub(now))
 			if _, err := s.writeExpiring(ctx, "msg."+id, entry.state, entry.revision, ttl); err != nil {
