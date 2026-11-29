@@ -65,6 +65,7 @@ func (s *Service) recordMessageProgress(ctx context.Context, entry messageRecord
 		}
 		times[stage] = now
 		state.Times = times
+		state.Handoff = ""
 		ttl := max(time.Second, entry.AcceptedAt.Add(messageAge).Sub(now))
 		if _, err := s.writeExpiring(ctx, key, state, revision, ttl); err != nil {
 			return deliveryReceipt{}, err
@@ -103,13 +104,12 @@ func (s *Service) noticeQueued(ctx context.Context, entries []messageEntry, now 
 		if env.Kind == "system" && entry.record.Sequence != 0 {
 			existing[env.ID] = true
 		}
-		if (env.Kind == "message" || env.Kind == "reply") && entry.record.HeldUntil.IsZero() &&
-			entry.record.Sequence != 0 && !now.Before(entry.record.ReadyAt.Add(delay)) {
+		if pendingConversationMessage(entry.record) {
 			candidates[env.ID] = entry.record
 		}
 	}
 	for id := range candidates {
-		if existing[stableID("queued-notice."+id)] {
+		if existing[expiredNoticeID(id)] {
 			delete(candidates, id)
 		}
 	}
@@ -120,6 +120,7 @@ func (s *Service) noticeQueued(ctx context.Context, entries []messageEntry, now 
 	// retained message under the scheduling lock.
 	enabled := make(map[string]bool)
 	published := make(map[uint64]time.Time)
+	sessions := make(map[string]PairSession)
 	return s.visitSnapshot(ctx, "msg.*", func(entry jetstream.KeyValueEntry) error {
 		id := strings.TrimPrefix(entry.Key(), "msg.")
 		record, found := candidates[id]
@@ -130,7 +131,27 @@ func (s *Service) noticeQueued(ctx context.Context, entries []messageEntry, now 
 		if err := json.Unmarshal(entry.Value(), &state); err != nil {
 			return err
 		}
-		if state.State != "queued" || now.Before(state.At.Add(delay)) {
+		env := record.Envelope
+		if expiredAt := state.Times["expired"]; !expiredAt.IsZero() {
+			return s.noticeExpiredDelivery(ctx, env, expiredAt)
+		}
+		if state.State != "queued" {
+			return nil
+		}
+		if state.Handoff == "" {
+			session, err := s.deliverySession(ctx, record, sessions)
+			if err != nil {
+				return err
+			}
+			if conversationExpired(record, session, now) {
+				expiredAt, err := s.expireDelivery(ctx, record, state, entry.Revision(), now)
+				if err != nil {
+					return err
+				}
+				return s.noticeExpiredDelivery(ctx, env, expiredAt)
+			}
+		}
+		if existing[stableID("queued-notice."+id)] || now.Before(record.ReadyAt.Add(delay)) || now.Before(state.At.Add(delay)) {
 			return nil
 		}
 		// Grouped items share the digest sequence. Its broker timestamp
@@ -149,7 +170,6 @@ func (s *Service) noticeQueued(ctx context.Context, entries []messageEntry, now 
 		if at.IsZero() || now.Before(at.Add(delay)) {
 			return nil
 		}
-		env := record.Envelope
 		for _, agent := range []string{env.From, env.To} {
 			active, checked := enabled[agent]
 			if !checked {

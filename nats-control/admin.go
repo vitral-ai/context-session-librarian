@@ -223,7 +223,7 @@ func (s *Service) agentConsumerConfig(name string) jetstream.ConsumerConfig {
 	return jetstream.ConsumerConfig{
 		Durable: "agent-" + name, FilterSubject: s.subject("agent." + name + ".inbox"),
 		DeliverPolicy: jetstream.DeliverAllPolicy, AckPolicy: jetstream.AckExplicitPolicy,
-		AckWait: 5 * time.Minute, MaxDeliver: 20,
+		AckWait: 5 * time.Minute, MaxDeliver: -1,
 	}
 }
 

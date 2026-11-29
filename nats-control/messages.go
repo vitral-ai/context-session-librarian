@@ -69,9 +69,10 @@ type messageRecord struct {
 }
 
 type messageState struct {
-	State string               `json:"state"`
-	At    time.Time            `json:"at"`
-	Times map[string]time.Time `json:"times,omitempty"`
+	State   string               `json:"state"`
+	At      time.Time            `json:"at"`
+	Times   map[string]time.Time `json:"times,omitempty"`
+	Handoff string               `json:"handoff,omitempty"`
 }
 
 type sendResult struct {
@@ -436,7 +437,7 @@ func (s *Service) publish(ctx context.Context, envelope Envelope) (uint64, error
 }
 
 func (s *Service) publishRecord(ctx context.Context, record messageRecord, revision uint64) error {
-	if (record.Envelope.Kind == "digest" || !record.HeldUntil.IsZero() || record.TeamWait ||
+	if (record.Envelope.Kind == "digest" || record.Envelope.Kind == "system" || !record.HeldUntil.IsZero() || record.TeamWait ||
 		!record.TeamSlot.IsZero() || record.OnboardKey != "") && record.PublishFrom == 0 {
 		info, err := s.stream.Info(ctx)
 		if err != nil {
