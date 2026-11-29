@@ -156,6 +156,11 @@ class MachineTests(unittest.TestCase):
         self.assertFalse(drained(ledger, claude))
         ledger.mark(digest, 'acked', 'fixture')
         self.assertTrue(drained(ledger, claude))
+        with self.store.transaction() as db:
+            db.execute('''INSERT INTO nats_claude_inbox
+                (tenant,agent,session,id,fingerprint,body) VALUES (?,?,?,?,?,'')''',
+                       (*claude.route, str(uuid.uuid4()), 'retired fixture'))
+        self.assertTrue(drained(ledger, claude))
 
     def test_second_name_for_codex_thread_is_rejected_before_mutation(self):
         with self.store.transaction() as db:
