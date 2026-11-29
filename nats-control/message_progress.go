@@ -56,6 +56,14 @@ func (s *Service) recordMessageProgress(ctx context.Context, entry messageRecord
 		return deliveryReceipt{}, err
 	}
 	times := state.timestamps(entry.AcceptedAt)
+	if entry.CheckCaller != "" {
+		if stage == "woken" {
+			return deliveryReceipt{}, invalid("delivery checks do not wake an agent")
+		}
+		if stage == "acked" && times["delivered"].IsZero() {
+			return deliveryReceipt{}, invalid("check must be delivered before acknowledgement")
+		}
+	}
 	if progressRank(state.State) > 0 && times[stage].IsZero() {
 		if progressRank(stage) > progressRank(state.State) {
 			if !now.After(state.At) {
