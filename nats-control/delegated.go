@@ -17,7 +17,7 @@ func (s *Service) handleDelegated(msg *nats.Msg) {
 		!strings.HasPrefix(msg.Reply, "_INBOX.csl."+s.config.Tenant+".delegated."+caller+".") {
 		return
 	}
-	var header struct{ Action string }
+	var header struct{ Action, Name string }
 	if err := json.Unmarshal(msg.Data, &header); err != nil {
 		s.respond(msg, "delegated", nil, invalid("invalid delegated request"))
 		return
@@ -34,28 +34,31 @@ func (s *Service) handleDelegated(msg *nats.Msg) {
 	err := s.delegatedAuthority(ctx, caller)
 	if err != nil {
 		s.mu.Unlock()
-		s.auditDelegated(actor, header.Action, false)
+		s.auditDelegated(actor, header.Action, header.Name, "", false)
 		s.respond(msg, header.Action, nil, err)
 		return
 	}
 	var response any
 	var ok bool
+	var step string
 	if async {
 		s.mu.Unlock()
 		var result enrollmentResult
-		result, err = s.enrollment(ctx, msg.Data)
+		result, err = s.enrollmentAs(ctx, msg.Data, actor)
+		step = result.Step
 		response, ok = result, err == nil && (result.State == "onboarded" || result.State == "offboarded")
 	} else {
 		response, err = s.delegatedOperation(ctx, actor, header.Action, msg.Data)
 		s.mu.Unlock()
 		ok = err == nil
 	}
-	s.auditDelegated(actor, header.Action, ok)
+	s.auditDelegated(actor, header.Action, header.Name, step, ok)
 	s.respond(msg, header.Action, response, err)
 }
 
-func (s *Service) auditDelegated(actor, action string, success bool) {
-	s.config.Logger.Info("control delegated action", "tenant", s.config.Tenant, "actor", actor, "action", action, "success", success)
+func (s *Service) auditDelegated(actor, action, agent, step string, success bool) {
+	s.config.Logger.Info("control delegated action", "tenant", s.config.Tenant, "actor", actor,
+		"action", action, "agent", agent, "step", step, "success", success)
 }
 
 func (s *Service) delegatedAuthority(ctx context.Context, caller string) error {

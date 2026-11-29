@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"os"
 	"os/exec"
@@ -65,7 +66,14 @@ func TestOperatorMode(t *testing.T) {
 			return nats.Connect(url, nats.UserCredentials(path))
 		},
 	}
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	auditFile, err := os.OpenFile(auditPath, os.O_CREATE|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer auditFile.Close()
 	service, err := Open(ctx, control, Config{
+		Logger:        slog.New(slog.NewJSONHandler(auditFile, nil)),
 		CreateTenant:  provisioner.Create,
 		OwnerDelegate: "comms-orchestrator",
 		Tenant:        "vi", Account: public, Signer: account, Domains: []string{"fixture"},
@@ -1518,6 +1526,49 @@ func TestOperatorMode(t *testing.T) {
 				t.Fatal("broker did not enforce the delegated subject boundary")
 			}
 		}
+		service.mu.Lock()
+		service.config.ProvisionConn = control
+		service.config.VerifyPairs = func(context.Context, []PairReadback) error { return nil }
+		service.mu.Unlock()
+		const worker = "delegate-audit-worker"
+		const pairPeer = "delegated-worker-a"
+		raw := check(map[string]any{
+			"action": "onboard", "name": worker, "cli": "codex", "machine": "fixture-unavailable",
+			"thread": randomID(), "coordinator": "comms-orchestrator", "pairs": []string{pairPeer},
+		}, "")
+		var partial enrollmentResult
+		if err := json.Unmarshal(raw, &partial); err != nil || partial.State != "failed" || partial.Step != "install_mapping" {
+			t.Fatalf("expected a partially committed enrollment: %s", raw)
+		}
+		allowed, _, err := readState[bool](ctx, service.state, "pair."+worker+"."+pairPeer)
+		if err != nil || !allowed {
+			t.Fatalf("partial enrollment did not commit its pair: %v", err)
+		}
+		logged, err := os.ReadFile(auditPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var pairAudit, partialAudit bool
+		for _, line := range bytes.Split(bytes.TrimSpace(logged), []byte{'\n'}) {
+			var row map[string]any
+			if err := json.Unmarshal(line, &row); err != nil {
+				t.Fatal(err)
+			}
+			if row["msg"] == "control pair decision" && row["a"] == worker && row["b"] == pairPeer {
+				if row["actor"] != "comms-orchestrator for owner" || row["success"] != true {
+					t.Fatalf("committed pair was misattributed: %s", line)
+				}
+				pairAudit = true
+			}
+			if row["msg"] == "control delegated action" && row["action"] == "onboard" && row["agent"] == worker &&
+				row["step"] == "install_mapping" && row["actor"] == "comms-orchestrator for owner" && row["success"] == false {
+				partialAudit = true
+			}
+		}
+		if !pairAudit || !partialAudit {
+			t.Fatalf("missing pair outcome or partial enrollment audit: pair=%t partial=%t", pairAudit, partialAudit)
+		}
+
 		assertBrokerDenies(ordinary, subject)
 		assertBrokerDenies(delegate, "csl.vi.ctl.admin.owner")
 		admin(map[string]any{"action": "settings", "name": "comms-orchestrator", "role": "worker"})
