@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.13
+
+- Accept managed pool collector stable-v2 assertions with explicit stable mode,
+  canonical image identity and distinct assignment and request IDs.
+- Require stable device identity and exact signed environment/generation on
+  enrollment and retained journal reuse; refuse legacy credentials without replacement.
+- Pool activation requires the paired issuer, controller and qualified v2 image.
+
 ## 0.5.12
 
 Accept the stable Registry device returned by managed pool enrollment while
