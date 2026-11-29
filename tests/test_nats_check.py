@@ -97,7 +97,7 @@ class CheckTests(unittest.IsolatedAsyncioTestCase):
         self.client.receipt.side_effect = lambda _id, state: steps.append(state)
         self.message.ack_sync.side_effect = lambda **_: steps.append('jetstream')
         self.client.request.side_effect = lambda verb, body: steps.append(verb) or body
-        with patch('csl_nats_hierarchy.instruction_paths', return_value=(self.home / 'missing.md',)):
+        with patch('csl_nats_hierarchy.instruction_path', return_value=self.home / 'missing.md'):
             await receive_one(self.client, self.ledger, self.message, self.deliver,
                               check_probe=lambda: readiness(None, 'worker', {'session': self.thread}))
         self.assertEqual(steps, ['delivered', 'jetstream', 'acked', 'ctl.check_result'])
@@ -181,6 +181,8 @@ class CheckTests(unittest.IsolatedAsyncioTestCase):
                 'cli': 'claude', 'session': thread, 'claude_config': '/fixture',
             }))
             endpoint.assert_called_once_with('/fixture', thread)
+        from csl_nats_hierarchy import instruction_path
+        self.assertEqual(files.call_args.args, (instruction_path(),))
 
     async def test_machine_check_reports_each_scoped_member_and_exact_times(self):
         requests = []

@@ -327,9 +327,8 @@ role, and machine assignments. Connectors fetch the published revision for
 coordinators over CSL is authorized within that coordinator's delegation;
 anything else goes to the owner.
 
-Connector startup and machine onboarding add the hierarchy reference to the
-global Codex and Claude instructions and to any configured Claude profile.
-Existing instructions stay in place. For a project with its own agent
-instructions, add the same reference to the project file. `csl agents check`
-reports `hierarchy_instructions_missing` when a reachable adapter cannot find the
-reference in its required instruction files.
+Connector startup and machine onboarding add the hierarchy reference to
+`~/.codex/AGENTS.md` and preserve the existing text. For a project with its own
+agent instructions, add the same reference to the project file.
+`csl agents check` reports `hierarchy_instructions_missing` when a reachable
+adapter cannot find the reference in `~/.codex/AGENTS.md`.

@@ -434,11 +434,10 @@ class Machine:
         raw = read_private(self.receivers.path)
         enabled = action == 'onboard'
         if enabled:
-            from csl_nats_hierarchy import install_instructions, instruction_paths
+            from csl_nats_hierarchy import install_instructions
 
             self.step = 'hierarchy_instructions'
-            for path in instruction_paths(endpoint.get('claude_config')):
-                install_instructions(path)
+            install_instructions()
         self.step = 'local_binding'
         if endpoint:
             self.set_binding(endpoint, raw['tenant'], name, enabled)
