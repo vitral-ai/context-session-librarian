@@ -50,7 +50,8 @@ def export_source(bridge_home, packages, launcher, agent, provider, session, ope
             raise BridgeError('Source bundle has no move record to reconcile')
         source = source_process(provider, session, claude_config=claude_config)
         state = {'binding': binding, 'stamp': list(source_stamp(provider, session)),
-                 'source_process': asdict(source) if source else None}
+                 'source_process': asdict(source) if source else None,
+                 'claude_config': str(claude_config) if claude_config else None}
         write_private(manifest, encode(state))
     else:
         if state['binding'] != binding:
@@ -93,10 +94,10 @@ def verify_source(packages, operation, agent, provider, session):
         raise BridgeError('Move source history changed after the snapshot')
 
 
-def finish_source(packages, operation, agent, provider, session, *, claude_config=None):
+def finish_source(packages, operation, agent, provider, session):
     bundle = package_path(packages, 'outgoing', operation)
     state = read_private(bundle.with_suffix('.source.json'))
     if state['binding'] != {'agent': agent, 'provider': provider, 'session': session}:
         raise BridgeError('Move source operation is already bound to different inputs')
     source = SourceProcess(**state['source_process']) if state['source_process'] else None
-    return stop_source(provider, session, source, claude_config=claude_config)
+    return stop_source(provider, session, source, claude_config=state['claude_config'])

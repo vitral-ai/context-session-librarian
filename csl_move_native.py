@@ -25,7 +25,10 @@ def codex_resumes(pid, session):
 def source_process(provider, session, *, claude_config=None):
     session = identifier(session)
     if provider == 'claude':
-        pid, start = wake_incarnation(session, claude_config).split(':', 1)
+        current = wake_incarnation(session, claude_config, missing_ok=True)
+        if current is None:
+            return None
+        pid, start = current.split(':', 1)
         return SourceProcess(int(pid), start)
     if provider != 'codex':
         raise BridgeError('Unsupported native move provider')
@@ -52,7 +55,7 @@ def stop_source(provider, session, source, *, claude_config=None):
     session = identifier(session)
     if provider not in ('claude', 'codex'):
         raise BridgeError('Unsupported native move provider')
-    if source is None and provider == 'codex':
+    if source is None:
         return None
     if not isinstance(source, SourceProcess) or source.pid <= 0 or not source.start.isdecimal():
         raise BridgeError('Invalid captured source identity')

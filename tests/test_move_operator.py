@@ -1,0 +1,75 @@
+from contextlib import redirect_stderr, redirect_stdout
+from importlib.util import find_spec
+from io import StringIO
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from csl_move_operator import execute
+
+
+OPERATION = '1ecb0e3c-3b14-4cc8-97ef-bf6b6bfa0bbf'
+SOURCE = 'efc917ed-b52f-4fab-aa2e-4c5a50d1219f'
+TARGET = '65763018-9fda-4c41-a27e-841a64bde823'
+
+
+@unittest.skipUnless(find_spec('nats'), 'nats-py is required for the direct operator')
+class MoveOperatorTests(unittest.TestCase):
+    def test_laptop_to_threadripper_retry_keeps_source_paused_until_exact_receipt(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings = root / 'operator.json'
+            settings.touch(mode=0o600)
+            settings.write_text(json.dumps({'local_root': directory, 'ssh_alias': 'threadripper',
+                                            'remote_helper': '/configured/csl_move_package.py'}))
+            args = SimpleNamespace(nats_config='nats.json', owner_creds='owner.creds', delegate_creds=None,
+                                   id=OPERATION, name='worker', to='threadripper', move_config=settings,
+                                   now_if_idle=True)
+            calls = []
+            bodies = []
+
+            def local(path, operation, request):
+                self.assertEqual((path, operation), (root, OPERATION))
+                action = request['action']
+                calls.append(action)
+                return {'lookup': {'machine': 'laptop', 'thread': SOURCE, 'provider': 'codex'},
+                        'export': {'state': 'exported'}, 'verify': {'state': 'ready'},
+                        'finish': {'state': 'finished'}}[action]
+
+            def remote(alias, helper, operation, request):
+                self.assertEqual((alias, helper, operation),
+                                 ('threadripper', '/configured/csl_move_package.py', OPERATION))
+                calls.append(request['action'])
+                return {'state': 'ready', 'thread': TARGET}
+
+            async def rebind(config, credentials, body):
+                self.assertEqual((config, credentials), ('nats.json', 'owner.creds'))
+                calls.append('rebind')
+                bodies.append(body)
+                if len(bodies) == 1:
+                    raise TimeoutError
+                return {'id': OPERATION, 'state': 'rebound', 'step': 'complete'}
+
+            def attempt():
+                output = StringIO()
+                with redirect_stdout(output), redirect_stderr(StringIO()):
+                    self.assertEqual(execute(args), 0)
+                return json.loads(output.getvalue())
+
+            with patch('csl_move_operator.config'), patch('csl_move_operator.private_file'), \
+                    patch('csl_move_operator.endpoint', side_effect=local), \
+                    patch('csl_move_operator.call_endpoint', side_effect=remote), \
+                    patch('csl_move_operator.package_path', return_value=root / 'package.csl.zip'), \
+                    patch('csl_move_operator.push_package', side_effect=lambda *_: calls.append('transfer')), \
+                    patch('csl_move_operator.call_owner', side_effect=rebind):
+                self.assertEqual(attempt()['step'], 'rebind_unconfirmed')
+                self.assertEqual(calls, ['lookup', 'target_preflight', 'export', 'transfer', 'stage',
+                                         'verify', 'rebind'])
+                self.assertEqual(attempt(), {'id': OPERATION, 'state': 'moved', 'thread': TARGET})
+                self.assertEqual(calls[-2:], ['rebind', 'finish'])
+                self.assertEqual(bodies, [{'action': 'rebind', 'id': OPERATION, 'name': 'worker',
+                                          'from_machine': 'laptop', 'machine': 'threadripper',
+                                          'thread': TARGET}] * 2)

@@ -14,7 +14,12 @@ class MoveNativeTests(unittest.TestCase):
         with patch('csl_move_native.wake_incarnation', return_value='123:456') as native:
             self.assertEqual(source_process('claude', SESSION, claude_config='/fixture'),
                              SourceProcess(123, '456'))
-        native.assert_called_once_with(SESSION, '/fixture')
+        native.assert_called_once_with(SESSION, '/fixture', missing_ok=True)
+
+    def test_cold_claude_source_has_no_process_to_stop(self):
+        with patch('csl_move_native.wake_incarnation', return_value=None):
+            self.assertIsNone(source_process('claude', SESSION, claude_config='/fixture'))
+        self.assertIsNone(stop_source('claude', SESSION, None))
 
     @unittest.skipUnless(hasattr(os, 'pidfd_open') and hasattr(signal, 'pidfd_send_signal'),
                          'requires Linux pidfds')

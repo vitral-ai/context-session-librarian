@@ -14,7 +14,7 @@ from zipfile import BadZipFile, ZipFile
 from csl_bridge_rpc import Runtime, RuntimeRejected, RuntimeUnavailable
 from csl_bridge_store import BridgeError, encode, identifier
 from csl_move_package import package_path, package_reader
-from csl_nats_machine import read_private, write_private
+from csl_nats_machine import HOOK_EVENTS, read_private, write_private
 
 
 def preflight_target(provider, cwd, login, runtime=None):
@@ -88,7 +88,8 @@ def launch_target(machine, provider, target, cwd, operation, **options):
     argv = target_command(provider, target, **options)
     if machine == 'laptop':
         # Laptop sessions are opened by the owner in a terminal window.
-        return {'state': 'owner_start', 'argv': argv, 'cwd': str(cwd)}
+        return {'state': 'owner_start', 'argv': argv, 'cwd': str(cwd),
+                'command': f'cd -- {shlex.quote(str(cwd))} && {shlex.join(argv)}'}
     if machine != 'threadripper':
         raise BridgeError('Move target machine has no configured native launcher')
     socket_name = 'csl-move-' + operation
@@ -117,8 +118,20 @@ def native_ready(provider, session, runtime, claude_config):
         return False
 
 
+def target_hooks(path, agent, session, mailbox, launcher, tenant):
+    mailbox = Path(mailbox).expanduser()
+    hooks = {}
+    for event in HOOK_EVENTS:
+        command = shlex.join([launcher, 'bridge', '--home', str(mailbox), 'hook', '--agent', agent,
+                              '--event', event, '--nats-tenant', tenant, '--nats-hook-session', session])
+        guard = 'test -f ' + shlex.quote(str(mailbox / 'bridge.sqlite')) + ' || exit 0; exec '
+        hooks[event] = [{'hooks': [{'type': 'command', 'command': guard + command, 'timeout': 10}]}]
+    write_private(path, encode({'hooks': hooks}))
+    return path
+
+
 def stage_target(packages, operation, machine, provider, source, cwd, login, *, runtime=None,
-                 claude_config=None, settings=None, model=None, permission_mode=None):
+                 claude_config=None, model=None, permission_mode=None, hook_binding=None):
     manifest = package_path(packages, 'incoming', operation).with_suffix('.target.json')
     pinned = {'machine': machine, 'provider': provider, 'source': identifier(source), 'cwd': str(cwd)}
     try:
@@ -140,6 +153,11 @@ def stage_target(packages, operation, machine, provider, source, cwd, login, *, 
         return {'state': 'ready', 'thread': target}
     if state['phase'] == 'starting':
         return {'state': 'busy', 'step': 'target_ready', 'thread': target}
+    settings = None
+    if provider == 'claude':
+        if hook_binding is None:
+            raise BridgeError('Move preflight failed: target Claude hook binding')
+        settings = target_hooks(manifest.with_suffix('.hooks.json'), session=target, **hook_binding)
     if machine == 'threadripper':
         state['phase'] = 'starting'
         write_private(manifest, encode(state))
