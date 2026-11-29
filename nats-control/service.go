@@ -250,6 +250,8 @@ func (s *Service) control(ctx context.Context, caller, verb string, body []byte)
 		return s.unread(ctx, caller, body)
 	case "receipt":
 		return s.receipt(ctx, caller, body)
+	case "turn":
+		return s.recordTurn(ctx, caller, body, agent, revision)
 	case "put", "fetch", "file-acl":
 		return s.file(ctx, caller, verb, body)
 	case "hello", "renew":
@@ -308,23 +310,7 @@ func (s *Service) control(ctx context.Context, caller, verb string, body []byte)
 		}
 		return session, nil
 	case "complete":
-		var request struct {
-			Task string `json:"task,omitempty"`
-			With string `json:"with,omitempty"`
-		}
-		if err := decode(body, &request); err != nil {
-			return nil, err
-		}
-		if err := s.completePairs(ctx, caller, request.With); err != nil {
-			return nil, err
-		}
-		agent.TaskComplete = true
-		agent.Status = "idle"
-		agent.LastSeen = s.clock().UTC()
-		if err := writeState(ctx, s.state, "agent."+caller, agent, revision); err != nil {
-			return nil, err
-		}
-		return agent, nil
+		return s.complete(ctx, caller, body, agent, revision)
 	default:
 		return nil, missing("unknown control operation")
 	}
@@ -360,8 +346,11 @@ func (s *Service) clientVersion(ctx context.Context, name, verb string, body []b
 	if verb == "renew" {
 		return s.issue(ctx, name, agent)
 	}
-	request.Status = agent.Status
-	return request, nil
+	return struct {
+		ClientVersion   string `json:"client_version"`
+		Status          string `json:"status"`
+		OrderedComplete bool   `json:"ordered_complete"`
+	}{request.ClientVersion, agent.Status, true}, nil
 }
 
 func (s *Service) checkVersion(ctx context.Context, caller, target, client string) (bool, error) {

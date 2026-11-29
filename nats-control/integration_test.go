@@ -1465,6 +1465,160 @@ func TestOperatorMode(t *testing.T) {
 		})
 	}
 
+	t.Run("TeamStatus", func(t *testing.T) {
+		group := register("team-group", "orchestrator")
+		register("team-live", "orchestrator")
+		admin(map[string]any{"action": "settings", "name": "team-live", "delivery": "immediate"})
+		codex := register("team-codex", "worker")
+		var claudeCred credentials
+		raw := admin(map[string]any{"action": "register", "name": "team-claude", "role": "worker", "cli": "claude", "machine": "fixture"})
+		if err := json.Unmarshal(raw, &claudeCred); err != nil {
+			t.Fatal(err)
+		}
+		claude := fixtureConnect(t, url, "team-claude", claudeCred)
+		for _, worker := range []string{"team-codex", "team-claude"} {
+			admin(map[string]any{"action": "set-coordinators", "name": worker, "coordinators": []string{"team-group", "team-live"}})
+			admin(map[string]any{"action": "pairs", "pair_action": "allow", "a": worker, "b": "team-group"})
+		}
+
+		service.mu.Lock()
+		realClock := service.clock
+		now := later(realClock(), service.lastAccepted).Truncate(15 * time.Minute).Add(15*time.Minute + time.Second)
+		service.clock = func() time.Time { return now }
+		service.mu.Unlock()
+		t.Cleanup(func() {
+			service.mu.Lock()
+			service.clock = realClock
+			service.mu.Unlock()
+		})
+		advance := func(by time.Duration) {
+			service.mu.Lock()
+			now = now.Add(by)
+			service.mu.Unlock()
+		}
+		turn := func(conn *nats.Conn, name, state string, at time.Time) {
+			id := randomID()
+			payload := map[string]any{"id": id, "state": state, "at": at}
+			for range 2 {
+				var reply sendResult
+				if err := json.Unmarshal(call(conn, "ctl.turn."+name, payload, ""), &reply); err != nil || reply != (sendResult{id, state}) {
+					t.Fatalf("unexpected turn acknowledgment: %#v, %v", reply, err)
+				}
+			}
+		}
+		tick := func() {
+			if err := service.Tick(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		read := func(name string, exists bool) (messageRecord, string) {
+			id := stableID("team-status." + name + "." + now.Truncate(15*time.Minute).Format(time.RFC3339))
+			record, _, err := readState[messageRecord](ctx, service.state, "message."+id)
+			if !exists {
+				if !errors.Is(err, jetstream.ErrKeyNotFound) {
+					t.Fatalf("unexpected team section %s: %v", name, err)
+				}
+				return record, ""
+			}
+			if err != nil || record.Sequence == 0 {
+				t.Fatalf("missing team section %s: %v", name, err)
+			}
+			msg, err := service.stream.GetMsg(ctx, record.Sequence)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var envelope Envelope
+			if err := json.Unmarshal(msg.Data, &envelope); err != nil {
+				t.Fatal(err)
+			}
+			if name == "team-live" && (envelope.Kind != "system" || envelope.ID != id) {
+				t.Fatalf("immediate section was not a standalone system message: %#v", envelope)
+			}
+			if name == "team-group" && (envelope.Kind != "digest" || envelope.Items[len(envelope.Items)-1].ID != id) {
+				t.Fatalf("grouped section was not inside its digest: %#v", envelope)
+			}
+			return record, record.Envelope.Body
+		}
+		turn(codex, "team-codex", "idle", now)
+		turn(claude, "team-claude", "idle", now)
+		turn(codex, "team-codex", "running", now.Add(-time.Second))
+		tick()
+		read("team-group", false)
+		advance(15 * time.Minute)
+		turn(codex, "team-codex", "idle", now)
+		turn(claude, "team-claude", "idle", now)
+		tick()
+		first, body := read("team-group", true)
+		if strings.Count(body, "idle (new)") != 2 {
+			t.Fatalf("expected both new idle workers: %s", body)
+		}
+		read("team-live", true)
+		tick()
+		if again, _ := read("team-group", true); again.Sequence != first.Sequence {
+			t.Fatal("team digest repeated within the same slot")
+		}
+		advance(15 * time.Minute)
+		turn(codex, "team-codex", "idle", now)
+		turn(claude, "team-claude", "idle", now)
+		tick()
+		read("team-group", false)
+		read("team-live", false)
+
+		question := Envelope{V: 1, ID: randomID(), To: "team-group", Kind: "message", CreatedAt: now, Urgency: "now", Body: "Can you check this?", ClientVersion: "1.3.0+abc"}
+		call(codex, "send.team-codex", question, "")
+		unrelated := question
+		unrelated.ID, unrelated.To, unrelated.Body = randomID(), "team-codex", "An unrelated update."
+		call(group, "send.team-group", unrelated, "")
+		turn(claude, "team-claude", "running", now)
+		futureOrder := now.Add(24 * time.Hour)
+		completeID := randomID()
+		completion := map[string]any{"id": completeID, "at": futureOrder}
+		for range 2 {
+			var reply sendResult
+			if err := json.Unmarshal(call(claude, "ctl.complete.team-claude", completion, ""), &reply); err != nil || reply != (sendResult{completeID, "complete"}) {
+				t.Fatalf("unexpected ordered complete acknowledgment: %#v, %v", reply, err)
+			}
+		}
+		turn(claude, "team-claude", "running", futureOrder.Add(-time.Microsecond))
+		advance(time.Second)
+		turn(claude, "team-claude", "idle", futureOrder.Add(time.Microsecond))
+		advance(15*time.Minute - time.Second)
+		turn(codex, "team-codex", "idle", now)
+		turn(claude, "team-claude", "idle", futureOrder.Add(2*time.Microsecond))
+		tick()
+		_, body = read("team-group", true)
+		if !strings.Contains(body, "team-codex: waiting on you") || !strings.Contains(body, "team-claude: free (complete)") {
+			t.Fatalf("expected waiting and free: %s", body)
+		}
+		_, body = read("team-live", true)
+		if !strings.Contains(body, "still idle: team-codex") || !strings.Contains(body, "team-claude: free (complete)") {
+			t.Fatalf("expected a compact still-idle line and a free entry: %s", body)
+		}
+		advance(15 * time.Minute)
+		turn(codex, "team-codex", "idle", now)
+		tick()
+		_, body = read("team-group", true)
+		if !strings.Contains(body, "team-claude: offline") || strings.Contains(body, "free (complete)") {
+			t.Fatalf("expected offline without repeat free: %s", body)
+		}
+		reply := unrelated
+		reply.ID, reply.Kind, reply.ReplyTo = randomID(), "reply", &question.ID
+		call(group, "send.team-group", reply, "")
+		advance(15 * time.Minute)
+		turn(codex, "team-codex", "idle", now)
+		tick()
+		_, body = read("team-group", true)
+		if strings.Contains(body, "waiting on you") || !strings.Contains(body, "still idle: team-codex") {
+			t.Fatalf("expected exact reply to clear the waiting entry: %s", body)
+		}
+		turn(claude, "team-claude", "running", futureOrder.Add(3*time.Microsecond))
+		call(claude, "ctl.complete.team-claude", completion, "")
+		agent, _, err := readState[Agent](ctx, service.state, "agent.team-claude")
+		if err != nil || agent.TurnState != "running" || !agent.TeamFreeAt.IsZero() || !agent.TurnRecorded.Equal(now) {
+			t.Fatalf("new running did not clear free or a replay reverted it: %#v, %v", agent, err)
+		}
+	})
+
 	t.Run("MessageSnapshot", func(t *testing.T) {
 		const count = 512
 		want := make(map[string]uint64, count)
