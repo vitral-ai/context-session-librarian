@@ -17,7 +17,10 @@ def source_stamp(provider, session):
     import codex_sessions as csl
     from csl_transfer import resolve_sources
 
-    (path, header), = resolve_sources([session], csl, csl.DEFAULT_DB, provider)
+    try:
+        (path, header), = resolve_sources([session], csl, csl.DEFAULT_DB, provider)
+    except ValueError:
+        raise BridgeError('Move source transcript could not be resolved') from None
     if header['id'] != session:
         raise BridgeError('Move export source session changed')
     info = path.stat()
