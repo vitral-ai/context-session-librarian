@@ -42,6 +42,7 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.connection = SimpleNamespace(request=AsyncMock())
         self.client = Client(self.connection, 'vi', 'alice', broker='primary')
         self.client.consumer_created = 'fixture-consumer'
+        self.client.consumer_incarnation = AsyncMock(side_effect=lambda: self.client.consumer_created)
         self.calls = []
 
         async def receipt(message_id, state):
@@ -108,6 +109,7 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         connection = SimpleNamespace(request=AsyncMock(side_effect=ack), publish=AsyncMock())
         client = Client(connection, 'vi', 'alice', broker='primary')
         client.consumer_created = self.client.consumer_created
+        client.consumer_incarnation = self.client.consumer_incarnation
         client.request, client.receipt = self.client.request, self.client.receipt
         pending.bind(client)
         probe.return_value = None
@@ -209,6 +211,24 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
                          ['admit', 'admit', 'release', 'release', 'admit'])
         self.assertEqual(len({body['handoff'] for body in bodies[:4]}), 1)
         self.assertNotEqual(bodies[0]['handoff'], bodies[-1]['handoff'])
+
+    async def test_unsupported_control_cannot_confirm_release_of_an_existing_admission(self):
+        self.client.request = AsyncMock(side_effect=[
+            {'expired': [], 'busy': []}, ControlRejected('not_found', 'unknown control operation'),
+            {'expired': [], 'busy': []},
+        ])
+        self.deliver.return_value = None
+        run = partial(receive_one, self.client, self.ledger, self.message, self.deliver,
+                      check_expiry=True, uninvoked=lambda _: True, hold=AsyncMock())
+        with self.assertRaises(ControlRejected):
+            await run()
+        fingerprint = delivery_fingerprint(json.loads(self.message.data))
+        handoff = self.ledger.handoff(self.id, fingerprint)
+        self.assertTrue(handoff['releasing'])
+        self.assertFalse(await run())
+        self.assertEqual(self.client.request.await_args_list[-1], self.client.request.await_args_list[-2])
+        self.assertIsNone(self.ledger.handoff(self.id, fingerprint))
+        self.deliver.assert_called_once()
 
     async def test_claude_ignores_expired_digest_member_and_recovers_staged_member(self):
         with self.store.transaction() as db:
@@ -520,8 +540,10 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.message.ack_sync.side_effect = TimeoutError
         with self.assertRaises(TimeoutError):
             await receive_one(self.client, self.ledger, self.message, self.deliver)
-        self.client.consumer_created = 'recreated-consumer'
+        self.client.consumer_incarnation.side_effect = None
+        self.client.consumer_incarnation.return_value = 'recreated-consumer'
         await recover_acks(self.client, self.ledger, (TimeoutError,))
+        self.assertEqual(self.client.consumer_created, 'recreated-consumer')
         self.connection.request.assert_not_awaited()
         self.message.reply = '$JS.ACK.CSL_MSG.agent-alice.1.42.1.1235.0'
         self.message.ack_sync.side_effect = None

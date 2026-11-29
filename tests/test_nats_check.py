@@ -61,6 +61,7 @@ class CheckTests(unittest.IsolatedAsyncioTestCase):
         self.client = SimpleNamespace(root='csl.vi', agent='worker', consumer='agent-worker',
                                       receipt=AsyncMock(), request=AsyncMock(), broker='east',
                                       consumer_created='fixture-consumer',
+                                      consumer_incarnation=AsyncMock(return_value='fixture-consumer'),
                                       connection=SimpleNamespace(request=AsyncMock()))
         self.deliver = Mock(side_effect=AssertionError('No native delivery for checks'))
         directory = TemporaryDirectory()

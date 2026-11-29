@@ -538,6 +538,10 @@ class Client:
             raise BridgeError('Invalid NATS latest response')
         return result
 
+    async def consumer_incarnation(self):
+        info = await self.connection.jetstream().consumer_info(STREAM, self.consumer)
+        return str(info.created) if info.created else None
+
     async def pull(self):
         from nats.js.errors import NotFoundError
 
@@ -915,9 +919,19 @@ async def confirm_acked(client, ledger, message_id, *, enrollment_test=False, ch
 
 
 async def recover_acks(client, ledger, expected_errors):
-    for row in ledger.pending(client.broker, getattr(client, 'consumer_created', None)):
+    saved_consumer = getattr(client, 'consumer_created', None)
+    rows = ledger.pending(client.broker, saved_consumer)
+    current_consumer = None
+    if any(row['ack_state'] == 'ack_intent' for row in rows):
+        try:
+            current_consumer = client.consumer_created = await client.consumer_incarnation()
+        except expected_errors:
+            LOG.debug('Could not verify consumer for pending JetStream ACK')
+    for row in rows:
         try:
             if row['ack_state'] == 'ack_intent':
+                if current_consumer != saved_consumer:
+                    continue
                 subject = validate_ack_subject(row['ack_subject'], client.consumer)
                 await client.connection.request(subject, b'+ACK', timeout=1)
                 ledger.mark(row['id'], 'broker_acked', client.broker)
@@ -981,7 +995,7 @@ async def expired_delivery_ids(client, ids, *, action=None, token=None):
         try:
             result = await client.request('ctl.delivery_status', body, timeout=2)
         except ControlRejected as error:
-            if offset == 0 and error.code == 'not_found' and str(error) == 'unknown control operation':
+            if action is None and error.code == 'not_found' and str(error) == 'unknown control operation':
                 return expired
             raise
         values = result.get('expired')
@@ -1110,7 +1124,7 @@ class HeldClaudeMessage:
     reported_wakes: set = field(default_factory=set)
 
 
-async def refresh_delivery_progress(messages, interval, expected_errors):
+async def refresh_delivery_progress(messages, interval, expected_errors, *, guard=None):
     async def progress(message):
         try:
             await message.in_progress()
@@ -1120,7 +1134,11 @@ async def refresh_delivery_progress(messages, interval, expected_errors):
     # A slow control RPC must not keep another held delivery from progressing.
     while True:
         await asyncio.sleep(interval)
-        await asyncio.gather(*(progress(message) for message in messages()))
+        try:
+            if not guard or await guard():
+                await asyncio.gather(*(progress(message) for message in messages()))
+        except expected_errors:
+            LOG.debug('Could not verify pending NATS consumer')
 
 
 class ClaudePending:
@@ -1209,6 +1227,18 @@ class CodexPending:
         for frame in self.messages.values():
             frame.connection = client.connection
 
+    async def current_consumer(self):
+        if not self.messages:
+            return False
+        created = await self.client.consumer_incarnation()
+        consumer = (self.client.broker, created) if self.client.broker and created else None
+        if consumer is None or consumer != self.consumer:
+            self.messages.clear()
+            self.client.consumer_created = created
+            self.consumer = consumer
+            return False
+        return True
+
     async def hold(self, message, envelope, *_, expired=None):
         previous = self.messages.get(envelope['id'])
         if previous is message:
@@ -1220,7 +1250,8 @@ class CodexPending:
         await frame.in_progress()
 
     async def refresh(self, expected_errors):
-        await refresh_delivery_progress(self.messages.values, CODEX_PROGRESS_INTERVAL, expected_errors)
+        await refresh_delivery_progress(self.messages.values, CODEX_PROGRESS_INTERVAL, expected_errors,
+                                        guard=self.current_consumer)
 
     async def settle(self, client, ledger, deliver, woken_ids, probe, expected_errors, stopping, *,
                      recover=None, uninvoked=None):
@@ -1232,6 +1263,8 @@ class CodexPending:
             if now < self.next_expiry:
                 return
             self.next_expiry = now + CODEX_EXPIRY_INTERVAL
+        if not await self.current_consumer():
+            return
         for message_id, frame in list(self.messages.items()):
             if stopping():
                 return
