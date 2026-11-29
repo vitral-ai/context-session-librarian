@@ -1,7 +1,9 @@
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -19,6 +21,33 @@ OPERATION = '1ecb0e3c-3b14-4cc8-97ef-bf6b6bfa0bbf'
 
 
 class MoveTargetTests(unittest.TestCase):
+    def test_concurrent_stage_claims_import_once_and_reconciles_the_same_target(self):
+        importing = Event()
+        release = Event()
+
+        def import_once(*_, before_import, **__):
+            importing.set()
+            self.assertTrue(release.wait(5))
+            before_import()
+            return TARGET
+
+        with (TemporaryDirectory() as directory,
+              patch('csl_move_target.import_target', side_effect=import_once) as imported,
+              patch('csl_move_target.native_ready', return_value=True),
+              ThreadPoolExecutor(max_workers=2) as workers):
+            args = (directory, OPERATION, 'threadripper', 'codex', SOURCE, '/project', '/login')
+            first = workers.submit(stage_target, *args)
+            try:
+                self.assertTrue(importing.wait(5))
+                self.assertEqual(workers.submit(stage_target, *args).result(timeout=2),
+                                 {'state': 'busy', 'step': 'target_operation'})
+            finally:
+                release.set()
+            expected = {'state': 'ready', 'thread': TARGET}
+            self.assertEqual(first.result(timeout=2), expected)
+            self.assertEqual(stage_target(*args), expected)
+            imported.assert_called_once()
+
     def test_stage_preserves_target_identity_before_waiting_for_native_readiness(self):
         with (TemporaryDirectory() as directory,
               patch('csl_move_target.import_target', return_value=TARGET) as imported,

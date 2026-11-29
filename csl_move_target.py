@@ -1,5 +1,6 @@
 """Validate and import the exact session for an owner's agent move."""
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
+import fcntl
 import io
 import os
 from pathlib import Path
@@ -132,9 +133,30 @@ def target_hooks(path, agent, session, mailbox, launcher, tenant):
     return path
 
 
+@contextmanager
+def target_operation(packages, operation):
+    manifest = package_path(packages, 'incoming', operation).with_suffix('.target.json')
+    lock_path = manifest.with_suffix('.lock')
+    with os.fdopen(os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)) as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield None
+        else:
+            yield manifest
+
+
 def stage_target(packages, operation, machine, provider, source, cwd, login, *, runtime=None,
                  claude_config=None, model=None, permission_mode=None, hook_binding=None):
-    manifest = package_path(packages, 'incoming', operation).with_suffix('.target.json')
+    with target_operation(packages, operation) as manifest:
+        if manifest is None:
+            return {'state': 'busy', 'step': 'target_operation'}
+        return stage_locked(manifest, packages, operation, machine, provider, source, cwd, login,
+                            runtime, claude_config, model, permission_mode, hook_binding)
+
+
+def stage_locked(manifest, packages, operation, machine, provider, source, cwd, login,
+                 runtime, claude_config, model, permission_mode, hook_binding):
     pinned = {'machine': machine, 'provider': provider, 'source': identifier(source), 'cwd': str(cwd)}
     try:
         state = read_private(manifest)
