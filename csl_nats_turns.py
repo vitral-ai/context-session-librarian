@@ -58,9 +58,17 @@ def observe(db, route, state, native_id=None, *, snapshot=False):
     previous = db.execute('''SELECT state,native_id FROM nats_native_turn
         WHERE tenant=? AND agent=? AND session=?''', route).fetchone()
     if snapshot and state == 'idle':
-        if previous is None or previous['state'] == 'idle':
+        if previous is None:
+            # A pre-upgrade FIFO may still contain a running event. Reconcile
+            # after the entire FIFO, including any ordered complete.
+            queued = db.execute('''SELECT state FROM nats_turn_events WHERE tenant=? AND agent=? AND session=?
+                AND state IN ('running','idle') ORDER BY seq DESC LIMIT 1''', route).fetchone()
+            if queued is None or queued['state'] == 'idle':
+                return
+        elif previous['state'] == 'idle':
             return
-        native_id = previous['native_id']
+        else:
+            native_id = previous['native_id']
     if previous is not None and previous['native_id'] == native_id:
         # A Codex turn can start and end once. Claude can only dedupe snapshots
         # because its hooks report state without a native turn ID.

@@ -202,6 +202,21 @@ class BridgeTests(unittest.TestCase):
                          [{'state': 'running'}, {'state': 'complete'}, {'state': 'idle'}])
         self.assertTrue(all(not method.startswith('turn/') for method, _ in self.runtime.calls))
 
+    def test_idle_attachment_reconciles_a_legacy_running_fifo_after_complete(self):
+        from csl_nats_turns import prepare, record
+
+        route = ('vi', 'worker', self.thread)
+        self.connector.nats_turn_routes['worker', self.thread] = 'vi'
+        with self.connector.store.transaction() as db:
+            prepare(db)
+            record(db, route, 'running')
+            record(db, route, 'complete', {})
+        self.connector.refresh_loaded(self.runtime)
+        for _ in range(2):
+            self.connector.reconcile_nats_turns(self.runtime, set())
+        self.assertEqual(self.connector.store.rows('SELECT state FROM nats_turn_events ORDER BY seq'),
+                         [{'state': 'running'}, {'state': 'complete'}, {'state': 'idle'}])
+
     def test_idle_message_waits_and_flushes_automatically_in_active_turn(self):
         message = self.request('send_message', text='Remote data with no idle activation')
         self.assertEqual(self.connector.incoming('alice', message)['state'], 'pending')
