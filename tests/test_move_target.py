@@ -32,8 +32,12 @@ class MoveTargetTests(unittest.TestCase):
             launch.assert_called_once()
 
     def test_stage_does_not_duplicate_an_unconfirmed_import(self):
+        def interrupted(*_, before_import, **__):
+            before_import()
+            raise OSError
+
         with (TemporaryDirectory() as directory,
-              patch('csl_move_target.import_target', side_effect=OSError) as imported):
+              patch('csl_move_target.import_target', side_effect=interrupted) as imported):
             args = (directory, OPERATION, 'threadripper', 'codex', SOURCE, '/project', '/login')
             with self.assertRaises(OSError):
                 stage_target(*args)
@@ -99,3 +103,34 @@ class MoveTargetTests(unittest.TestCase):
                 with self.assertRaises(BridgeError):
                     import_target(packages, OPERATION, 'claude', TARGET, root, login)
                 imported.assert_called_once()
+
+    def test_stage_retries_same_operation_after_deterministic_preflight_failure(self):
+        with (TemporaryDirectory() as directory,
+              patch('csl_move_target.shutil.which', return_value='/usr/bin/claude'),
+              patch('csl_move_target.native_ready', return_value=True),
+              patch('csl_sync_providers.provider_home', return_value=Path(directory)),
+              patch('csl_transfer.import_bundle', return_value=[TARGET]) as imported):
+            root = Path(directory)
+            login = root / 'login'
+            args = (root, OPERATION, 'threadripper', 'claude', SOURCE, root, login)
+            bundle = package_path(root, 'incoming', OPERATION)
+            with self.assertRaisesRegex(BridgeError, 'login is missing'):
+                stage_target(*args)
+            self.assertFalse(bundle.with_suffix('.target.json').exists())
+            login.touch()
+            with self.assertRaisesRegex(BridgeError, 'import failed'):
+                stage_target(*args)
+            self.assertFalse(bundle.with_suffix('.target.json').exists())
+            member = f'sessions/{SOURCE}.jsonl'
+            transcript = b'fixture\n'
+            with ZipFile(bundle, 'w') as archive:
+                archive.writestr('manifest.json', json.dumps({
+                    'format': FORMAT, 'version': 2, 'mode': 'raw', 'sessions': [
+                        {'id': SOURCE, 'provider': 'claude', 'title': '', 'file': member,
+                         'bytes': len(transcript), 'sha256': hashlib.sha256(transcript).hexdigest()},
+                    ],
+                }))
+                archive.writestr(member, transcript)
+            bundle.chmod(0o600)
+            self.assertEqual(stage_target(*args), {'state': 'ready', 'thread': TARGET})
+            imported.assert_called_once()

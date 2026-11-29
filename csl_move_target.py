@@ -33,7 +33,7 @@ def preflight_target(provider, cwd, login, runtime=None):
             raise BridgeError('Move preflight failed: target shared app server')
 
 
-def import_target(packages, operation, provider, source, cwd, login, *, runtime=None):
+def import_target(packages, operation, provider, source, cwd, login, *, runtime=None, before_import=None):
     import codex_sessions as csl
     from csl_sync_providers import provider_home
     from csl_transfer import import_bundle, inspect_bundle, selected_provider, validate_expected_sources
@@ -55,6 +55,8 @@ def import_target(packages, operation, provider, source, cwd, login, *, runtime=
                 raise BridgeError('Move preflight failed: raw package or available disk space')
         arguments = SimpleNamespace(bundle=bundle, cwd=Path(cwd), provider=provider,
                                     list=False, open=False, name=None, expected_source_ids=[source])
+        if before_import is not None:
+            before_import()
         with redirect_stdout(io.StringIO()):
             target, = import_bundle(arguments, csl)
     except BridgeError:
@@ -137,11 +139,11 @@ def stage_target(packages, operation, machine, provider, source, cwd, login, *, 
     try:
         state = read_private(manifest)
     except FileNotFoundError:
-        # An interrupted native import may leave a history. Never silently fork
-        # a second copy under the same operation if its result was lost.
         state = {'request': pinned, 'phase': 'importing'}
-        write_private(manifest, encode(state))
-        target = import_target(packages, operation, provider, source, cwd, login, runtime=runtime)
+        # Record intent after read-only validation. An interrupted native import
+        # may leave a history, so never silently run the import twice.
+        target = import_target(packages, operation, provider, source, cwd, login, runtime=runtime,
+                               before_import=lambda: write_private(manifest, encode(state)))
         state.update(target=target, phase='imported')
         write_private(manifest, encode(state))
     if state['request'] != pinned:

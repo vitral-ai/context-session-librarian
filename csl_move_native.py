@@ -18,8 +18,38 @@ def codex_resumes(pid, session):
     process = Path('/proc', str(pid))
     if process.stat().st_uid != os.getuid() or (process / 'comm').read_text().strip() != 'codex':
         return False
-    args = (process / 'cmdline').read_bytes().split(b'\0')
-    return b'resume' in args and session.encode('ascii') in args[args.index(b'resume') + 1:]
+    args = (process / 'cmdline').read_bytes().rstrip(b'\0').split(b'\0')
+    return codex_resume_target(args, session)
+
+
+def codex_resume_target(args, session):
+    """Prove the session positional for the supported resume command shape."""
+    if args[1:2] != [b'resume']:
+        return False
+    values = {b'-c', b'--config', b'--remote', b'--remote-auth-token-env',
+              b'-m', b'--model', b'-p', b'--profile', b'-s', b'--sandbox',
+              b'-a', b'--ask-for-approval', b'-C', b'--cd', b'--add-dir',
+              b'--enable', b'--disable', b'--local-provider'}
+    switches = {b'--dangerously-bypass-approvals-and-sandbox', b'--dangerously-bypass-hook-trust',
+                b'--strict-config', b'--all', b'--include-non-interactive',
+                b'--no-alt-screen', b'--oss', b'--approve-for-me', b'--search'}
+    expected = session.encode('ascii')
+    tokens = iter(args[2:])
+    for token in tokens:
+        if token == b'--':
+            return next(tokens, None) == expected
+        if not token.startswith(b'-'):
+            # Later positionals are a prompt. Refuse unknown/last options even
+            # when supplied after the UUID, since they may change its meaning.
+            return token == expected and not any(arg.startswith(b'-') for arg in tokens)
+        option, equals, value = token.partition(b'=')
+        if option in values:
+            value = value if equals else next(tokens, b'')
+            if not value or value.startswith(b'-'):
+                return False
+        elif token not in switches:
+            return False
+    return False
 
 
 def source_process(provider, session, *, claude_config=None):
