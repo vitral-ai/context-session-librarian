@@ -785,6 +785,18 @@ async def report_woken(client, ids):
             return
 
 
+async def abandoned_enrollment_witness(client, message_id):
+    try:
+        result = await client.request('ctl.enrollment_witness', {'id': message_id}, timeout=2)
+    except ControlRejected as error:
+        if error.code == 'not_found' and str(error) == 'unknown control operation':
+            return False
+        raise
+    if result.get('id') != message_id or result.get('state') not in ('active', 'abandoned'):
+        raise BridgeError('Unexpected NATS enrollment witness status')
+    return result['state'] == 'abandoned'
+
+
 async def receive_one(client, ledger, message, deliver, *, retry_delay=60, woken_ids=None,
                       staged=False, hold=None):
     if message.subject != f'{client.root}.agent.{client.agent}.inbox':
@@ -797,6 +809,12 @@ async def receive_one(client, ledger, message, deliver, *, retry_delay=60, woken
                        and envelope['body'] == ENROLLMENT_TEST_BODY)
     fingerprint = delivery_fingerprint(envelope)
     row = ledger.get(message_id, fingerprint, raw_fingerprint(envelope), members)
+    if enrollment_test and (row is None or row['ack_state'] != 'acked'):
+        if await abandoned_enrollment_witness(client, message_id):
+            await message.ack_sync(timeout=3)
+            if row is not None:
+                ledger.mark(message_id, 'acked', client.broker)
+            return True
     if row is None:
         old_members = ledger.legacy_member_turns(members or [message_id])
         staged_envelope = envelope

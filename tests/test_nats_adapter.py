@@ -362,6 +362,7 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         envelope = dict(json.loads(self.message.data), kind='system', body='CSL onboarding delivery test.')
         self.message.data = encode(dict(envelope, **{'from': 'csl-control'})).encode()
         wrong_key = ControlRejected('forbidden', 'onboarding ACK requires proof from the installed credential')
+        self.client.request = AsyncMock(side_effect=ControlRejected('not_found', 'unknown control operation'))
         self.client.receipt = AsyncMock(side_effect=['delivered', wrong_key, 'delivered', 'acked'])
         with self.assertRaises(ControlRejected):
             await receive_one(self.client, self.ledger, self.message, self.deliver)
@@ -374,6 +375,28 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.client.receipt.assert_awaited_with(self.id, 'acked', enrollment_test=True)
         self.assertEqual(self.rows()[0]['ack_state'], 'acked')
         self.deliver.assert_called_once()
+
+    async def test_abandoned_witness_is_broker_acked_without_delivery_or_proof(self):
+        envelope = dict(json.loads(self.message.data), kind='system', body='CSL onboarding delivery test.')
+        self.message.data = encode(dict(envelope, **{'from': 'csl-control'})).encode()
+        self.client.request = AsyncMock(return_value={'id': self.id, 'state': 'abandoned'})
+        self.client.receipt = AsyncMock()
+        self.message.ack_sync.side_effect = None
+        self.assertTrue(await receive_one(self.client, self.ledger, self.message, self.deliver))
+        self.client.request.assert_awaited_once_with('ctl.enrollment_witness', {'id': self.id}, timeout=2)
+        self.deliver.assert_not_called()
+        self.client.receipt.assert_not_awaited()
+        self.message.ack_sync.assert_awaited_once()
+        self.assertEqual(self.rows(), [])
+
+    async def test_uncertain_witness_status_leaves_the_envelope_unacknowledged(self):
+        envelope = dict(json.loads(self.message.data), kind='system', body='CSL onboarding delivery test.')
+        self.message.data = encode(dict(envelope, **{'from': 'csl-control'})).encode()
+        self.client.request = AsyncMock(side_effect=TimeoutError)
+        with self.assertRaises(TimeoutError):
+            await receive_one(self.client, self.ledger, self.message, self.deliver)
+        self.deliver.assert_not_called()
+        self.message.ack_sync.assert_not_awaited()
 
     async def test_receipt_accepts_replied_redelivery(self):
         self.client.request = AsyncMock(return_value={'id': self.id, 'state': 'replied'})
