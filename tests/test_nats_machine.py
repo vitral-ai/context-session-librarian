@@ -121,6 +121,36 @@ class MachineTests(unittest.TestCase):
         self.assertIsNone(reopened.paused('worker'))
         self.assertEqual(self.connector.spawn.call_count, 2)
 
+    def test_move_commit_removes_only_the_exact_source_mapping(self):
+        self.assertEqual(self.apply('onboard', 'codex'), {'state': 'ready', 'step': 'onboarded'})
+        receivers = Receivers(self.connector, self.config)
+        operation = str(uuid.uuid4())
+        with self.store.transaction() as db:
+            db.execute("INSERT INTO nats_move_pauses VALUES (?,?,?,'paused')",
+                       ('worker', self.thread, operation))
+        with patch('csl_agents.SENDER_ROUTES', self.routes):
+            with self.assertRaisesRegex(BridgeError, 'not paused for this operation'):
+                receivers.move_commit('worker', self.thread, str(uuid.uuid4()))
+            self.assertEqual(read_private(self.routes)['senders'], {'worker': str(self.config)})
+            self.assertEqual(receivers.move_commit('worker', self.thread, operation), {'state': 'finished'})
+            self.assertEqual(receivers.move_commit('worker', self.thread, operation), {'state': 'finished'})
+        self.assertEqual(read_private(self.config)['agents'], {})
+        self.assertEqual(read_private(self.routes), {'senders': {}, 'nats_recipients': ['worker']})
+        self.assertEqual(self.store.agents(), {})
+        self.assertEqual(receivers.paused('worker')['state'], 'finished')
+
+    def test_move_accepts_only_verified_idle_or_unloaded_codex_source(self):
+        receivers = Receivers(self.connector, self.config)
+        runtime = self.connector.ready.return_value
+        with patch('csl_move_native.codex_source_may_be_open', return_value=False) as process:
+            for status, expected in (('idle', True), ('active', False), ('notLoaded', True)):
+                runtime.call.return_value = {'thread': {'id': self.thread, 'status': {'type': status}}}
+                self.assertEqual(receivers.source_idle('worker', {'session': self.thread}, 'vi'), expected)
+            process.assert_called_once_with(self.thread)
+            process.return_value = True
+            self.assertFalse(receivers.source_idle('worker', {'session': self.thread}, 'vi'))
+            runtime.call.assert_called_with('thread/read', {'threadId': self.thread, 'includeTurns': False})
+
     def test_move_drain_requires_confirmed_ack_for_staged_claude_mail(self):
         with self.store.transaction() as db:
             db.execute('INSERT INTO agents VALUES (?,?)', ('worker', self.thread))
@@ -130,13 +160,18 @@ class MachineTests(unittest.TestCase):
         with self.store.transaction() as db:
             db.execute('''INSERT INTO nats_claude_inbox
                 (tenant,agent,session,id,fingerprint,body,surfaced) VALUES (?,?,?,?,?,?,?)''',
-                       (*claude.route, message, 'fixture', '[]', 1))
+                       (*claude.route, message, 'fixture', '', 1))
         self.assertFalse(drained(ledger, claude))
         digest = str(uuid.uuid4())
         ledger.delivered(digest, 'fixture', self.thread, [message])
         ledger.mark(digest, 'broker_acked', 'fixture')
         self.assertFalse(drained(ledger, claude))
         ledger.mark(digest, 'acked', 'fixture')
+        self.assertTrue(drained(ledger, claude))
+        with self.store.transaction() as db:
+            db.execute('''INSERT INTO nats_claude_inbox
+                (tenant,agent,session,id,fingerprint,body) VALUES (?,?,?,?,?,'')''',
+                       (*claude.route, str(uuid.uuid4()), 'retired fixture'))
         self.assertTrue(drained(ledger, claude))
 
     def test_second_name_for_codex_thread_is_rejected_before_mutation(self):

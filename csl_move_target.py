@@ -27,7 +27,8 @@ def preflight_target(provider, cwd, login, runtime=None):
         raise BridgeError(f'Move preflight failed: {provider} login is missing on target')
     if provider == 'codex':
         try:
-            endpoint = Path(runtime).lstat()
+            # The shared app-server publishes a stable link to its current socket.
+            endpoint = Path(runtime).stat()
         except (TypeError, OSError):
             raise BridgeError('Move preflight failed: target shared app server') from None
         if not stat.S_ISSOCK(endpoint.st_mode) or endpoint.st_uid != os.getuid():
@@ -170,6 +171,8 @@ def stage_locked(manifest, packages, operation, machine, provider, source, cwd, 
         write_private(manifest, encode(state))
     if state['request'] != pinned:
         raise BridgeError('Move target operation is already bound to different inputs')
+    if state['phase'] == 'discarded':
+        raise BridgeError('Move target was discarded')
     if state['phase'] == 'importing':
         raise BridgeError('Move target import outcome unconfirmed')
     target = identifier(state['target'])
@@ -184,6 +187,10 @@ def stage_locked(manifest, packages, operation, machine, provider, source, cwd, 
         settings = target_hooks(manifest.with_suffix('.hooks.json'), session=target, **hook_binding)
     if machine == 'threadripper':
         state['phase'] = 'starting'
+        write_private(manifest, encode(state))
+    elif state['phase'] != 'owner_start':
+        # The owner may act on the command even if its response is delayed.
+        state['phase'] = 'owner_start'
         write_private(manifest, encode(state))
     started = launch_target(machine, provider, target, cwd, operation, runtime=runtime, settings=settings,
                             model=model, permission_mode=permission_mode)

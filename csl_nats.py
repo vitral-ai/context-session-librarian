@@ -431,7 +431,7 @@ class Client:
         self.sign = sign
 
     @classmethod
-    async def connect(cls, settings, agent, *, server=None):
+    async def connect(cls, settings, agent, *, server=None, inbox_prefix=None):
         try:
             import nats
         except ImportError:
@@ -440,7 +440,7 @@ class Client:
         if endpoint is None:
             raise BridgeError('Sender is not configured for NATS')
         tls = ssl.create_default_context(cafile=str(Path(settings['cafile']).expanduser()))
-        inbox = f"_INBOX.csl.{settings['tenant']}.{agent}"
+        inbox = inbox_prefix or f"_INBOX.csl.{settings['tenant']}.{agent}"
         from csl_nats_renewal import credential_callbacks
         credential, sign = credential_callbacks(endpoint['credentials'])
         connection = await nats.connect(
@@ -617,7 +617,9 @@ def drained(ledger, claude):
     members = ledger.store.rows('''SELECT member_id FROM nats_digest_members m JOIN nats_delivered d
         ON (m.tenant,m.agent,m.digest_id)=(d.tenant,d.agent,d.id)
         WHERE d.tenant=? AND d.agent=? AND d.thread=?''', (*ledger.key, ledger.thread))
-    mailbox = claude.store.rows('''SELECT id FROM nats_claude_inbox WHERE tenant=? AND agent=? AND session=?
+    mailbox = claude.store.rows('''SELECT id FROM nats_claude_inbox
+        WHERE tenant=? AND agent=? AND session=? AND (surfaced!=0 OR body!='')
+        AND (surfaced=1 OR body!='')
         UNION SELECT id FROM nats_claude_digests WHERE tenant=? AND agent=? AND session=?''',
                                (*claude.route, *claude.route))
     acked.update(row['member_id'] for row in members)

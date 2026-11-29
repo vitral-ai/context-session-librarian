@@ -104,8 +104,12 @@ class Receivers:
 
     def start(self, settings, name, endpoint):
         with self.lock:
-            if self.paused(name):
-                return Event()
+            previous = self.paused(name)
+            if previous:
+                if previous['state'] != 'finished' or previous['session'] == endpoint['session']:
+                    return Event()
+                with self.connector.store.transaction() as db:
+                    db.execute('DELETE FROM nats_move_pauses WHERE agent=?', (name,))
             return self.start_receiver(settings, name, endpoint).ready
 
     def start_receiver(self, settings, name, endpoint):
@@ -144,20 +148,27 @@ class Receivers:
 
     def source_idle(self, name, endpoint, tenant):
         if endpoint.get('cli') != 'claude':
-            current = self.connector.current(name)
-            return current['thread_id'] == endpoint['session'] and current['status'] == 'idle'
+            from csl_move_native import codex_source_may_be_open
+
+            session = endpoint['session']
+            native = self.connector.ready().call('thread/read', {'threadId': session, 'includeTurns': False})
+            thread = native['thread']
+            if thread['id'] != session:
+                return False
+            status = thread['status']['type']
+            return status == 'idle' or (status == 'notLoaded' and not codex_source_may_be_open(session))
         from csl_bridge_claude_notify import wake_incarnation
         from csl_nats import ClaudeInbox
 
-        wake_incarnation(endpoint['session'], endpoint['claude_config'])
+        wake_incarnation(endpoint['session'], endpoint['claude_config'], missing_ok=True)
         store = Store(endpoint['mailbox_home'])
         try:
             route = ClaudeInbox(store, tenant, name, endpoint['session']).route
             rows = store.rows('''SELECT running,wake_pending FROM nats_claude_turns
                                  WHERE tenant=? AND agent=? AND session=?''', route)
             pending = store.rows('''SELECT 1 FROM nats_claude_inbox
-                                    WHERE tenant=? AND agent=? AND session=? AND surfaced=0 LIMIT 1''', route)
-            return bool(rows and not rows[0]['running'] and not rows[0]['wake_pending'] and not pending)
+                                    WHERE tenant=? AND agent=? AND session=? AND surfaced=0 AND body!='' LIMIT 1''', route)
+            return not pending and bool(rows and not rows[0]['running'] and not rows[0]['wake_pending'])
         finally:
             store.close()
 
@@ -168,6 +179,8 @@ class Receivers:
             previous = self.paused(name)
             if previous and (previous['session'], previous['operation']) != binding:
                 raise BridgeError('Another operation owns this receiver pause')
+            if previous and previous['state'] in ('finishing', 'finished'):
+                raise BridgeError('Move source has already been committed')
             settings, endpoint = self.move_endpoint(name, session)
             if resume:
                 return self.resume_move(settings, name, endpoint, previous)
@@ -175,7 +188,9 @@ class Receivers:
                 if previous['state'] == 'resuming':
                     return {'state': 'busy', 'step': 'receiver_resume'}
                 self.stop(name)
-                return {'state': 'paused'}
+                if self.source_idle(name, endpoint, settings['tenant']):
+                    return {'state': 'paused'}
+                return {'state': 'busy', 'step': 'source_idle'}
             if not self.source_idle(name, endpoint, settings['tenant']):
                 return {'state': 'busy', 'step': 'source_idle'}
             if name not in self.running:
@@ -192,6 +207,43 @@ class Receivers:
                 return {'state': 'paused'}
             finally:
                 drain.request = None
+
+    def move_commit(self, name, session, operation):
+        from csl_agents import SENDER_ROUTES
+
+        name = agent_name(name, registration=True)
+        binding = (identifier(session), identifier(operation))
+        with self.lock:
+            previous = self.paused(name)
+            if (not previous or (previous['session'], previous['operation']) != binding
+                    or previous['state'] not in ('paused', 'finishing', 'finished')):
+                raise BridgeError('Move source is not paused for this operation')
+            if previous['state'] == 'finished':
+                return {'state': 'finished'}
+            raw = read_private(self.path)
+            old = raw['agents'].get(name)
+            if old and old['session'] != session:
+                raise BridgeError('Source agent now points to a different session')
+            self.stop(name)
+            with self.connector.store.transaction() as db:
+                db.execute("UPDATE nats_move_pauses SET state='finishing' WHERE agent=?", (name,))
+            if old:
+                raw['agents'].pop(name)
+                write_private(self.path, encode(raw))
+            try:
+                routes = read_private(SENDER_ROUTES)
+            except FileNotFoundError:
+                routes = {}
+            if routes.get('senders', {}).get(name) == str(self.path):
+                routes['senders'].pop(name)
+                # Destination enrollment is tenant-wide even when its local sender route moves.
+                write_private(SENDER_ROUTES, encode(routes))
+            with self.connector.store.transaction() as db:
+                db.execute('DELETE FROM agents WHERE name=? AND thread=?', (name, session))
+                db.execute("UPDATE nats_move_pauses SET state='finished' WHERE agent=?", (name,))
+            if self.connector.agents.get(name) == session:
+                self.connector.agents.pop(name)
+            return {'state': 'finished'}
 
     def resume_move(self, settings, name, endpoint, previous):
         if previous and previous['state'] == 'paused':
