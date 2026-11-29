@@ -921,18 +921,21 @@ async def confirm_acked(client, ledger, message_id, *, enrollment_test=False, ch
 async def recover_acks(client, ledger, expected_errors):
     saved_consumer = getattr(client, 'consumer_created', None)
     rows = ledger.pending(client.broker, saved_consumer)
-    current_consumer = None
-    if any(row['ack_state'] == 'ack_intent' for row in rows):
-        try:
-            current_consumer = client.consumer_created = await client.consumer_incarnation()
-        except expected_errors:
-            LOG.debug('Could not verify consumer for pending JetStream ACK')
+    raw_available = bool(saved_consumer)
     for row in rows:
         try:
             if row['ack_state'] == 'ack_intent':
-                if current_consumer != saved_consumer:
+                if not raw_available:
                     continue
                 subject = validate_ack_subject(row['ack_subject'], client.consumer)
+                try:
+                    client.consumer_created = await client.consumer_incarnation()
+                    raw_available = client.consumer_created == saved_consumer
+                except expected_errors:
+                    raw_available = False
+                    LOG.debug('Could not verify consumer for pending JetStream ACK')
+                if not raw_available:
+                    continue
                 await client.connection.request(subject, b'+ACK', timeout=1)
                 ledger.mark(row['id'], 'broker_acked', client.broker)
             await confirm_acked(client, ledger, row['id'], enrollment_test=bool(row['enrollment_test']),
@@ -1198,13 +1201,20 @@ class PendingCodexFrame:
     subject: str
     reply: str
     data: bytes
-    connection: object
+    client: Client
+    consumer_created: str | None
+
+    async def require_consumer(self):
+        if not self.consumer_created or await self.client.consumer_incarnation() != self.consumer_created:
+            raise BridgeError('Pending Codex message belongs to a replaced consumer')
 
     async def in_progress(self):
-        await self.connection.publish(self.reply, b'+WPI')
+        await self.require_consumer()
+        await self.client.connection.publish(self.reply, b'+WPI')
 
     async def ack_sync(self, *, timeout):
-        await self.connection.request(self.reply, b'+ACK', timeout=timeout)
+        await self.require_consumer()
+        await self.client.connection.request(self.reply, b'+ACK', timeout=timeout)
 
 
 class CodexPending:
@@ -1225,7 +1235,7 @@ class CodexPending:
         self.consumer = consumer
         self.next_expiry = 0
         for frame in self.messages.values():
-            frame.connection = client.connection
+            frame.client = client
 
     async def current_consumer(self):
         if not self.messages:
@@ -1245,7 +1255,8 @@ class CodexPending:
             return
         if previous and delivery_fingerprint(json.loads(previous.data)) != delivery_fingerprint(envelope):
             raise BridgeError('Pending Codex message ID collision; envelope differs')
-        frame = PendingCodexFrame(message.subject, message.reply, message.data, self.client.connection)
+        frame = PendingCodexFrame(message.subject, message.reply, message.data, self.client,
+                                  self.consumer[1] if self.consumer else None)
         self.messages[envelope['id']] = frame
         await frame.in_progress()
 
@@ -1263,10 +1274,10 @@ class CodexPending:
             if now < self.next_expiry:
                 return
             self.next_expiry = now + CODEX_EXPIRY_INTERVAL
-        if not await self.current_consumer():
-            return
         for message_id, frame in list(self.messages.items()):
             if stopping():
+                return
+            if not await self.current_consumer():
                 return
             try:
                 if not ledger.broker_confirmed(message_id, client.broker):

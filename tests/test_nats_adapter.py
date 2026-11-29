@@ -551,6 +551,27 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.deliver.assert_called_once()
         self.assertEqual(self.rows()[0]['ack_state'], 'acked')
 
+    async def test_raw_ack_rechecks_incarnation_after_previous_control_receipt(self):
+        other_id = str(uuid.uuid4())
+        second_subject = '$JS.ACK.CSL_MSG.agent-alice.1.43.3.1235.0'
+        for message_id, subject in ((self.id, self.message.reply), (other_id, second_subject)):
+            self.ledger.delivered(message_id, 'fixture', self.turn)
+            self.ledger.mark(message_id, 'ack_intent', self.client.broker, subject,
+                             consumer=self.client.consumer_created)
+        with self.store.transaction() as db:
+            db.execute('UPDATE nats_delivered SET delivered_at=1 WHERE id=?', (self.id,))
+
+        async def control_receipt(*_):
+            self.client.consumer_incarnation.side_effect = None
+            self.client.consumer_incarnation.return_value = 'replacement-after-first-ack'
+
+        self.client.receipt = AsyncMock(side_effect=control_receipt)
+        await recover_acks(self.client, self.ledger, (TimeoutError,))
+        self.connection.request.assert_awaited_once_with(self.message.reply, b'+ACK', timeout=1)
+        self.client.receipt.assert_awaited_once_with(self.id, 'acked')
+        self.assertEqual({row['id']: row['ack_state'] for row in self.rows()},
+                         {self.id: 'acked', other_id: 'ack_intent'})
+
     async def test_enrollment_proof_gates_broker_ack_and_retries_without_second_handoff(self):
         envelope = dict(json.loads(self.message.data), kind='system', body='CSL onboarding delivery test.')
         self.message.data = encode(dict(envelope, **{'from': 'csl-control'})).encode()
