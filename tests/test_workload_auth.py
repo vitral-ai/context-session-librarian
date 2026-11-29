@@ -18,7 +18,7 @@ import urllib.parse
 import urllib.error
 
 from csl_sync_state import SyncError, exclusive
-from csl_workload_auth import CONNECT_ISSUER, DEVICE_GRANT, MANAGED_AUDIENCE, WorkloadTokens
+from csl_workload_auth import CONNECT_ISSUER, DEVICE_GRANT, MANAGED_AUDIENCE, STABLE_MANAGED_AUDIENCE, WorkloadTokens
 from csl_sync_http import HTTP
 from csl_workload_http import Origin, WorkloadHTTP
 from csl_workload_identity import AUDIENCE, CLIENT_ID, SCOPES, WorkloadKey, b64, canonical, metadata, public_key
@@ -142,6 +142,57 @@ class WorkloadAuthTests(unittest.TestCase):
             'environment_id': '87654321-1234-4321-8432-123456789abc', 'generation': str(generation)})
         self.issuer.mutate_response = lambda r: r.update(device_id=device)
         return device
+
+    def stable_assignment(self, **overrides):
+        return self.assignment(**({
+            'aud': STABLE_MANAGED_AUDIENCE, 'mode': 'stable',
+            'assignment_id': '12345678-1234-4321-8432-123456789abc',
+            'jti': '23456789-1234-4321-8432-123456789abc',
+            'iat': self.clock.wall, 'exp': self.clock.wall+300,
+            'pool_image_id': '/subscriptions/529712b6-a2d8-44cc-a8df-d0a007996959'
+                '/resourcegroups/fixture/providers/microsoft.compute/galleries/fixture'
+                '/images/qualified/versions/1.0.0',
+        } | overrides))
+
+    def test_stable_v2_enrollment_preserves_assertion_proof_and_refresh(self):
+        device = self.stable_pool()
+        assertion = self.stable_assignment()
+        client = self.client()
+        client.enroll_managed(assertion)
+        self.assertEqual(client.status()['device_id'], device)
+        self.assertEqual(self.issuer.effects[0][1]['assignment_assertion'], assertion)
+        nonce = hashlib.sha256(b'vitral-managed-collector-v1\0' + assertion.encode()).digest()
+        self.assertEqual(self.key.proofs[0][0][2], nonce)
+        self.client().enroll_managed(assertion)
+        self.client().access_token(force_refresh=True)
+        self.assertEqual([kind for kind, _ in self.issuer.effects], ['managed', 'refresh'])
+        self.assertNotIn(assertion, json.dumps(self.journal()))
+
+    def test_stable_v2_malformed_claims_refuse_before_http(self):
+        cases = [
+            {'mode': 'legacy'}, {'mode': None}, {'pool_image_id': '/unqualified-shape'},
+            {'pool_image_id': '/SUBSCRIPTIONS/'+'a'*600},
+            {'assignment_id': '12345678-1234-4321-8432-123456789abC'},
+            {'assignment_id': None}, {'jti': None},
+            {'jti': '12345678-1234-4321-8432-123456789abc'},
+            {'iat': True}, {'exp': self.clock.wall+301}, {'exp': self.clock.wall},
+            {'generation': True}, {'generation': 2**64},
+            {'aud': 'vitral-tunnel-assignment-enroll-stable-v2'},
+            {'aud': [STABLE_MANAGED_AUDIENCE]}, {'aud': MANAGED_AUDIENCE},
+            {'iss': CONNECT_ISSUER}, {'owner_issuer': 'https://other.test'},
+            {'workload_jkt': b64(b'x'*32)},
+        ]
+        for overrides in cases:
+            with self.subTest(overrides=overrides):
+                with self.assertRaisesRegex(SyncError, 'workload_assignment_refused'):
+                    self.client().enroll_managed(self.stable_assignment(**overrides))
+                self.assertEqual(self.issuer.calls, [])
+                self.assertFalse((self.root/'auth/workload-auth.json').exists())
+
+    def test_connect_refuses_pool_stable_audience(self):
+        with self.assertRaisesRegex(SyncError, 'workload_assignment_refused'):
+            self.client().enroll_connect(self.stable_assignment(iss=CONNECT_ISSUER))
+        self.assertEqual(self.issuer.calls, [])
 
     def test_pool_device_survives_new_assignment_with_fresh_credentials(self):
         device = self.stable_pool()

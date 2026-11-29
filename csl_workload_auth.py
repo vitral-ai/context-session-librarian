@@ -22,6 +22,12 @@ from csl_workload_identity import AUDIENCE, CLIENT_ID, SCOPES, WorkloadKey, b64,
 
 DEVICE_GRANT = 'urn:ietf:params:oauth:grant-type:device_code'
 MANAGED_AUDIENCE = 'vitral-collector-assignment-enroll'
+STABLE_MANAGED_AUDIENCE = 'vitral-collector-assignment-enroll-stable-v2'
+POOL_IMAGE_ID = re.compile(
+    r'/subscriptions/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
+    r'/resourcegroups/[a-z0-9_.()-]+/providers/microsoft\.compute'
+    r'/galleries/[a-z0-9_.-]+/images/[a-z0-9_.-]+/versions/[0-9]+\.[0-9]+\.[0-9]+'
+)
 REPLAY_SECONDS = 30
 TERMINAL = {'invalid_grant', 'session_revoked', 'access_denied'}
 JOURNAL_FIELDS = {'version', 'binding', 'thumbprint', 'phase', 'boot', 'deadline', 'device_code', 'nonce',
@@ -49,6 +55,23 @@ def managed_binding(value):
             or type(generation) is not int or not 0 < generation < 2**64):
         raise ValueError('Invalid managed assignment')
     return value
+
+
+def managed_audience(claims, issuer):
+    if claims['aud'] == STABLE_MANAGED_AUDIENCE:
+        image = claims.get('pool_image_id')
+        assignment, request = claims.get('assignment_id'), claims.get('jti')
+        if (issuer != POOL_ISSUER or claims.get('mode') != 'stable'
+                or not isinstance(image, str) or len(image) > 512
+                or POOL_IMAGE_ID.fullmatch(image) is None
+                or not isinstance(assignment, str) or str(UUID(assignment)) != assignment
+                or not isinstance(request, str) or str(UUID(request)) != request or request == assignment
+                or type(claims.get('iat')) is not int or type(claims.get('exp')) is not int
+                or not 0 < claims['exp'] - claims['iat'] <= 300):
+            raise ValueError('Invalid stable pool assignment')
+    elif (claims['aud'] != MANAGED_AUDIENCE
+          or any(key in claims for key in ('mode', 'pool_image_id', 'assignment_id'))):
+        raise ValueError('Invalid managed assignment audience')
 
 
 def boot_clock():
@@ -251,9 +274,10 @@ class WorkloadTokens:
                 if len(token_text(assertion)) > 8192:
                     raise ValueError()
                 claims = jwt_payload(assertion)
+                managed_audience(claims, issuer)
                 assignment = managed_binding({key: claims[key] for key in ('environment_id', 'generation')})
                 account = claims['sub']
-                if (claims['iss'] != issuer or claims['aud'] != MANAGED_AUDIENCE
+                if (claims['iss'] != issuer
                         or claims['owner_issuer'] != self.origin.issuer or claims['workload_jkt'] != b64(thumb)
                         or not re.fullmatch(r'[a-f0-9]{24}', account)):
                     raise ValueError()
