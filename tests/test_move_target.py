@@ -9,7 +9,7 @@ from zipfile import ZipFile
 
 from csl_bridge_store import BridgeError
 from csl_move_package import package_path
-from csl_move_target import import_target, launch_target, preflight_target
+from csl_move_target import import_target, launch_target, preflight_target, stage_target
 from csl_transfer import FORMAT
 
 
@@ -19,6 +19,28 @@ OPERATION = '1ecb0e3c-3b14-4cc8-97ef-bf6b6bfa0bbf'
 
 
 class MoveTargetTests(unittest.TestCase):
+    def test_stage_preserves_target_identity_before_waiting_for_native_readiness(self):
+        with (TemporaryDirectory() as directory,
+              patch('csl_move_target.import_target', return_value=TARGET) as imported,
+              patch('csl_move_target.native_ready', side_effect=[False, False, True]),
+              patch('csl_move_target.launch_target', return_value={'state': 'started'}) as launch):
+            args = (directory, OPERATION, 'threadripper', 'codex', SOURCE, '/project', '/login')
+            self.assertEqual(stage_target(*args)['step'], 'target_ready')
+            self.assertEqual(stage_target(*args)['thread'], TARGET)
+            self.assertEqual(stage_target(*args), {'state': 'ready', 'thread': TARGET})
+            imported.assert_called_once()
+            launch.assert_called_once()
+
+    def test_stage_does_not_duplicate_an_unconfirmed_import(self):
+        with (TemporaryDirectory() as directory,
+              patch('csl_move_target.import_target', side_effect=OSError) as imported):
+            args = (directory, OPERATION, 'threadripper', 'codex', SOURCE, '/project', '/login')
+            with self.assertRaises(OSError):
+                stage_target(*args)
+            with self.assertRaisesRegex(BridgeError, 'import outcome unconfirmed'):
+                stage_target(*args)
+            imported.assert_called_once()
+
     def test_laptop_requires_owner_terminal_without_starting_tmux(self):
         with patch('csl_move_target.subprocess.run') as start:
             result = launch_target('laptop', 'codex', TARGET, '/project', OPERATION, runtime='/bridge/app.sock')

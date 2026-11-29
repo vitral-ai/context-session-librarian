@@ -11,8 +11,10 @@ import tempfile
 from types import SimpleNamespace
 from zipfile import BadZipFile, ZipFile
 
-from csl_bridge_store import BridgeError, identifier
+from csl_bridge_rpc import Runtime, RuntimeRejected, RuntimeUnavailable
+from csl_bridge_store import BridgeError, encode, identifier
 from csl_move_package import package_path, package_reader
+from csl_nats_machine import read_private, write_private
 
 
 def preflight_target(provider, cwd, login, runtime=None):
@@ -97,3 +99,52 @@ def launch_target(machine, provider, target, cwd, operation, **options):
     if process.returncode:
         raise BridgeError('Move target startup unconfirmed; verify native readiness before retry')
     return {'state': 'started', 'session': target, 'socket': socket_name}
+
+
+def native_ready(provider, session, runtime, claude_config):
+    session = identifier(session)
+    try:
+        if provider == 'claude':
+            from csl_bridge_claude_notify import wake_incarnation
+            return bool(wake_incarnation(session, claude_config))
+        connection = Runtime(runtime)
+        try:
+            thread = connection.call('thread/read', {'threadId': session}, timeout=2)['thread']
+            return thread['id'] == session and thread['status']['type'] in ('idle', 'active')
+        finally:
+            connection.close()
+    except (BridgeError, OSError, RuntimeRejected, RuntimeUnavailable):
+        return False
+
+
+def stage_target(packages, operation, machine, provider, source, cwd, login, *, runtime=None,
+                 claude_config=None, settings=None, model=None, permission_mode=None):
+    manifest = package_path(packages, 'incoming', operation).with_suffix('.target.json')
+    pinned = {'machine': machine, 'provider': provider, 'source': identifier(source), 'cwd': str(cwd)}
+    try:
+        state = read_private(manifest)
+    except FileNotFoundError:
+        # An interrupted native import may leave a history. Never silently fork
+        # a second copy under the same operation if its result was lost.
+        state = {'request': pinned, 'phase': 'importing'}
+        write_private(manifest, encode(state))
+        target = import_target(packages, operation, provider, source, cwd, login, runtime=runtime)
+        state.update(target=target, phase='imported')
+        write_private(manifest, encode(state))
+    if state['request'] != pinned:
+        raise BridgeError('Move target operation is already bound to different inputs')
+    if state['phase'] == 'importing':
+        raise BridgeError('Move target import outcome unconfirmed')
+    target = identifier(state['target'])
+    if native_ready(provider, target, runtime, claude_config):
+        return {'state': 'ready', 'thread': target}
+    if state['phase'] == 'starting':
+        return {'state': 'busy', 'step': 'target_ready', 'thread': target}
+    if machine == 'threadripper':
+        state['phase'] = 'starting'
+        write_private(manifest, encode(state))
+    started = launch_target(machine, provider, target, cwd, operation, runtime=runtime, settings=settings,
+                            model=model, permission_mode=permission_mode)
+    if started['state'] == 'owner_start':
+        return dict(started, thread=target)
+    return {'state': 'busy', 'step': 'target_ready', 'thread': target}
