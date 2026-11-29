@@ -72,18 +72,33 @@ async def check(client, *, agent=None, machine=None):
     async def one(target):
         check_id = str(uuid.uuid4())
         result = {'id': check_id, 'state': 'unconfirmed', 'times': {}}
+        create = {'id': check_id, 'to': target}
+        lookup = {'id': check_id}
+        query = create
         try:
-            result = await request({'id': check_id, 'to': target})
-            while result['state'] not in ('replied', 'failed') and loop.time() < deadline:
-                await asyncio.sleep(0.5)
-                result = await request({'id': check_id})
-        except ControlRejected as error:
-            return {'agent': target, 'id': check_id, 'state': 'failed', 'step': error.code,
-                    'times': result.get('times', {})}
-        except (NatsTimeout, OSError):
+            async with asyncio.timeout_at(deadline):
+                while result['state'] not in ('replied', 'failed'):
+                    try:
+                        response = await request(query)
+                    except ControlRejected as error:
+                        if query is lookup and error.code == 'not_found':
+                            query = create
+                        else:
+                            return {'agent': target, 'id': check_id, 'state': 'failed', 'step': error.code,
+                                    'times': result.get('times', {})}
+                    except (NatsTimeout, OSError):
+                        # The create may have landed. Read the same ID first, then
+                        # replay that exact create if control has no record.
+                        query = lookup
+                    else:
+                        if response.get('id') != check_id:
+                            raise BridgeError('NATS check receipt has a different ID')
+                        result = dict(response, times={**result.get('times', {}), **response.get('times', {})})
+                        query = lookup
+                    if result['state'] not in ('replied', 'failed'):
+                        await asyncio.sleep(0.5)
+        except TimeoutError:
             pass
-        if result.get('id') != check_id:
-            raise BridgeError('NATS check receipt has a different ID')
         times = result.get('times', {})
         step = result.get('step')
         if result['state'] not in ('replied', 'failed'):

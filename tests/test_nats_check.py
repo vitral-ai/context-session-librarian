@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import uuid
 
 from csl_bridge_store import BridgeError
-from csl_nats import receive_one
+from csl_nats import ControlRejected, receive_one
 from csl_nats_check import check, readiness
 
 
@@ -75,3 +75,27 @@ class CheckTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(requests[0], {'machine': 'laptop'})
         self.assertEqual([row['agent'] for row in result['agents']], ['one', 'two'])
         self.assertEqual(result['agents'][1]['times'], {'delivered': 'a', 'acked': 'b', 'replied': 'c'})
+
+
+    async def test_lost_create_receipt_and_transient_lookups_keep_the_same_check_id(self):
+        attempts = []
+
+        async def request(operation, body, **kwargs):
+            attempts.append(body)
+            if len(attempts) in (1, 4):
+                raise TimeoutError
+            if len(attempts) == 2:
+                raise ControlRejected('not_found', 'Check unavailable')
+            if len(attempts) == 3:
+                return {'id': body['id'], 'state': 'queued', 'times': {'queued': 'a'}}
+            return {'id': body['id'], 'state': 'replied', 'times': {'acked': 'b'}}
+
+        self.client.request.side_effect = request
+        with (patch.dict(sys.modules, {'nats.errors': SimpleNamespace(TimeoutError=TimeoutError)}),
+              patch('csl_nats_check.asyncio.sleep', AsyncMock())):
+            result = await check(self.client, agent='worker')
+        self.assertEqual(attempts[0], attempts[2])
+        self.assertEqual(attempts[1], attempts[3])
+        self.assertEqual({entry['id'] for entry in attempts}, {attempts[0]['id']})
+        self.assertEqual(result['agents'][0]['times'], {'queued': 'a', 'acked': 'b'})
+        self.assertEqual(result['agents'][0]['state'], 'replied')
