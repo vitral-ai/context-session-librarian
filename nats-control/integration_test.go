@@ -1703,6 +1703,110 @@ func TestOperatorMode(t *testing.T) {
 		})
 	}
 
+	t.Run("PublishedHierarchy", func(t *testing.T) {
+		coordinator := register("hierarchy-orch", "orchestrator")
+		worker := register("hierarchy-worker", "worker")
+		updates, err := worker.SubscribeSync("csl.vi.agent.hierarchy-worker.wake")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer updates.Unsubscribe()
+		if err := worker.FlushWithContext(ctx); err != nil {
+			t.Fatal(err)
+		}
+		policy := hierarchyPolicy{Owner: "Luis", Orchestrators: map[string]delegationEntry{
+			"hierarchy-orch": {Lane: "CSL comms", Since: "2026-11-29", Scopes: []string{"Pairs and onboarding"}},
+		}}
+		set := map[string]any{"action": "delegations-set", "delegations": policy}
+		call(worker, "ctl.admin.hierarchy-worker", set, "forbidden")
+		bad := hierarchyPolicy{Owner: "Luis", Orchestrators: map[string]delegationEntry{
+			"hierarchy-worker": {Lane: "CSL comms", Since: "2026-11-29"},
+		}}
+		call(owner, "ctl.admin.owner", map[string]any{"action": "delegations-set", "delegations": bad}, "invalid")
+		admin(set)
+		read := func(revision uint64) hierarchyDocument {
+			var result hierarchyDocument
+			raw := call(worker, "ctl.hierarchy.hierarchy-worker", map[string]uint64{"revision": revision}, "")
+			if err := json.Unmarshal(raw, &result); err != nil || result.Revision == 0 {
+				t.Fatalf("invalid hierarchy response: %s", raw)
+			}
+			return result
+		}
+		hint := func(revision uint64) {
+			t.Helper()
+			message, err := updates.NextMsgWithContext(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var fields map[string]uint64
+			if err := json.Unmarshal(message.Data, &fields); err != nil || fields["hierarchy_revision"] != revision || len(fields) != 1 {
+				t.Fatalf("unexpected hierarchy hint: %s", message.Data)
+			}
+		}
+		first := read(0)
+		for _, expected := range []string{"Luis alone decides", "CSL comms (since 2026-11-29)", "hierarchy-worker (worker, fixture)"} {
+			if !strings.Contains(first.Markdown, expected) {
+				t.Fatalf("hierarchy omitted %q: %s", expected, first.Markdown)
+			}
+		}
+		hint(first.Revision)
+		if same := read(first.Revision); same.Revision != first.Revision || same.Markdown != "" {
+			t.Fatalf("unchanged revision returned the document: %#v", same)
+		}
+		admin(map[string]any{"action": "set-coordinators", "name": "hierarchy-worker", "coordinators": []string{"hierarchy-orch"}})
+		call(coordinator, "ctl.set-reviewer.hierarchy-orch", map[string]string{"name": "hierarchy-worker"}, "")
+		if err := service.Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+		next := read(first.Revision)
+		if next.Revision <= first.Revision || !strings.Contains(next.Markdown, "coordinators hierarchy-orch. Reviewer for hierarchy-orch.") {
+			t.Fatalf("registry change did not advance hierarchy: %#v", next)
+		}
+		hint(next.Revision)
+		admin(set)
+		if same := read(next.Revision); same.Revision != next.Revision || same.Markdown != "" {
+			t.Fatalf("identical policy unexpectedly republished the file: %#v", same)
+		}
+		for i := range 480 {
+			name := fmt.Sprintf("hierarchy-growth-%03d", i)
+			agent := Agent{Role: "worker", CLI: "codex", Machine: strings.Repeat("x", 120), Delivery: "immediate"}
+			if err := writeState(ctx, service.state, "agent."+name, agent, 0); err != nil {
+				t.Fatal(err)
+			}
+		}
+		paged := read(next.Revision)
+		if paged.Revision <= next.Revision || paged.NextOffset == 0 || paged.NextOffset != len(paged.Markdown) {
+			t.Fatalf("roster growth did not publish a new paged revision: %d offset %d", paged.Revision, paged.NextOffset)
+		}
+		follow := func(revision uint64, offset int, expected string) hierarchyDocument {
+			t.Helper()
+			raw := call(worker, "ctl.hierarchy.hierarchy-worker", map[string]any{"revision": revision, "offset": offset}, expected)
+			var page hierarchyDocument
+			if err := json.Unmarshal(raw, &page); err != nil || len(raw) > maxHierarchy {
+				t.Fatalf("invalid encoded page with %d bytes: %v", len(raw), err)
+			}
+			return page
+		}
+		follow(paged.Revision, 10000000, "invalid")
+		joined := paged.Markdown
+		for offset := paged.NextOffset; offset != 0; {
+			page := follow(paged.Revision, offset, "")
+			if page.Revision != paged.Revision || page.Restart || page.Markdown == "" {
+				t.Fatal("failed to continue across hierarchy pages")
+			}
+			joined += page.Markdown
+			offset = page.NextOffset
+		}
+		if len(joined) <= maxHierarchy || !strings.Contains(joined, "hierarchy-growth-479") {
+			t.Fatal("paged hierarchy omitted valid roster growth")
+		}
+		register("hierarchy-after-page", "worker")
+		restart := follow(paged.Revision, paged.NextOffset, "")
+		if !restart.Restart || restart.Revision <= paged.Revision || restart.Markdown != "" {
+			t.Fatalf("changed document did not require restart: %#v", restart)
+		}
+	})
+
 	t.Run("ScopedOwnerDelegate", func(t *testing.T) {
 		ordinary := register("comms-orchestrator", "orchestrator")
 		register("delegated-worker-a", "worker")
