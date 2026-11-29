@@ -166,6 +166,12 @@ def command(args, csl):
                 if not getattr(args, 'follow', False): return
                 time.sleep(args.interval)
         if action == 'watch':
+            notice_from = getattr(args, 'notice_from', None)
+            notice_machine = getattr(args, 'notice_machine', None)
+            if (notice_from or notice_machine) and not all(
+                    isinstance(value, str) and re.fullmatch(r'[a-z0-9][a-z0-9-]{1,62}', value)
+                    for value in (notice_from, notice_machine)):
+                raise SyncError('invalid_stop_notice_config')
             settings = state.get('settings', {})
             if not settings.get('enabled') or not Tokens(state.root, settings).status()['signed_in']:
                 raise SyncError('sign_in_required')
@@ -290,6 +296,8 @@ def command(args, csl):
         if state is not None and args.sync_action not in ('status', 'attest-installation', 'recover-connect-enrollment'): state.set('last_error', error.code)
         print(json.dumps({'state': 'stopped', 'error': error.code, 'retryable': error.retryable}), file=sys.stderr)
         if args.sync_action == 'watch' and not error.retryable and error.code != 'collector_busy':
+            from csl_sync_watch import send_stop_notice
+            send_stop_notice(args, error.code)
             raise SystemExit(WATCH_TERMINAL_EXIT) from None
         raise SystemExit((75 if error.retryable or error.code == 'collector_busy' else 1) if attesting else 2) from None
     except KeyboardInterrupt:
@@ -470,7 +478,12 @@ def add_commands(subparsers, csl):
         runner.add_argument('--days', type=positive, default=30)
         runner.add_argument('--all', action='store_true', help='Include older sessions too, except explicit exclusions.')
         runner.add_argument('--provider', dest='providers', action='append', choices=PROVIDERS)
-        if action == 'watch': runner.add_argument('--interval', type=positive, default=30)
+        if action == 'watch':
+            runner.add_argument('--interval', type=positive, default=30)
+            runner.add_argument('--notice-from', help='Locally enrolled CSL agent for the terminal stop notice.')
+            runner.add_argument('--notice-machine', help='Machine label included in the terminal stop notice.')
+            runner.add_argument('--notice-csl', type=Path, default=Path.home() / '.local' / 'bin' / 'csl',
+                                help='Local NATS-enabled CSL launcher for sending watchdog notices.')
     parser.set_defaults(func=lambda args: command(args, csl))
 
 
