@@ -116,6 +116,7 @@ class Connector:
         self.agents, self.peers = self.store.agents(), self.configured_peers()
         self.factory = runtime_factory
         self.runtime = None
+        self.nats_receivers = None
         self.attached_threads = None
         self.stop = threading.Event()
         self.changed = threading.Condition()
@@ -783,6 +784,11 @@ class Connector:
         if not isinstance(request, dict) or not isinstance(request.get('local_op'), str):
             raise BridgeError('Invalid local operation')
         op = request['local_op']
+        if op in ('_move_pause', '_move_resume') and set(request) == {'local_op', 'agent', 'session', 'operation'}:
+            if self.nats_receivers is None:
+                raise BridgeError('NATS adapter is not configured')
+            return self.nats_receivers.move_pause(request['agent'], request['session'], request['operation'],
+                                                 resume=op == '_move_resume')
         if op == '_hub_delivery' and set(request) == {'local_op', 'packet'}:
             from csl_agents import deliver
             return deliver(self, request['packet'])

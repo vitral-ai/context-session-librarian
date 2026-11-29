@@ -565,6 +565,27 @@ class Ledger:
             AND ack_broker=? ORDER BY delivered_at LIMIT 32''', (*self.key, self.thread, broker))
 
 
+def drained(ledger, claude):
+    rows = ledger.store.rows('''SELECT id,ack_state FROM nats_delivered
+        WHERE tenant=? AND agent=? AND thread=?''', (*ledger.key, ledger.thread))
+    if any(row['ack_state'] != 'acked' for row in rows):
+        return False
+    acked = {row['id'] for row in rows}
+    if claude is None:
+        native = ledger.store.rows('''SELECT o.id FROM operations o
+            JOIN event_native_ids n ON n.id=o.id AND n.purpose='operation' AND n.binding=o.hash
+            WHERE n.thread=? AND o.peer=?''', (ledger.thread, NATIVE_PEER))
+        return all(row['id'] in acked for row in native)
+    members = ledger.store.rows('''SELECT member_id FROM nats_digest_members m JOIN nats_delivered d
+        ON (m.tenant,m.agent,m.digest_id)=(d.tenant,d.agent,d.id)
+        WHERE d.tenant=? AND d.agent=? AND d.thread=?''', (*ledger.key, ledger.thread))
+    mailbox = claude.store.rows('''SELECT id FROM nats_claude_inbox WHERE tenant=? AND agent=? AND session=?
+        UNION SELECT id FROM nats_claude_digests WHERE tenant=? AND agent=? AND session=?''',
+                               (*claude.route, *claude.route))
+    acked.update(row['member_id'] for row in members)
+    return all(row['id'] in acked for row in mailbox)
+
+
 def ci_completion_fingerprint(source, target, body):
     if source == CI_SOURCE:
         return hashlib.sha256(encode([source, target, body]).encode('utf-8')).hexdigest()
@@ -882,7 +903,8 @@ class ClaudePending:
                     self.messages.pop(message_id, None)
 
 
-async def receive_loop(connector, settings, agent, thread, config_path, claude=None, *, stop=None, ready=None):
+async def receive_loop(connector, settings, agent, thread, config_path, claude=None, *,
+                       stop=None, ready=None, drain=None):
     from functools import partial
     from nats.errors import Error, TimeoutError as NatsTimeout
     from csl_nats_renewal import renew_if_due
@@ -938,6 +960,10 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
                 if pending:
                     await pending.settle(client, ledger, deliver, errors)
                     fetch_size = min(fetch_size, CLAUDE_PENDING_LIMIT - len(pending.messages))
+                if drain is not None and (request := drain.request) is not None:
+                    fetch_size = 0
+                    if not request.is_set() and (pending is None or not pending.messages) and drained(ledger, claude):
+                        request.set()
                 if fetch_size:
                     try:
                         messages = await inbox.fetch(fetch_size, timeout=2)
@@ -985,6 +1011,7 @@ def start(connector, config_path):
     from csl_nats_machine import Machine, Receivers, provision_loop
 
     receivers = Receivers(connector, config_path)
+    connector.nats_receivers = receivers
     machine = Machine(receivers, machine_config) if machine_config else None
     if machine:
         failed = machine.resume_pending()
@@ -1005,15 +1032,16 @@ def start(connector, config_path):
         connector.spawn(lambda: asyncio.run(provision_loop(machine, settings)))
 
 
-def run_receiver(connector, settings, name, endpoint, config_path, stop, ready):
+def run_receiver(connector, settings, name, endpoint, config_path, stop, ready, drain):
     thread = endpoint['session']
     if endpoint.get('cli') != 'claude':
-        asyncio.run(receive_loop(connector, settings, name, thread, config_path, stop=stop, ready=ready))
+        asyncio.run(receive_loop(connector, settings, name, thread, config_path, stop=stop, ready=ready, drain=drain))
         return
     store = Store(endpoint['mailbox_home'])
     try:
         inbox = ClaudeInbox(store, settings['tenant'], name, thread)
-        asyncio.run(receive_loop(connector, settings, name, thread, config_path, inbox, stop=stop, ready=ready))
+        asyncio.run(receive_loop(connector, settings, name, thread, config_path, inbox,
+                                 stop=stop, ready=ready, drain=drain))
     finally:
         store.close()
 
