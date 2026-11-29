@@ -2146,6 +2146,86 @@ func TestOperatorMode(t *testing.T) {
 
 		assertBrokerDenies(ordinary, subject)
 		assertBrokerDenies(delegate, "csl.vi.ctl.admin.owner")
+		t.Run("DrainLease", func(t *testing.T) {
+			now := time.Now().UTC().Truncate(time.Second)
+			service.mu.Lock()
+			originalClock := service.clock
+			service.clock = func() time.Time { return now }
+			service.mu.Unlock()
+			t.Cleanup(func() {
+				service.mu.Lock()
+				service.clock = originalClock
+				service.mu.Unlock()
+			})
+			read := func(conn *nats.Conn, subject string, req map[string]any, id, state string) drainReceipt {
+				t.Helper()
+				var response drainReceipt
+				raw := call(conn, subject, req, "")
+				if err := json.Unmarshal(raw, &response); err != nil || response.Machine != req["machine"] ||
+					response.ID != id || response.State != state || !response.Now.Equal(now) {
+					t.Fatalf("unexpected drain receipt: %s", raw)
+				}
+				return response
+			}
+			const ownerSubject = "ctl.admin.owner"
+			delegateSubject := "delegated.comms-orchestrator"
+			laptop, tr := randomID(), randomID()
+			laptopStatus := map[string]any{"action": "drain", "mode": "status", "machine": "laptop"}
+			read(owner, ownerSubject, laptopStatus, "", "idle")
+			if _, err := service.state.Get(ctx, drainKey); !errors.Is(err, jetstream.ErrKeyNotFound) {
+				t.Fatalf("status should not create a lease record: %v", err)
+			}
+			deadline := now.Add(10 * time.Minute)
+			acquire := map[string]any{"action": "drain", "mode": "acquire", "id": laptop, "machine": "laptop", "until": deadline}
+			if got := read(delegate, delegateSubject, acquire, laptop, "active"); !got.ExpiresAt.Equal(deadline) {
+				t.Fatalf("wrong deadline: %s", got.ExpiresAt)
+			}
+			before, err := service.state.Get(ctx, drainKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			read(delegate, delegateSubject, acquire, laptop, "active")
+			if after, err := service.state.Get(ctx, drainKey); err != nil || after.Revision() != before.Revision() {
+				t.Fatalf("exact acquire replay updated the lease: %v", err)
+			}
+			second := map[string]any{"action": "drain", "mode": "acquire", "id": tr, "machine": "threadripper", "until": deadline}
+			call(owner, ownerSubject, second, "forbidden")
+			second["force"] = true
+			call(delegate, delegateSubject, second, "forbidden")
+			second["until"] = now.Add(maxDrain + time.Second)
+			call(owner, ownerSubject, second, "invalid")
+			second["until"] = now.Add(5 * time.Minute)
+			read(owner, ownerSubject, second, tr, "active")
+			logged, err := os.ReadFile(auditPath)
+			if err != nil || !bytes.Contains(logged, []byte(`"lease_id":"`+tr+`","force":true`)) {
+				t.Fatalf("owner force was not audited: %v", err)
+			}
+			renew := map[string]any{"action": "drain", "mode": "renew", "id": laptop, "machine": "laptop", "until": now.Add(maxDrain)}
+			call(delegate, delegateSubject, renew, "forbidden")
+			release := map[string]any{"action": "drain", "mode": "release", "id": tr, "machine": "threadripper"}
+			read(owner, ownerSubject, release, tr, "released")
+			read(owner, ownerSubject, release, tr, "released")
+			replacement := randomID()
+			read(owner, ownerSubject, map[string]any{"action": "drain", "mode": "acquire", "id": replacement,
+				"machine": "threadripper", "until": deadline, "force": true}, replacement, "active")
+			call(owner, ownerSubject, second, "forbidden")
+			call(owner, ownerSubject, release, "forbidden")
+			read(owner, ownerSubject, map[string]any{"action": "drain", "mode": "release", "id": replacement,
+				"machine": "threadripper"}, replacement, "released")
+			read(delegate, delegateSubject, renew, laptop, "active")
+			read(delegate, delegateSubject, renew, laptop, "active")
+			read(delegate, delegateSubject, acquire, laptop, "active")
+			service.mu.Lock()
+			now = now.Add(maxDrain)
+			service.mu.Unlock()
+			read(owner, ownerSubject, laptopStatus, laptop, "expired")
+			call(delegate, delegateSubject, renew, "forbidden")
+			second["id"] = randomID()
+			second["until"] = now.Add(time.Minute)
+			delete(second, "force")
+			read(owner, ownerSubject, second, second["id"].(string), "active")
+			call(owner, ownerSubject, release, "forbidden")
+		})
 		t.Run("MoveRetentionAudit", func(t *testing.T) {
 			const name = "move-retention-worker"
 			var credential credentials
