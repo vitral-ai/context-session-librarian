@@ -1,0 +1,141 @@
+from pathlib import Path
+import socket
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+import uuid
+
+from csl_bridge_engine import claim_connector
+from csl_bridge_hooks import surface_nats
+from csl_bridge_store import Store, encode
+from csl_nats import ClaudeInbox, Ledger
+
+
+class ClaudeFallbackTests(unittest.TestCase):
+    def setUp(self):
+        try:
+            from nats.errors import TimeoutError
+        except ImportError:
+            self.skipTest('Requires nats-py')
+        self.timeout = TimeoutError
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        self.home = root / 'connector'
+        self.mailbox = root / 'claude'
+        self.config = root / 'nats.json'
+        self.session = str(uuid.uuid4())
+        for path in (self.home, self.mailbox):
+            store = Store(path, create=True)
+            self.addCleanup(store.close)
+            if path == self.mailbox:
+                with store.transaction() as db:
+                    db.execute('INSERT INTO agents VALUES (?,?)', ('worker', self.session))
+                self.claude_store = store
+            else:
+                self.connector_store = store
+        self.inbox = ClaudeInbox(self.claude_store, 'vi', 'worker', self.session)
+        self.events = []
+        self.outputs = []
+        self.member = {
+            'v': 1, 'id': str(uuid.uuid4()), 'kind': 'message', 'from': 'alice', 'to': 'worker',
+            'body': 'Offline Claude digest member', 'urgency': 'normal',
+        }
+        self.digest = dict(self.member, id=str(uuid.uuid4()), kind='digest', body='',
+                           items=[self.member], **{'from': 'csl-control'})
+        self.frame = SimpleNamespace(
+            subject='csl.vi.agent.worker.inbox', reply='$JS.ACK.CSL_MSG.agent-worker.1.42.2.1234.0',
+            data=encode(self.digest).encode(), in_progress=AsyncMock(),
+            ack_sync=AsyncMock(side_effect=lambda **_: self.events.append(('broker_ack', self.digest['id']))),
+        )
+        self.subscription = SimpleNamespace(fetch=AsyncMock(return_value=[self.frame]))
+        self.client = SimpleNamespace(
+            root='csl.vi', agent='worker', consumer='agent-worker', broker='east', consumer_created='first',
+            connection=SimpleNamespace(close=AsyncMock()),
+            pull=AsyncMock(return_value=self.subscription),
+            request=AsyncMock(return_value={'expired': [], 'busy': []}),
+            receipt=AsyncMock(side_effect=lambda ident, state, **_: self.events.append((state, ident))),
+        )
+        self.endpoint = {'session': self.session, 'cli': 'claude', 'mailbox_home': str(self.mailbox),
+                         'credentials': str(root / 'fixture.creds'), 'claude_config': str(root)}
+        self.settings = {'connector_home': self.home, 'tenant': 'vi', 'agents': {'worker': self.endpoint}}
+        self.enterContext(patch('csl_nats_claude_fallback.config', return_value=self.settings))
+        self.connect = self.enterContext(patch('csl_nats_claude_fallback.Client.connect_active',
+                                               new=AsyncMock(return_value=self.client)))
+
+    def hook(self, event='PostToolUse'):
+        def emit(value):
+            self.events.append(('render', None))
+            self.outputs.append(value)
+
+        surface_nats(self.mailbox, 'vi', 'worker', event,
+                     {'session_id': self.session, 'hook_event_name': event}, 10, emit, str(self.config))
+
+    def test_broker_pull_uses_existing_mailbox_and_ack_ledger(self):
+        self.hook()
+        self.connect.assert_awaited_once_with(self.settings, 'worker')
+        self.subscription.fetch.assert_awaited_once_with(10, timeout=.5)
+        self.assertEqual(len(self.outputs), 1)
+        self.assertIn(self.member['body'], self.outputs[0])
+        for ident in (self.member['id'], self.digest['id']):
+            self.assertLess(self.events.index(('delivered', ident)), self.events.index(('render', None)))
+            self.assertLess(self.events.index(('render', None)), self.events.index(('broker_ack', self.digest['id'])))
+            self.assertLess(self.events.index(('broker_ack', self.digest['id'])), self.events.index(('acked', ident)))
+        ledger = Ledger(self.connector_store, 'vi', 'worker', self.session)
+        self.assertTrue(ledger.broker_confirmed(self.digest['id'], 'east'))
+        self.hook()  # authentic redelivery after another hook, with the same persisted store
+        self.assertEqual(len(self.outputs), 1)
+        self.frame.ack_sync.assert_awaited()
+
+    def test_live_socket_or_connector_lock_suppresses_the_broker_pull(self):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+            server.bind(str(self.home / 'connector.sock'))
+            server.listen(2)
+            self.hook()
+        with claim_connector(self.home):
+            self.hook()
+        self.connect.assert_not_awaited()
+
+    def test_paused_source_or_mismatched_session_cannot_pull(self):
+        self.assertTrue(self.inbox.move_guard(str(uuid.uuid4()), pause=True))
+        self.hook()
+        self.connect.assert_not_awaited()
+        with self.claude_store.transaction() as db:
+            db.execute('UPDATE nats_claude_turns SET move_operation=NULL')
+        self.endpoint['session'] = str(uuid.uuid4())
+        self.hook()
+        self.connect.assert_not_awaited()
+
+    def test_broker_failure_still_surfaces_local_rows_once(self):
+        from csl_nats import delivery_fingerprint
+
+        self.inbox.stage(self.member, delivery_fingerprint(self.member), config_path=self.config)
+        self.connect.side_effect = OSError('unavailable')
+        self.hook()
+        self.hook()
+        self.assertEqual(len(self.outputs), 1)
+        self.assertIn(self.member['body'], self.outputs[0])
+        self.frame.ack_sync.assert_not_awaited()
+
+    def test_reopens_confirmed_broker_ack_without_replaying_native_output(self):
+        record = self.client.receipt.side_effect
+
+        def fail_control_ack(ident, state, **options):
+            if state == 'acked':
+                raise OSError('control unavailable after broker ACK')
+            return record(ident, state, **options)
+
+        self.client.receipt.side_effect = fail_control_ack
+        self.hook()
+        ledger = Ledger(self.connector_store, 'vi', 'worker', self.session)
+        row, = ledger.pending('east', 'first')
+        self.assertEqual(row['ack_state'], 'broker_acked')
+        self.frame.ack_sync.assert_awaited_once()
+
+        self.subscription.fetch.return_value = []
+        self.client.receipt.side_effect = record
+        self.hook()
+        self.assertEqual(len(self.outputs), 1)
+        self.frame.ack_sync.assert_awaited_once()
+        self.assertEqual(ledger.pending('east', 'first'), [])
