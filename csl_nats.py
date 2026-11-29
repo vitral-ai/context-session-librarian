@@ -503,6 +503,8 @@ class Ledger:
                 db.execute('ALTER TABLE nats_delivered ADD COLUMN member_schema INTEGER NOT NULL DEFAULT 0')
             if 'enrollment_test' not in columns:
                 db.execute('ALTER TABLE nats_delivered ADD COLUMN enrollment_test INTEGER NOT NULL DEFAULT 0')
+            if 'check_step' not in columns:
+                db.execute('ALTER TABLE nats_delivered ADD COLUMN check_step TEXT')
 
     def get(self, message_id, fingerprint, legacy=None, members=()):
         rows = self.store.rows('SELECT * FROM nats_delivered WHERE tenant=? AND agent=? AND id=?',
@@ -529,11 +531,13 @@ class Ledger:
                                (*self.key, self.thread, encode(members)))
         return {row['member_id']: row['turn'] for row in rows}
 
-    def delivered(self, message_id, fingerprint, turn, members=(), *, enrollment_test=False):
+    def delivered(self, message_id, fingerprint, turn, members=(), *, enrollment_test=False, check_step=None):
         with self.store.transaction() as db:
             db.execute('''INSERT INTO nats_delivered
-                (tenant,agent,id,thread,fingerprint,turn,delivered_at,member_schema,enrollment_test) VALUES (?,?,?,?,?,?,?,1,?)''',
-                       (*self.key, message_id, self.thread, fingerprint, identifier(turn), int(time.time()), enrollment_test))
+                (tenant,agent,id,thread,fingerprint,turn,delivered_at,member_schema,enrollment_test,check_step)
+                VALUES (?,?,?,?,?,?,?,1,?,?)''',
+                       (*self.key, message_id, self.thread, fingerprint, identifier(turn), int(time.time()),
+                        enrollment_test, check_step))
             db.executemany('INSERT INTO nats_digest_members VALUES (?,?,?,?)',
                            ((*self.key, message_id, member) for member in members))
 
@@ -554,7 +558,7 @@ class Ledger:
             AND ack_state IN ('broker_acked','acked')''', (*self.key, message_id, self.thread, broker)))
 
     def pending(self, broker):
-        return self.store.rows('''SELECT id,ack_state,ack_subject,enrollment_test FROM nats_delivered
+        return self.store.rows('''SELECT id,ack_state,ack_subject,enrollment_test,check_step FROM nats_delivered
             WHERE tenant=? AND agent=? AND thread=? AND ack_state IN ('ack_intent','broker_acked')
             AND ack_broker=? ORDER BY delivered_at LIMIT 32''', (*self.key, self.thread, broker))
 
@@ -726,10 +730,13 @@ def validate_ack_subject(subject, consumer):
     return subject
 
 
-async def confirm_acked(client, ledger, message_id, *, enrollment_test=False):
+async def confirm_acked(client, ledger, message_id, *, enrollment_test=False, check_step=None):
     if not enrollment_test:
         for receipt_id in ledger.receipt_ids(message_id):
             await client.receipt(receipt_id, 'acked')
+    if check_step is not None:
+        from csl_nats_check import confirm
+        await confirm(client, message_id, check_step)
     ledger.mark(message_id, 'acked', client.broker)
 
 
@@ -740,7 +747,8 @@ async def recover_acks(client, ledger, expected_errors):
                 subject = validate_ack_subject(row['ack_subject'], client.consumer)
                 await client.connection.request(subject, b'+ACK', timeout=1)
                 ledger.mark(row['id'], 'broker_acked', client.broker)
-            await confirm_acked(client, ledger, row['id'], enrollment_test=bool(row['enrollment_test']))
+            await confirm_acked(client, ledger, row['id'], enrollment_test=bool(row['enrollment_test']),
+                               check_step=row['check_step'])
         except expected_errors:
             LOG.debug('NATS acknowledgment still pending for %s', row['id'])
 
@@ -780,7 +788,7 @@ async def receive_one(client, ledger, message, deliver, *, retry_delay=60, woken
     envelope = json.loads(message.data)
     if isinstance(envelope, dict) and envelope.get('kind') == 'check' and check_probe is not None:
         from csl_nats_check import answer
-        return await answer(client, message, envelope, check_probe)
+        return await answer(client, ledger, message, envelope, subject, check_probe)
     members = delivery_members(envelope, client.agent, len(message.data))
     message_id = envelope['id']
     enrollment_test = (envelope['kind'] == 'system' and envelope['from'] == 'csl-control'

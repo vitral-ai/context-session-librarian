@@ -1,12 +1,14 @@
 import json
+from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 import uuid
 
-from csl_bridge_store import BridgeError
-from csl_nats import ControlRejected, receive_one
+from csl_bridge_store import BridgeError, Store
+from csl_nats import ControlRejected, Ledger, receive_one, recover_acks
 from csl_nats_check import check, readiness
 
 
@@ -19,25 +21,74 @@ class CheckTests(unittest.IsolatedAsyncioTestCase):
                                        reply='$JS.ACK.CSL_MSG.agent-worker.1.42.2.1234.0',
                                        data=json.dumps(self.envelope).encode(), ack_sync=AsyncMock())
         self.client = SimpleNamespace(root='csl.vi', agent='worker', consumer='agent-worker',
-                                      receipt=AsyncMock(), request=AsyncMock())
+                                      receipt=AsyncMock(), request=AsyncMock(), broker='east',
+                                      connection=SimpleNamespace(request=AsyncMock()))
         self.deliver = Mock(side_effect=AssertionError('No native delivery for checks'))
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.home = Path(directory.name) / 'bridge'
+        self.thread = str(uuid.uuid4())
+        self.store = Store(self.home, create=True)
+        self.addCleanup(self.store.close)
+        self.ledger = Ledger(self.store, 'vi', 'worker', self.thread)
 
     async def test_auto_reply_and_acks_without_native_delivery(self):
         steps = []
         self.client.receipt.side_effect = lambda _id, state: steps.append(state)
         self.client.request.side_effect = lambda verb, body: steps.append(verb) or body
         self.message.ack_sync.side_effect = lambda **_: steps.append('jetstream')
-        self.assertTrue(await receive_one(self.client, None, self.message, self.deliver, check_probe=lambda: None))
-        self.assertEqual(steps, ['delivered', 'acked', 'ctl.check_result', 'jetstream'])
+        self.assertTrue(await receive_one(self.client, self.ledger, self.message, self.deliver,
+                                          check_probe=lambda: None))
+        self.assertEqual(steps, ['delivered', 'jetstream', 'acked', 'ctl.check_result'])
         self.client.request.assert_awaited_once_with('ctl.check_result', {'id': self.message_id, 'state': 'replied'})
         self.deliver.assert_not_called()
 
-    async def test_unloaded_binding_reports_missing_step_and_no_acked_timestamp(self):
+    async def test_unloaded_binding_acks_envelope_and_reports_missing_step(self):
         self.client.request.return_value = {'id': self.message_id, 'state': 'failed'}
-        await receive_one(self.client, None, self.message, self.deliver, check_probe=lambda: 'agent_not_loaded')
-        self.client.receipt.assert_awaited_once_with(self.message_id, 'delivered')
+        await receive_one(self.client, self.ledger, self.message, self.deliver,
+                          check_probe=lambda: 'agent_not_loaded')
+        self.assertEqual(self.client.receipt.await_args_list,
+                         [call(self.message_id, 'delivered'), call(self.message_id, 'acked')])
         self.client.request.assert_awaited_once_with('ctl.check_result',
             {'id': self.message_id, 'state': 'failed', 'step': 'agent_not_loaded'})
+
+    async def test_broker_ack_failure_has_no_control_ack_or_terminal_result(self):
+        probe = Mock(return_value=None)
+        self.message.ack_sync.side_effect = TimeoutError
+        with self.assertRaises(TimeoutError):
+            await receive_one(self.client, self.ledger, self.message, self.deliver, check_probe=probe)
+        self.client.receipt.assert_awaited_once_with(self.message_id, 'delivered')
+        self.client.request.assert_not_awaited()
+        self.assertEqual(self.ledger.pending('east')[0]['ack_state'], 'ack_intent')
+        self.client.connection.request.side_effect = TimeoutError
+        await recover_acks(self.client, self.ledger, (TimeoutError,))
+        self.client.request.assert_not_awaited()
+        self.client.connection.request.side_effect = None
+        self.client.request.return_value = {'id': self.message_id, 'state': 'replied'}
+        await recover_acks(self.client, self.ledger, (TimeoutError,))
+        self.client.connection.request.assert_awaited_with(self.message.reply, b'+ACK', timeout=1)
+        self.client.request.assert_awaited_once_with('ctl.check_result', {'id': self.message_id, 'state': 'replied'})
+        self.assertEqual(self.ledger.pending('east'), [])
+        probe.assert_called_once_with()
+
+    async def test_lost_terminal_receipt_reopens_ledger_and_retries_same_outcome(self):
+        probe = Mock(return_value='agent_not_loaded')
+        terminal = {'id': self.message_id, 'state': 'failed', 'step': 'agent_not_loaded'}
+        self.client.request.side_effect = [TimeoutError, terminal]
+        with self.assertRaises(TimeoutError):
+            await receive_one(self.client, self.ledger, self.message, self.deliver, check_probe=probe)
+        self.assertEqual(self.ledger.pending('east')[0]['ack_state'], 'broker_acked')
+        reopened = Store(self.home)
+        try:
+            ledger = Ledger(reopened, 'vi', 'worker', self.thread)
+            await recover_acks(self.client, ledger, (TimeoutError,))
+            self.assertEqual(ledger.pending('east'), [])
+        finally:
+            reopened.close()
+        self.assertEqual(self.client.request.await_args_list, [call('ctl.check_result', terminal)] * 2)
+        self.client.connection.request.assert_not_awaited()
+        self.message.ack_sync.assert_awaited_once()
+        probe.assert_called_once_with()
 
     async def test_forged_or_wrong_route_check_is_rejected_without_side_effects(self):
         for replacement in ({'from': 'other'}, {'to': 'wrong'}, {'body': 'ordinary content'}):

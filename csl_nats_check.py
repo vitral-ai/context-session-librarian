@@ -29,25 +29,46 @@ def readiness(connector, agent, endpoint):
     return None
 
 
-async def answer(client, message, envelope, probe):
+async def answer(client, ledger, message, envelope, subject, probe):
+    from csl_nats import confirm_acked, delivery_fingerprint
+
     if (type(envelope.get('v')) is not int or envelope['v'] != 1
             or envelope.get('from') != 'csl-control' or envelope.get('to') != client.agent
             or envelope.get('body') != CHECK_BODY or envelope.get('urgency') != 'normal'
             or envelope.get('reply_to') is not None or envelope.get('attachments') or envelope.get('items')):
         raise BridgeError('Invalid NATS delivery check')
     check_id = identifier(envelope.get('id'))
+    fingerprint = delivery_fingerprint(envelope)
+    row = ledger.get(check_id, fingerprint)
+    if row is not None and row['check_step'] is None:
+        raise BridgeError('NATS delivery check collides with a non-check receipt')
+    if row is not None and row['ack_state'] == 'acked' and row['ack_broker'] == client.broker:
+        await message.ack_sync(timeout=3)
+        return True
+    if row is None:
+        # NULL identifies ordinary deliveries. An empty step is a successful check.
+        step = await asyncio.to_thread(probe) or ''
+        ledger.delivered(check_id, fingerprint, ledger.thread, check_step=step)
+    else:
+        step = row['check_step']
+    if row is not None and row['ack_broker'] == client.broker and row['ack_state'] == 'broker_acked':
+        await confirm_acked(client, ledger, check_id, check_step=step)
+        return True
     await client.receipt(check_id, 'delivered')
-    step = await asyncio.to_thread(probe)
+    ledger.mark(check_id, 'ack_intent', client.broker, subject)
+    await message.ack_sync(timeout=3)
+    ledger.mark(check_id, 'broker_acked', client.broker)
+    await confirm_acked(client, ledger, check_id, check_step=step)
+    return True
+
+
+async def confirm(client, check_id, step):
     result = {'id': check_id, 'state': 'failed' if step else 'replied'}
     if step:
         result['step'] = step
-    else:
-        await client.receipt(check_id, 'acked')
     confirmed = await client.request('ctl.check_result', result)
-    if confirmed.get('id') != check_id or confirmed.get('state') not in ('replied', 'failed'):
+    if confirmed.get('id') != check_id or confirmed.get('state') != result['state']:
         raise BridgeError('Unexpected NATS delivery check receipt')
-    await message.ack_sync(timeout=3)
-    return True
 
 
 async def check(client, *, agent=None, machine=None):
