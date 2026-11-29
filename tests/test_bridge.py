@@ -157,6 +157,36 @@ class BridgeTests(unittest.TestCase):
         with self.assertRaisesRegex(BridgeError, 'Connector stopping'):
             self.connector.helpers.run([str(helper)], b'')
 
+    @unittest.skipUnless(sys.platform == 'linux', 'requires an owned executable peer helper')
+    def test_close_reaps_helper_even_when_its_descendant_holds_stdout(self):
+        ready, release = self.root / 'helper.ready', self.root / 'descendant.release'
+        child = (
+            'from pathlib import Path\nimport time\n'
+            f'path = Path({str(release)!r})\ndeadline = time.monotonic() + 10\n'
+            'while not path.exists() and time.monotonic() < deadline: time.sleep(.01)\n'
+        )
+        helper = self.root / 'operator-helper-with-descendant'
+        helper.write_text(f'#!{sys.executable}\nimport subprocess, sys, time\nfrom pathlib import Path\n'
+                          f'subprocess.Popen([sys.executable, "-c", {child!r}])\n'
+                          f'Path({str(ready)!r}).touch()\ntime.sleep(15)\n')
+        helper.chmod(0o700)
+        self.connector.peers['alice'] = {'transport': 'operator', 'helper': str(helper)}
+        worker = self.connector.spawn(self.connector.peer_loop, 'alice')
+        try:
+            deadline = time.monotonic() + 5
+            while not ready.exists() and worker.is_alive() and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertTrue(ready.exists())
+            with self.connector.helpers.lock:
+                process, = self.connector.helpers.running
+            self.connector.close()
+            self.assertEqual(process.returncode, -signal.SIGKILL)
+        finally:
+            release.touch()
+            worker.join(timeout=3)
+        self.assertFalse(worker.is_alive())
+        self.connector.store.close()
+
     def test_pending_never_invoked_task_does_not_trigger_history_scan(self):
         request=self.request()
         self.connector.store.reserve('alice',request)

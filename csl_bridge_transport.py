@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 import stat
 from threading import Lock
+import time
 
 from csl_bridge_store import BridgeError, MAX_WIRE, decode, encode, name, private_directory, validate
 
@@ -43,8 +44,18 @@ class HelperProcesses:
     def close(self):
         with self.lock:
             self.closed = True
-            for process in self.running:
+            active = tuple(self.running)
+        if active:
+            deadline = time.monotonic() + .5
+            for process in active:
                 process.kill()
+            for process in active:
+                try:
+                    # Descendants can still hold the pipes open. Reap the direct
+                    # child independently of the worker's communicate() call.
+                    process.wait(timeout=max(0, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    pass
 
 
 def local_call(home, request, timeout=25):
