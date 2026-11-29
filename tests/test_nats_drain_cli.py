@@ -134,6 +134,31 @@ class DrainTests(unittest.TestCase):
         self.assertEqual(self.events, ['acquire', 'acquire'])
         self.assertEqual(self.path.read_bytes(), previous)
 
+    def test_ambiguous_arm_only_reconciles_the_original_guard(self):
+        def lose_arm_reply(program, user, action, *args):
+            self.system(program, user, action, *args)
+            if program == 'systemd-run':
+                raise BridgeError('Unconfirmed systemd launch')
+
+        with (patch.object(drain, 'system', side_effect=lose_arm_reply),
+              self.assertRaisesRegex(BridgeError, 'Unconfirmed systemd launch')):
+            drain.manage(self.args, self.control, self.home, self.path)
+        self.assertEqual(self.events, ['status', 'acquire', 'arm'])
+        previous = self.path.read_bytes()
+        guard, = self.timers
+        self.timers.clear()  # unknown arm had succeeded and the guard ran
+        self.events.clear()
+        self.args.duration, self.args.until = None, '2026-11-29T12:01:00Z'
+        with self.assertRaisesRegex(BridgeError, 'elapsed'):
+            drain.manage(self.args, self.control, self.home, self.path)
+        self.assertEqual(self.events, ['acquire'])
+        self.assertEqual(self.path.read_bytes(), previous)
+
+        self.timers.add(guard)  # same intent with the original guard still active
+        self.events.clear()
+        drain.manage(self.args, self.control, self.home, self.path)
+        self.assertEqual(self.events, ['acquire', 'stop'])
+
     def test_unconfirmed_control_or_timer_never_stops_receiver(self):
         def bad_control(request):
             receipt = self.control(request)

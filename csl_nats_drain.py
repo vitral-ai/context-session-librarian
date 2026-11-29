@@ -232,12 +232,21 @@ def manage(args, call, home, path):
     timer = prefix + lease + '-' + suffix
     exact_replay = previous.get('id') == lease and previous.get('timer') == timer
     if exact_replay:
-        if previous.get('stop_confirmed') or args.renew:
+        if previous.get('stop_confirmed'):
+            for old_timer in timers:
+                if old_timer != timer:
+                    cancel_timer(old_timer)
+            if timers != [timer]:
+                write_private(path, encode(dict(previous, timers=[timer])))
             return result
         restart_at = min(restart_at, previous['restart_at'])
     all_timers = list(dict.fromkeys([*timers, timer]))
+    entry = {'id': lease, 'timers': all_timers, 'timer': timer, 'restart_at': restart_at,
+             'stop_confirmed': False}
     if not exact_replay:
-        write_private(path, encode({'id': lease, 'timers': all_timers}))
+        # An ambiguous systemd reply may leave a running or elapsed guard.
+        # Publish its identity before dispatch so replay never launches it again.
+        write_private(path, encode(entry))
     if not timer_active(timer):
         if exact_replay or restart_at <= boot_time() * 1_000_000_000:
             raise BridgeError('Drain lease elapsed before the local restart was armed')
@@ -245,17 +254,14 @@ def manage(args, call, home, path):
                sys.executable, str(Path(__file__).resolve()), machine, str(restart_at), str(int(len(units) > 1)))
     if not timer_active(timer) or boot_time() * 1_000_000_000 >= restart_at:
         raise BridgeError('Local restart timer is not active')
-    entry = {'id': lease, 'timers': all_timers, 'timer': timer, 'restart_at': restart_at,
-             'stop_confirmed': args.renew}
-    write_private(path, encode(entry))
     if not args.renew:
         try:
             system('systemctl', '--user', 'stop', *units)
         finally:
             if boot_time() * 1_000_000_000 >= restart_at or not timer_active(timer):
                 restart_units(units, home)
-        entry['stop_confirmed'] = True
-        write_private(path, encode(entry))
+    entry['stop_confirmed'] = True
+    write_private(path, encode(entry))
     for old_timer in timers:
         if old_timer != timer:
             cancel_timer(old_timer)
