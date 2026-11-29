@@ -85,7 +85,7 @@ with socket.socket(socket.AF_UNIX) as app, patch('csl_move_target.shutil.which',
 
         with (TemporaryDirectory() as directory,
               patch('csl_move_target.import_target', side_effect=import_once) as imported,
-              patch('csl_move_target.native_ready', return_value=True),
+              patch('csl_move_target.native_readiness', return_value='ready'),
               ThreadPoolExecutor(max_workers=2) as workers):
             args = (directory, OPERATION, 'threadripper', 'codex', SOURCE, '/project', '/login')
             first = workers.submit(stage_target, *args)
@@ -103,7 +103,7 @@ with socket.socket(socket.AF_UNIX) as app, patch('csl_move_target.shutil.which',
     def test_stage_preserves_target_identity_through_a_codex_cwd_prompt(self):
         with (TemporaryDirectory() as directory,
               patch('csl_move_target.import_target', return_value=TARGET) as imported,
-              patch('csl_move_target.native_ready', side_effect=[False, False, True]),
+              patch('csl_move_target.native_readiness', side_effect=[None, None, 'ready']),
               patch('csl_move_target.launch_target', return_value={'state': 'started'}) as launch,
               patch('csl_move_target.subprocess.run', return_value=SimpleNamespace(
                   returncode=0, stdout='Working directory · resume\n  session dir\n  current dir'.encode()
@@ -129,6 +129,27 @@ with socket.socket(socket.AF_UNIX) as app, patch('csl_move_target.shutil.which',
             with self.assertRaisesRegex(BridgeError, 'import outcome unconfirmed'):
                 stage_target(*args)
             imported.assert_called_once()
+
+    def test_loaded_codex_in_wrong_directory_cannot_become_ready(self):
+        with (TemporaryDirectory() as directory,
+              patch('csl_move_target.import_target', return_value=TARGET) as imported,
+              patch('csl_move_target.Runtime') as runtime,
+              patch('csl_move_target.launch_target') as launch):
+            cwd = Path(directory) / 'route'
+            cwd.mkdir()
+            metadata = {'id': TARGET, 'status': {'type': 'idle'}, 'cwd': directory}
+            runtime.return_value.call.return_value = {'thread': metadata}
+            args = (directory, OPERATION, 'threadripper', 'codex', SOURCE, cwd, '/login')
+            self.assertEqual(stage_target(*args), {
+                'state': 'busy', 'step': 'target_cwd_mismatch', 'thread': TARGET,
+            })
+            runtime.return_value.call.assert_called_with(
+                'thread/read', {'threadId': TARGET, 'includeTurns': False}, timeout=2,
+            )
+            metadata['cwd'] = str(cwd)
+            self.assertEqual(stage_target(*args), {'state': 'ready', 'thread': TARGET})
+            imported.assert_called_once()
+            launch.assert_not_called()
 
     def test_laptop_requires_owner_terminal_without_starting_tmux(self):
         with patch('csl_move_target.subprocess.run') as start:
@@ -200,7 +221,7 @@ with socket.socket(socket.AF_UNIX) as app, patch('csl_move_target.shutil.which',
     def test_stage_retries_same_operation_after_deterministic_preflight_failure(self):
         with (TemporaryDirectory() as directory,
               patch('csl_move_target.shutil.which', return_value='/usr/bin/claude'),
-              patch('csl_move_target.native_ready', return_value=True),
+              patch('csl_move_target.native_readiness', return_value='ready'),
               patch('csl_sync_providers.provider_home', return_value=Path(directory)),
               patch('csl_transfer.import_bundle', return_value=[TARGET]) as imported):
             root = Path(directory)
