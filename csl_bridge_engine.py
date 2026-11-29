@@ -271,16 +271,45 @@ class Connector:
                 self.changed.notify_all()
         return added
 
-    def record_nats_turn(self, agent, thread, state):
+    def record_nats_turn(self, agent, thread, state, native_id=None, *, snapshot=False):
         tenant = self.nats_turn_routes.get((agent, thread))
         if tenant is None:
             return
-        from csl_nats_turns import record
+        from csl_nats_turns import observe
         try:
             with self.store.transaction() as db:
-                record(db, (tenant, agent, thread), state)
+                observe(db, (tenant, agent, thread), state, native_id, snapshot=snapshot)
         except (sqlite3.Error, OSError):
             logging.getLogger(__name__).warning('NATS turn event unavailable for %s', agent)
+            return False
+        return True
+
+    def reconcile_nats_turns(self, runtime, observed):
+        routes = {route for route in self.nats_turn_routes.copy() if route[1] in self.attached_threads}
+        observed.intersection_update(routes)
+        for agent, thread in sorted(routes - observed):
+            with self.locks[agent]:
+                if self.agents.get(agent) != thread:
+                    continue
+                try:
+                    state = runtime.call('thread/read', {'threadId': thread}, timeout=2)['thread']['status']['type']
+                    if state == 'active':
+                        turns = runtime.call('thread/turns/list', {
+                            'threadId': thread, 'limit': 1, 'itemsView': 'notLoaded', 'sortDirection': 'desc',
+                        }, timeout=2)['data']
+                        if not turns or turns[0]['status'] != 'inProgress':
+                            continue
+                        native_id = turns[0]['id']
+                        self.turns[thread] = native_id
+                        ok = self.record_nats_turn(agent, thread, 'running', native_id, snapshot=True)
+                    elif state == 'idle':
+                        ok = self.record_nats_turn(agent, thread, 'idle', snapshot=True)
+                    else:
+                        continue
+                except (RuntimeRejected, RuntimeUnavailable):
+                    continue
+                if ok:
+                    observed.add((agent, thread))
 
     def runtime_loop(self):
         from csl_bridge_event_state import EventConflict
@@ -293,12 +322,15 @@ class Connector:
                 self.refresh_loaded(runtime)
                 self.runtime = runtime
                 self.turns.clear()
+                observed_nats_turns = set()
+                self.reconcile_nats_turns(runtime, observed_nats_turns)
                 self.reconcile()
                 next_loaded_check = time.monotonic() + 2
                 while not self.stop.is_set() and runtime.connected:
                     if time.monotonic() >= next_loaded_check:
                         if self.refresh_loaded(runtime):
                             self.reconcile()
+                        self.reconcile_nats_turns(runtime, observed_nats_turns)
                         next_loaded_check = time.monotonic() + 2
                     try:
                         msg = runtime.events.get(timeout=.5)
@@ -318,8 +350,9 @@ class Connector:
                         if self.agents.get(agent) != thread:
                             continue
                         if method == 'turn/started':
-                            self.turns[thread] = params['turn']['id']
-                            self.record_nats_turn(agent, thread, 'running')
+                            tid = params['turn']['id']
+                            self.turns[thread] = tid
+                            self.record_nats_turn(agent, thread, 'running', tid)
                             self.flush(agent)
                         elif method == 'item/completed' and params.get('item', {}).get('type') == 'agentMessage':
                             item = params['item']
@@ -330,7 +363,7 @@ class Connector:
                             if active == tid:
                                 self.turns.pop(thread, None)
                             if active is None or active == tid:
-                                self.record_nats_turn(agent, thread, 'idle')
+                                self.record_nats_turn(agent, thread, 'idle', tid)
                             self.completed(agent, tid, params['turn']['status'])
             except (BridgeError, EventConflict, RuntimeUnavailable, RuntimeRejected, OSError, KeyError, sqlite3.Error):
                 pass

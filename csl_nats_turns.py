@@ -25,6 +25,9 @@ def prepare(db):
         db.execute('ALTER TABLE nats_turn_events ADD COLUMN failure TEXT')
     db.execute('''CREATE INDEX IF NOT EXISTS nats_turn_route
         ON nats_turn_events(tenant, agent, session, seq)''')
+    db.execute('''CREATE TABLE IF NOT EXISTS nats_native_turn (
+        tenant TEXT NOT NULL, agent TEXT NOT NULL, session TEXT NOT NULL,
+        state TEXT NOT NULL, native_id TEXT, PRIMARY KEY(tenant,agent,session))''')
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='nats_turn_clock' AND type='table'").fetchone():
         return
     db.execute('''CREATE TABLE nats_turn_clock (
@@ -49,6 +52,25 @@ def record(db, route, state, options=None):
         VALUES (?,?,?,?,?,?,?)''', (*route, event_id, state, at, None if options is None else json.dumps(options)))
     save_time(db, key, at)
     return event_id
+
+
+def observe(db, route, state, native_id=None, *, snapshot=False):
+    previous = db.execute('''SELECT state,native_id FROM nats_native_turn
+        WHERE tenant=? AND agent=? AND session=?''', route).fetchone()
+    if snapshot and state == 'idle':
+        if previous is None or previous['state'] == 'idle':
+            return
+        native_id = previous['native_id']
+    if previous is not None and previous['native_id'] == native_id:
+        # A Codex turn can start and end once. Claude can only dedupe snapshots
+        # because its hooks report state without a native turn ID.
+        if (native_id is not None and (previous['state'] == state or previous['state'] == 'idle')
+                or snapshot and previous['state'] == state):
+            return
+    record(db, route, state)
+    db.execute('''INSERT INTO nats_native_turn VALUES (?,?,?,?,?)
+        ON CONFLICT(tenant,agent,session) DO UPDATE SET state=excluded.state,native_id=excluded.native_id''',
+               (*route, state, native_id))
 
 
 def complete(settings, agent, options):
