@@ -13,7 +13,7 @@ import uuid
 from csl_bridge_hooks import surface_nats
 from csl_bridge_store import Store
 from csl_nats import Client, ControlRejected, receive_loop
-from csl_nats_turns import prepare, record, report
+from csl_nats_turns import complete, prepare, record, report
 
 
 class ControllerTurnTests(unittest.IsolatedAsyncioTestCase):
@@ -124,6 +124,37 @@ class ControllerTurnTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.await_count, 2)
         self.assertEqual(request.await_args_list[0], request.await_args_list[1])
         self.assertEqual(self.store.rows('SELECT * FROM nats_turn_events'), [])
+
+    async def test_complete_is_sent_between_earlier_and_later_native_events(self):
+        def request(operation, body, **kwargs):
+            if operation == 'ctl.hello':
+                return {'ordered_complete': True}
+            return {'id': body['id'], 'state': 'complete' if operation == 'ctl.complete' else body['state']}
+
+        client = SimpleNamespace(request=AsyncMock(side_effect=request))
+        with self.store.transaction() as db:
+            record(db, self.route, 'running')
+            completion = record(db, self.route, 'complete', {'with': 'lead', 'task': 'fixture'})
+            record(db, self.route, 'idle')
+        self.assertTrue(await report(client, self.store, self.route))
+        calls = client.request.await_args_list
+        self.assertEqual([call.args[0] for call in calls], ['ctl.turn', 'ctl.hello', 'ctl.complete', 'ctl.turn'])
+        self.assertEqual(calls[2].args[1], {
+            'id': completion, 'with': 'lead', 'task': 'fixture', 'at': calls[2].args[1]['at'],
+        })
+        self.assertEqual(self.store.rows('SELECT * FROM nats_turn_events'), [])
+
+    def test_cli_completion_uses_the_enrolled_claude_mailbox_and_can_return_pending(self):
+        tenant, agent, thread = self.route
+        settings = {'tenant': tenant, 'connector_home': Path('/other'),
+                    'agents': {agent: {'cli': 'claude', 'session': thread, 'mailbox_home': self.store.home}}}
+        with patch('csl_nats_turns.time.monotonic', side_effect=[0, 20]):
+            result = complete(settings, agent, {'with': 'lead'})
+        self.assertEqual(result['state'], 'pending')
+        event, = self.store.rows('SELECT id,state,options FROM nats_turn_events')
+        self.assertEqual(event['id'], result['id'])
+        self.assertEqual(event['state'], 'complete')
+        self.assertEqual(json.loads(event['options']), {'with': 'lead'})
 
     def test_claude_records_idle_only_when_stop_finishes_the_turn(self):
         from csl_nats import ClaudeInbox

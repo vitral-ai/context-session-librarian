@@ -274,6 +274,21 @@ def command(args):
     from csl_agents import nats_source
 
     source = nats_source(args.source, args.nats_config)
+    if args.hub_action == 'complete':
+        from csl_nats_turns import complete
+
+        options = {}
+        if args.partner:
+            options['with'] = agent_name(args.partner, registration=True)
+        if args.task:
+            if contains_findings(args.task):
+                raise BridgeError('Possible secrets detected; redact the completion task')
+            options['task'] = args.task
+        result = complete(config(args.nats_config), source, options)
+        print(encode(result))
+        if result['state'] == 'pending':
+            raise BridgeError('Completion queued locally; waiting for control acknowledgment')
+        return
     result = call(args.nats_config, source, operation)
     if args.hub_action == 'latest':
         partner = agent_name(args.name, registration=True) if args.name else None

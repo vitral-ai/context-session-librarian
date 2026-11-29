@@ -430,7 +430,8 @@ class Client:
             try:
                 client = await cls.connect(settings, agent, server=server)
                 # Hello runs through the same control queue as other requests.
-                await client.request('ctl.hello', {'client_version': build_version()})
+                hello = await client.request('ctl.hello', {'client_version': build_version()})
+                client.ordered_complete = isinstance(hello, dict) and hello.get('ordered_complete') is True
                 return client
             except (Error, OSError):
                 if client:
