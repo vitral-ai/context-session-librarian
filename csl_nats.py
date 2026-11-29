@@ -600,7 +600,8 @@ def drained(ledger, claude):
     members = ledger.store.rows('''SELECT member_id FROM nats_digest_members m JOIN nats_delivered d
         ON (m.tenant,m.agent,m.digest_id)=(d.tenant,d.agent,d.id)
         WHERE d.tenant=? AND d.agent=? AND d.thread=?''', (*ledger.key, ledger.thread))
-    mailbox = claude.store.rows('''SELECT id FROM nats_claude_inbox WHERE tenant=? AND agent=? AND session=? AND body!=''
+    mailbox = claude.store.rows('''SELECT id FROM nats_claude_inbox
+        WHERE tenant=? AND agent=? AND session=? AND (surfaced!=0 OR body!='')
         AND (surfaced=1 OR body!='')
         UNION SELECT id FROM nats_claude_digests WHERE tenant=? AND agent=? AND session=?''',
                                (*claude.route, *claude.route))

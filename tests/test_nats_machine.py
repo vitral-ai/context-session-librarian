@@ -148,7 +148,7 @@ class MachineTests(unittest.TestCase):
         with self.store.transaction() as db:
             db.execute('''INSERT INTO nats_claude_inbox
                 (tenant,agent,session,id,fingerprint,body,surfaced) VALUES (?,?,?,?,?,?,?)''',
-                       (*claude.route, message, 'fixture', '[]', 1))
+                       (*claude.route, message, 'fixture', '', 1))
         self.assertFalse(drained(ledger, claude))
         digest = str(uuid.uuid4())
         ledger.delivered(digest, 'fixture', self.thread, [message])
