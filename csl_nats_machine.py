@@ -1,5 +1,6 @@
 """Handle owner enrollment requests on an existing configured connector."""
 import asyncio
+from dataclasses import dataclass
 import json
 import logging
 import os
@@ -10,7 +11,7 @@ import ssl
 import sqlite3
 import sys
 from tempfile import NamedTemporaryFile
-from threading import Event, RLock
+from threading import Event, RLock, Thread
 
 from csl_bridge_rpc import RuntimeRejected, RuntimeUnavailable
 from csl_bridge_store import BridgeError, Store, decode, encode, identifier, private_directory
@@ -72,32 +73,142 @@ def enrollment_credentials(jwt, seed, name):
     return f'{JWT_START}\n{jwt}\n------END NATS USER JWT------\n\n{SEED_START}\n{seed}\n------END USER NKEY SEED------\n'
 
 
+@dataclass
+class ReceiverDrain:
+    request: Event | None = None
+
+
+@dataclass
+class ReceiverRun:
+    stop: Event
+    thread: Thread
+    session: str
+    drain: ReceiverDrain
+    ready: Event
+
+
 class Receivers:
     def __init__(self, connector, path):
         self.connector = connector
         self.path = path
         self.running = {}
+        self.lock = RLock()
+        with connector.store.transaction() as db:
+            db.execute('''CREATE TABLE IF NOT EXISTS nats_move_pauses (
+                agent TEXT PRIMARY KEY, session TEXT NOT NULL, operation TEXT NOT NULL,
+                state TEXT NOT NULL)''')
+
+    def paused(self, name):
+        rows = self.connector.store.rows('SELECT session,operation,state FROM nats_move_pauses WHERE agent=?', (name,))
+        return rows[0] if rows else None
 
     def start(self, settings, name, endpoint):
-        stop, ready = Event(), Event()
+        with self.lock:
+            if self.paused(name):
+                return Event()
+            return self.start_receiver(settings, name, endpoint).ready
+
+    def start_receiver(self, settings, name, endpoint):
+        stop, ready, drain = Event(), Event(), ReceiverDrain()
+        session = endpoint['session']
         if endpoint.get('cli') != 'claude':
             from csl_nats_turns import prepare
             with self.connector.store.transaction() as db:
                 prepare(db)
-            self.connector.nats_turn_routes[name, endpoint['session']] = settings['tenant']
-        thread = self.connector.spawn(run_receiver, self.connector, settings, name, endpoint, self.path, stop, ready)
-        self.running[name] = stop, thread, endpoint['session']
-        return ready
+            self.connector.nats_turn_routes[name, session] = settings['tenant']
+        thread = self.connector.spawn(run_receiver, self.connector, settings, name, endpoint,
+                                      self.path, stop, ready, drain)
+        run = ReceiverRun(stop, thread, session, drain, ready)
+        self.running[name] = run
+        return run
 
     def stop(self, name):
-        if name in self.running:
-            stop, thread, session = self.running[name]
-            stop.set()
-            thread.join(timeout=2.5)
-            if thread.is_alive():
-                raise BridgeError('Receiver is still stopping; retry enrollment')
-            self.connector.nats_turn_routes.pop((name, session), None)
-            del self.running[name]
+        with self.lock:
+            if run := self.running.get(name):
+                run.stop.set()
+                run.thread.join(timeout=2.5)
+                if run.thread.is_alive():
+                    raise BridgeError('Receiver is still stopping; retry the same operation')
+                self.connector.nats_turn_routes.pop((name, run.session), None)
+                del self.running[name]
+
+    def move_endpoint(self, name, session):
+        configured = read_private(self.path)['agents']
+        if name not in configured:
+            raise BridgeError('Unknown local move endpoint')
+        settings = config(self.path, excluded_agents=set(configured) - {name})
+        endpoint = settings['agents'][name]
+        if endpoint['session'] != session:
+            raise BridgeError('Move endpoint does not match the configured session')
+        return settings, endpoint
+
+    def source_idle(self, name, endpoint, tenant):
+        if endpoint.get('cli') != 'claude':
+            current = self.connector.current(name)
+            return current['thread_id'] == endpoint['session'] and current['status'] == 'idle'
+        from csl_bridge_claude_notify import wake_incarnation
+        from csl_nats import ClaudeInbox
+
+        wake_incarnation(endpoint['session'], endpoint['claude_config'])
+        store = Store(endpoint['mailbox_home'])
+        try:
+            route = ClaudeInbox(store, tenant, name, endpoint['session']).route
+            rows = store.rows('''SELECT running,wake_pending FROM nats_claude_turns
+                                 WHERE tenant=? AND agent=? AND session=?''', route)
+            pending = store.rows('''SELECT 1 FROM nats_claude_inbox
+                                    WHERE tenant=? AND agent=? AND session=? AND surfaced=0 LIMIT 1''', route)
+            return bool(rows and not rows[0]['running'] and not rows[0]['wake_pending'] and not pending)
+        finally:
+            store.close()
+
+    def move_pause(self, name, session, operation, *, resume=False):
+        name = agent_name(name, registration=True)
+        binding = (identifier(session), identifier(operation))
+        with self.lock:
+            previous = self.paused(name)
+            if previous and (previous['session'], previous['operation']) != binding:
+                raise BridgeError('Another operation owns this receiver pause')
+            settings, endpoint = self.move_endpoint(name, session)
+            if resume:
+                return self.resume_move(settings, name, endpoint, previous)
+            if previous:
+                if previous['state'] == 'resuming':
+                    return {'state': 'busy', 'step': 'receiver_resume'}
+                self.stop(name)
+                return {'state': 'paused'}
+            if not self.source_idle(name, endpoint, settings['tenant']):
+                return {'state': 'busy', 'step': 'source_idle'}
+            if name not in self.running:
+                raise BridgeError('Move receiver is not running')
+            drain = self.running[name].drain
+            request = Event()
+            drain.request = request
+            try:
+                if not request.wait(6) or not self.source_idle(name, endpoint, settings['tenant']):
+                    return {'state': 'busy', 'step': 'source_drain'}
+                with self.connector.store.transaction() as db:
+                    db.execute("INSERT INTO nats_move_pauses VALUES (?,?,?,'paused')", (name, session, operation))
+                self.stop(name)
+                return {'state': 'paused'}
+            finally:
+                drain.request = None
+
+    def resume_move(self, settings, name, endpoint, previous):
+        if previous and previous['state'] == 'paused':
+            self.stop(name)
+            with self.connector.store.transaction() as db:
+                db.execute("UPDATE nats_move_pauses SET state='resuming' WHERE agent=?", (name,))
+        run = self.running.get(name)
+        if previous and (run is None or run.stop.is_set() or not run.thread.is_alive()):
+            self.stop(name)
+            run = self.start_receiver(settings, name, endpoint)
+        if (run is None or not run.ready.wait(PROVISION_WAIT) or not run.ready.is_set()
+                or not run.thread.is_alive() or run.stop.is_set()):
+            return {'state': 'busy', 'step': 'receiver_ready'}
+        if previous:
+            with self.connector.store.transaction() as db:
+                db.execute('DELETE FROM nats_move_pauses WHERE agent=?', (name,))
+        return {'state': 'resumed'}
 
 
 class Machine:

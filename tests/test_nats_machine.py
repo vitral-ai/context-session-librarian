@@ -12,9 +12,9 @@ import unittest
 from unittest.mock import AsyncMock, Mock, patch
 import uuid
 
-from csl_bridge_store import Store, encode
-from csl_nats import ClaudeInbox, Client, receive_loop, start
-from csl_nats_machine import Machine, provision_loop, read_private, write_private
+from csl_bridge_store import BridgeError, Store, encode
+from csl_nats import ClaudeInbox, Client, Ledger, drained, receive_loop, start
+from csl_nats_machine import Machine, ReceiverDrain, ReceiverRun, Receivers, provision_loop, read_private, write_private
 
 
 class MachineTests(unittest.TestCase):
@@ -30,7 +30,7 @@ class MachineTests(unittest.TestCase):
         self.routes = self.root / 'routes.json'
         self.launcher = Path(__file__).resolve().parents[1] / 'csl'
         self.connector = SimpleNamespace(store=self.store, agents={}, locks={}, waiters={}, ready=Mock(),
-                                         client_only=False, spawn=Mock(),
+                                         client_only=False, spawn=Mock(), nats_turn_routes={},
                                          attached_threads={self.thread}, changed=Condition())
         runtime = self.connector.ready.return_value
         runtime.call.return_value = {'thread': {'id': self.thread, 'status': {'type': 'idle'}}}
@@ -70,6 +70,74 @@ class MachineTests(unittest.TestCase):
         self.assertEqual(self.store.agents(), {})
         self.assertEqual(read_private(self.config)['agents'], {})
         self.assertEqual(read_private(self.routes)['senders'], {})
+
+    def test_move_pause_is_operation_bound_and_survives_adapter_reopen(self):
+        endpoint = {'session': self.thread}
+        settings = {'tenant': 'vi', 'agents': {'worker': endpoint}}
+        operation = str(uuid.uuid4())
+        stop = Event()
+        thread = Mock()
+        thread.is_alive.return_value = False
+        receivers = Receivers(self.connector, self.config)
+        with (patch.object(receivers, 'move_endpoint', return_value=(settings, endpoint)),
+              patch.object(receivers, 'source_idle', return_value=False)):
+            self.assertEqual(receivers.move_pause('worker', self.thread, operation)['step'], 'source_idle')
+        receivers.running['worker'] = ReceiverRun(stop, thread, self.thread, ReceiverDrain(), Event())
+        with (patch.object(receivers, 'move_endpoint', return_value=(settings, endpoint)),
+              patch.object(receivers, 'source_idle', return_value=True),
+              patch('csl_nats_machine.Event') as event):
+            event.return_value.wait.return_value = False
+            self.assertEqual(receivers.move_pause('worker', self.thread, operation)['step'], 'source_drain')
+            self.assertFalse(stop.is_set())
+            self.assertIsNone(receivers.paused('worker'))
+            event.return_value.wait.return_value = True
+            self.assertEqual(receivers.move_pause('worker', self.thread, operation), {'state': 'paused'})
+        self.assertTrue(stop.is_set())
+        reopened = Receivers(self.connector, self.config)
+        self.assertFalse(reopened.start(settings, 'worker', endpoint).is_set())
+        self.connector.spawn.assert_not_called()
+        restored = Mock()
+        restored.is_alive.return_value = True
+        self.connector.spawn.side_effect = OSError('fixture spawn refused')
+        with patch.object(reopened, 'move_endpoint', return_value=(settings, endpoint)):
+            with self.assertRaisesRegex(BridgeError, 'Another operation'):
+                reopened.move_pause('worker', self.thread, str(uuid.uuid4()), resume=True)
+            with self.assertRaisesRegex(OSError, 'fixture spawn refused'):
+                reopened.move_pause('worker', self.thread, operation, resume=True)
+            self.assertEqual(reopened.paused('worker')['state'], 'resuming')
+            self.assertEqual(reopened.move_pause('worker', self.thread, operation)['step'], 'receiver_resume')
+            self.connector.spawn.side_effect = None
+            self.connector.spawn.return_value = restored
+            with patch('csl_nats_machine.PROVISION_WAIT', 0):
+                self.assertEqual(reopened.move_pause('worker', self.thread, operation, resume=True),
+                                 {'state': 'busy', 'step': 'receiver_ready'})
+            self.assertEqual(reopened.paused('worker')['state'], 'resuming')
+            with patch.object(reopened.running['worker'].ready, 'wait', return_value=True):
+                self.assertEqual(reopened.move_pause('worker', self.thread, operation, resume=True),
+                                 {'state': 'busy', 'step': 'receiver_ready'})
+            reopened.running['worker'].ready.set()
+            self.assertEqual(reopened.move_pause('worker', self.thread, operation, resume=True),
+                             {'state': 'resumed'})
+        self.assertIsNone(reopened.paused('worker'))
+        self.assertEqual(self.connector.spawn.call_count, 2)
+
+    def test_move_drain_requires_confirmed_ack_for_staged_claude_mail(self):
+        with self.store.transaction() as db:
+            db.execute('INSERT INTO agents VALUES (?,?)', ('worker', self.thread))
+        ledger = Ledger(self.store, 'vi', 'worker', self.thread)
+        claude = ClaudeInbox(self.store, 'vi', 'worker', self.thread)
+        message = str(uuid.uuid4())
+        with self.store.transaction() as db:
+            db.execute('''INSERT INTO nats_claude_inbox
+                (tenant,agent,session,id,fingerprint,body,surfaced) VALUES (?,?,?,?,?,?,?)''',
+                       (*claude.route, message, 'fixture', '[]', 1))
+        self.assertFalse(drained(ledger, claude))
+        digest = str(uuid.uuid4())
+        ledger.delivered(digest, 'fixture', self.thread, [message])
+        ledger.mark(digest, 'broker_acked', 'fixture')
+        self.assertFalse(drained(ledger, claude))
+        ledger.mark(digest, 'acked', 'fixture')
+        self.assertTrue(drained(ledger, claude))
 
     def test_second_name_for_codex_thread_is_rejected_before_mutation(self):
         with self.store.transaction() as db:
@@ -124,6 +192,7 @@ class MachineTests(unittest.TestCase):
         inbox = ClaudeInbox(self.store, 'vi', 'worker', self.thread)
 
         async def fetch(*args, **kwargs):
+            self.assertTrue(ready.is_set())
             stop.set()
             return []
 
@@ -139,7 +208,7 @@ class MachineTests(unittest.TestCase):
             asyncio.run(asyncio.wait_for(
                 receive_loop(self.connector, settings, 'worker', self.thread, self.config, inbox,
                              stop=stop, ready=ready), timeout=1))
-        self.assertTrue(ready.is_set())
+        self.assertFalse(ready.is_set())
         self.assertFalse(self.connector.stop.is_set())
         connection.close.assert_awaited_once()
 
