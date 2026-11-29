@@ -945,8 +945,12 @@ class Connector:
             self.server.server_close()
         if self.runtime:
             self.runtime.close()
+        deadline = time.monotonic() + 2
         for thread in self.threads:
-            thread.join(timeout=2)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            thread.join(timeout=remaining)
         if self.server:
             (self.store.home / 'connector.sock').unlink(missing_ok=True)
         fcntl.flock(self.owner_lock, fcntl.LOCK_UN)

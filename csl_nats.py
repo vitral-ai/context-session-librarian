@@ -234,7 +234,7 @@ class ClaudeInbox:
                     WHERE wake_pending=1''', (now, boot))
             db.execute('''INSERT OR IGNORE INTO nats_claude_turns(tenant,agent,session,wake_pending,wake_sent_at,wake_boot)
                 VALUES (?,?,?,EXISTS(SELECT 1 FROM nats_claude_inbox
-                    WHERE tenant=? AND agent=? AND session=? AND surfaced=0 AND woke!=0),?,?)''',
+                    WHERE tenant=? AND agent=? AND session=? AND surfaced=0 AND body!='' AND woke!=0),?,?)''',
                        (*self.route, *self.route, now, boot))
             db.execute('''CREATE TABLE IF NOT EXISTS nats_claude_digests (
                 tenant TEXT NOT NULL, agent TEXT NOT NULL, session TEXT NOT NULL,
@@ -245,6 +245,16 @@ class ClaudeInbox:
         row = db.execute('SELECT thread FROM agents WHERE name=?', (self.route[1],)).fetchone()
         if not row or row['thread'] != self.route[2]:
             raise BridgeError('NATS Claude inbox does not match the registered session')
+
+    def retire(self, envelope):
+        with self.store.transaction() as db:
+            self.require_session(db)
+            # An empty body on an unsurfaced row is an abandoned witness. Keep
+            # its ID and fingerprint, and leave already surfaced history intact.
+            db.execute('''UPDATE nats_claude_inbox SET body='',woke=0,wake_sent=0
+                WHERE tenant=? AND agent=? AND session=? AND id=? AND surfaced=0
+                AND fingerprint IN (?,?)''',
+                       (*self.route, envelope['id'], delivery_fingerprint(envelope), raw_fingerprint(envelope)))
 
     def stage(self, envelope, fingerprint, *, config_path):
         with self.store.transaction() as db:
@@ -292,7 +302,7 @@ class ClaudeInbox:
             if turn['running']:
                 return
             waiting = db.execute('''SELECT 1 FROM nats_claude_inbox
-                WHERE tenant=? AND agent=? AND session=? AND surfaced=0 LIMIT 1''', self.route).fetchone()
+                WHERE tenant=? AND agent=? AND session=? AND surfaced=0 AND body!='' LIMIT 1''', self.route).fetchone()
             boot, now = claude_wake_clock()
             fresh = (turn['wake_pending'] and turn['wake_boot'] == boot
                      and 0 <= now - turn['wake_sent_at'] < CLAUDE_WAKE_TIMEOUT)
@@ -309,7 +319,7 @@ class ClaudeInbox:
             # while idle and while there is still unsurfaced mail.
             incarnation = wake(self.route[2], claude_config)
             db.execute('''UPDATE nats_claude_inbox SET wake_sent=1
-                WHERE tenant=? AND agent=? AND session=? AND surfaced=0''', self.route)
+                WHERE tenant=? AND agent=? AND session=? AND surfaced=0 AND body!='' ''', self.route)
             db.execute('''UPDATE nats_claude_turns SET wake_pending=1,wake_incarnation=?,wake_sent_at=?,wake_boot=?
                 WHERE tenant=? AND agent=? AND session=?''', (incarnation, now, boot, *self.route))
 
@@ -349,7 +359,7 @@ class ClaudeInbox:
         with self.store.transaction() as db:
             self.require_session(db)
             rows = db.execute('''SELECT seq,body FROM nats_claude_inbox
-                WHERE tenant=? AND agent=? AND session=? AND surfaced=0 ORDER BY seq LIMIT ?''',
+                WHERE tenant=? AND agent=? AND session=? AND surfaced=0 AND body!='' ORDER BY seq LIMIT ?''',
                               (*self.route, limit)).fetchall()
             updates, parts, output = [], [], None
             for row in rows:
@@ -811,18 +821,42 @@ async def report_woken(client, ids):
             return
 
 
+async def abandoned_enrollment_witness(client, message_id):
+    try:
+        result = await client.request('ctl.enrollment_witness', {'id': message_id}, timeout=2)
+    except ControlRejected as error:
+        if error.code == 'not_found' and str(error) == 'unknown control operation':
+            return False
+        raise
+    if result.get('id') != message_id or result.get('state') not in ('active', 'abandoned'):
+        raise BridgeError('Unexpected NATS enrollment witness status')
+    return result['state'] == 'abandoned'
+
+
+def is_enrollment_test(envelope):
+    return (envelope['kind'] == 'system' and envelope['from'] == 'csl-control'
+            and envelope['body'] == ENROLLMENT_TEST_BODY)
+
+
 async def receive_one(client, ledger, message, deliver, *, retry_delay=60, woken_ids=None,
-                      staged=False, hold=None):
+                      staged=False, hold=None, retire=None):
     if message.subject != f'{client.root}.agent.{client.agent}.inbox':
         raise BridgeError('Unexpected NATS inbox subject')
     subject = validate_ack_subject(message.reply, client.consumer)
     envelope = json.loads(message.data)
     members = delivery_members(envelope, client.agent, len(message.data))
     message_id = envelope['id']
-    enrollment_test = (envelope['kind'] == 'system' and envelope['from'] == 'csl-control'
-                       and envelope['body'] == ENROLLMENT_TEST_BODY)
+    enrollment_test = is_enrollment_test(envelope)
     fingerprint = delivery_fingerprint(envelope)
     row = ledger.get(message_id, fingerprint, raw_fingerprint(envelope), members)
+    if enrollment_test and (row is None or row['ack_state'] != 'acked'):
+        if await abandoned_enrollment_witness(client, message_id):
+            if retire:
+                retire(envelope)
+            await message.ack_sync(timeout=3)
+            if row is not None:
+                ledger.mark(message_id, 'acked', client.broker)
+            return True
     if row is None:
         old_members = ledger.legacy_member_turns(members or [message_id])
         staged_envelope = envelope
@@ -869,8 +903,9 @@ class HeldClaudeMessage:
 
 
 class ClaudePending:
-    def __init__(self, inbox):
+    def __init__(self, inbox, *, retire=None):
         self.inbox = inbox
+        self.retire = retire
         self.messages = {}
 
     async def hold(self, message, envelope, receipt_ids):
@@ -895,12 +930,23 @@ class ClaudePending:
             try:
                 if ledger.broker_confirmed(message_id, client.broker):
                     continue
-                while entry.delivery_receipts:
-                    await client.receipt(entry.delivery_receipts[0], 'delivered')
-                    entry.delivery_receipts.pop(0)
-                if self.inbox.surfaced(entry.envelope):
-                    await receive_one(client, ledger, entry.message, deliver, woken_ids=self.inbox.woken_ids,
-                                      staged=True, hold=self.hold)
+                surfaced = self.inbox.surfaced(entry.envelope)
+                if not surfaced and is_enrollment_test(entry.envelope) and await abandoned_enrollment_witness(
+                        client, message_id):
+                    if self.retire:
+                        self.retire(entry.envelope)
+                    await entry.message.ack_sync(timeout=3)
+                    self.messages.pop(message_id, None)
+                    continue
+                if not (surfaced and is_enrollment_test(entry.envelope)):
+                    while entry.delivery_receipts:
+                        await client.receipt(entry.delivery_receipts[0], 'delivered')
+                        entry.delivery_receipts.pop(0)
+                if surfaced:
+                    settled = await receive_one(client, ledger, entry.message, deliver, woken_ids=self.inbox.woken_ids,
+                                                staged=True, hold=self.hold, retire=self.retire)
+                    if settled:
+                        self.messages.pop(message_id, None)
                     continue
                 woken = [value for value in self.inbox.woken_ids(entry.envelope)
                          if value not in entry.reported_wakes]
@@ -952,7 +998,7 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
                 Path.home() / 'agent-notes' / 'AGENTS-HIERARCHY.md', settings['tenant']))
             if ready is not None:
                 ready.set()
-            pending = ClaudePending(claude) if claude else None
+            pending = ClaudePending(claude, retire=claude.retire) if claude else None
             if pending:
                 progress = asyncio.create_task(pending.refresh(errors))
             next_recovery = next_wake = 0
@@ -999,7 +1045,8 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
                         break
                     try:
                         await receive_one(client, ledger, message, deliver, woken_ids=woken_ids,
-                                          staged=claude is not None, hold=pending.hold if pending else None)
+                                          staged=claude is not None, hold=pending.hold if pending else None,
+                                          retire=pending.retire if pending else None)
                     except errors as error:
                         LOG.warning('NATS inbox %s left unacknowledged (%s)', agent, type(error).__name__)
                 if claude and not stopping() and time.monotonic() >= next_wake:
