@@ -2,6 +2,7 @@ package control
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -25,8 +26,31 @@ func (r drainRecord) active(now time.Time) bool {
 }
 
 type drainState struct {
-	Machines map[string]drainRecord `json:"machines"`
-	Retired  map[string]time.Time   `json:"retired,omitempty"`
+	Machines   map[string]drainRecord `json:"machines"`
+	Retired    map[string]time.Time   `json:"retired,omitempty"`
+	ObservedAt time.Time              `json:"observed_at,omitzero"`
+}
+
+type leaseClock struct {
+	wall   time.Time
+	steady time.Time
+}
+
+// Preserve elapsed time across a local wall-clock rollback and restore the
+// durable lower bound on restart before making another lease decision.
+func (s *Service) drainTime(floor time.Time) time.Time {
+	wall, steady := s.clock().UTC(), time.Now()
+	anchor := s.drainClock
+	if wall.Before(anchor.wall) {
+		wall = anchor.wall.Add(steady.Sub(anchor.steady))
+	}
+	if wall.Before(floor) {
+		wall = floor
+	}
+	if wall.After(anchor.wall) || anchor.steady.IsZero() {
+		s.drainClock = leaseClock{wall, steady}
+	}
+	return wall
 }
 
 type drainReceipt struct {
@@ -58,6 +82,32 @@ func (s *Service) readDrains(ctx context.Context) (drainState, uint64, error) {
 	return state, revision, err
 }
 
+func (s *Service) writeDrains(ctx context.Context, state drainState, revision uint64) (uint64, error) {
+	value, err := json.Marshal(state)
+	if err != nil {
+		return 0, err
+	}
+	if revision == 0 {
+		return s.state.Create(ctx, drainKey, value)
+	}
+	return s.state.Update(ctx, drainKey, value, revision)
+}
+
+// A status read normally writes nothing. Before exposing the first terminal
+// expiry it commits its observation, so a restart cannot resurrect the lease.
+func (s *Service) observeDrainTime(ctx context.Context, state *drainState, revision *uint64) (time.Time, error) {
+	now := s.drainTime(state.ObservedAt)
+	for _, record := range state.Machines {
+		if record.active(state.ObservedAt) && !record.active(now) {
+			state.ObservedAt = now
+			var err error
+			*revision, err = s.writeDrains(ctx, *state, *revision)
+			return now, err
+		}
+	}
+	return now, nil
+}
+
 // Both machines share a CAS record and all mutations run under the control lock.
 func (s *Service) drainLease(ctx context.Context, request adminRequest, actor string) (drainReceipt, error) {
 	var empty drainReceipt
@@ -87,7 +137,10 @@ func (s *Service) drainLease(ctx context.Context, request adminRequest, actor st
 	if err != nil {
 		return empty, err
 	}
-	now := s.clock().UTC()
+	now, err := s.observeDrainTime(ctx, &state, &revision)
+	if err != nil {
+		return empty, err
+	}
 	record := state.Machines[request.Machine]
 	if request.Mode == "status" {
 		return record.receipt(request.Machine, now), nil
@@ -166,11 +219,17 @@ func (s *Service) saveDrain(ctx context.Context, request adminRequest, actor str
 			delete(state.Retired, id)
 		}
 	}
-	if err := writeState(ctx, s.state, drainKey, state, revision); err != nil {
+	state.ObservedAt = now
+	revision, err := s.writeDrains(ctx, state, revision)
+	if err != nil {
 		return drainReceipt{}, err
 	}
 	s.config.Logger.Info("control drain lease", "tenant", s.config.Tenant, "actor", actor,
 		"action", request.Mode, "machine", request.Machine, "lease_id", record.ID, "force", request.Force,
 		"expires_at", record.ExpiresAt)
-	return record.receipt(request.Machine, s.clock().UTC()), nil
+	observed, err := s.observeDrainTime(ctx, &state, &revision)
+	if err != nil {
+		return drainReceipt{}, err
+	}
+	return record.receipt(request.Machine, observed), nil
 }

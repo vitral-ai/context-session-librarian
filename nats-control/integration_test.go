@@ -2219,12 +2219,37 @@ func TestOperatorMode(t *testing.T) {
 			now = now.Add(maxDrain)
 			service.mu.Unlock()
 			read(owner, ownerSubject, laptopStatus, laptop, "expired")
+			expiredAt := now
+			// An expiry observed via status must survive a process restart
+			// even before a second-machine acquisition persists another write.
+			behind := expiredAt.Add(-time.Second)
+			restarted := &Service{state: service.state, config: service.config, clock: func() time.Time { return behind }}
+			statusRequest := adminRequest{Action: "drain", Mode: "status", Machine: "laptop"}
+			assertExpired := func(result drainReceipt, err error) {
+				t.Helper()
+				if err != nil || result.ID != laptop || result.State != "expired" || result.Now.Before(expiredAt) {
+					t.Fatalf("expired lease resurrected after clock rollback: %#v, %v", result, err)
+				}
+			}
+			assertExpired(restarted.drainLease(ctx, statusRequest, "owner"))
 			call(delegate, delegateSubject, renew, "forbidden")
 			second["id"] = randomID()
 			second["until"] = now.Add(time.Minute)
 			delete(second, "force")
 			read(owner, ownerSubject, second, second["id"].(string), "active")
 			call(owner, ownerSubject, release, "forbidden")
+			service.mu.Lock()
+			now = behind
+			service.mu.Unlock()
+			var afterRollback drainReceipt
+			err = json.Unmarshal(call(owner, ownerSubject, laptopStatus, ""), &afterRollback)
+			assertExpired(afterRollback, err)
+			restarted = &Service{state: service.state, config: service.config, clock: func() time.Time { return behind }}
+			assertExpired(restarted.drainLease(ctx, statusRequest, "owner"))
+			active, err := restarted.drainLease(ctx, adminRequest{Action: "drain", Mode: "status", Machine: "threadripper"}, "owner")
+			if err != nil || active.State != "active" || active.ID != second["id"] {
+				t.Fatalf("normal second-machine lease changed on rollback: %#v, %v", active, err)
+			}
 		})
 		t.Run("MoveRetentionAudit", func(t *testing.T) {
 			const name = "move-retention-worker"
