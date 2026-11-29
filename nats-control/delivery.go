@@ -755,6 +755,9 @@ func (s *Service) deliveryTick(ctx context.Context) error {
 		if env.Kind == "digest" || deferred[env.ID] {
 			continue
 		}
+		if s.config.DisableDeliveryExpiry && isExpiredDeliveryNotice(env) {
+			continue
+		}
 		state, _, err := readState[messageState](ctx, s.state, "msg."+env.ID)
 		if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
 			return err

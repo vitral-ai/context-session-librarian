@@ -54,6 +54,7 @@ func run() (string, error) {
 	rebindMachines := flag.String("rebind-machines", "", "comma-separated destination machine handlers verified for rebind")
 	provisionCreds := flag.String("provision-credentials", "", "scoped machine provisioning RPC credential")
 	ownerDelegate := flag.String("owner-delegate", "", "registered orchestrator on the scoped delegated admin subject")
+	disableDeliveryExpiry := flag.Bool("disable-delivery-expiry", false, "keep handoff RPCs active while deferring published-message expiry")
 	flag.Parse()
 	if *broker == "" || *creds == "" || *signerFile == "" {
 		return *tenant, errors.New("nats, credentials and signer-file are required")
@@ -88,6 +89,7 @@ func run() (string, error) {
 	}
 	defer conn.Close()
 	config := control.Config{Tenant: *tenant, Account: *account, Signer: signer, Upgrade: *upgrade, EraseTenant: *erase, OwnerDelegate: *ownerDelegate}
+	config.DisableDeliveryExpiry = *disableDeliveryExpiry
 	if *provisionCreds != "" {
 		if err := verifyCredentialAccount(*provisionCreds, *account); err != nil {
 			return *tenant, err

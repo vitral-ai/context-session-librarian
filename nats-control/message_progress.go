@@ -133,12 +133,15 @@ func (s *Service) noticeQueued(ctx context.Context, entries []messageEntry, now 
 		}
 		env := record.Envelope
 		if expiredAt := state.Times["expired"]; !expiredAt.IsZero() {
+			if s.config.DisableDeliveryExpiry {
+				return nil
+			}
 			return s.noticeExpiredDelivery(ctx, env, expiredAt)
 		}
 		if state.State != "queued" {
 			return nil
 		}
-		if state.Handoff == "" {
+		if !s.config.DisableDeliveryExpiry && state.Handoff == "" {
 			session, err := s.deliverySession(ctx, record, sessions)
 			if err != nil {
 				return err

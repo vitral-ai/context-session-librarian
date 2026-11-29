@@ -1514,6 +1514,68 @@ func TestOperatorMode(t *testing.T) {
 		noticePass()
 		status([]string{fresh, delivered, systemID, resuming}, []string{fresh})
 		readNotice(expiredNoticeID(fresh))
+
+		t.Run("StagedExpiry", func(t *testing.T) {
+			setStaged := func(staged bool) {
+				service.mu.Lock()
+				service.config.DisableDeliveryExpiry = staged
+				service.mu.Unlock()
+			}
+			setStaged(true)
+			t.Cleanup(func() { setStaged(false) })
+
+			readMode := func(want bool) {
+				var report struct {
+					Enabled *bool `json:"delivery_expiry_enabled"`
+				}
+				raw := admin(map[string]any{"action": "status"})
+				if err := json.Unmarshal(raw, &report); err != nil || report.Enabled == nil || *report.Enabled != want {
+					t.Fatalf("expected delivery expiry enabled=%t, got %v", want, report.Enabled)
+				}
+			}
+			readMode(false)
+			claimed := send("admit against closed session in staged mode")
+			unclaimed := send("keep queued against closed session in staged mode")
+			call(a, "ctl.close.expiry-sender", map[string]string{"with": "expiry-recipient"}, "")
+			advance(10*time.Minute + time.Second)
+			stagedToken := randomID()
+			admit([]string{claimed, unclaimed}, "admit", stagedToken, nil, nil)
+			admit([]string{claimed}, "admit", randomID(), nil, []string{claimed})
+			admit([]string{unclaimed}, "release", stagedToken, nil, nil)
+
+			// Simulate a notice recorded before a prior process could publish it.
+			interruptedID := randomID()
+			interrupted := serviceEnvelope(expiredNoticeID(interruptedID), "expiry-sender", "system",
+				"Message "+interruptedID+" to expiry-recipient expired undelivered.", now)
+			service.mu.Lock()
+			_, err := service.writeExpiring(ctx, "message."+interrupted.ID,
+				messageRecord{Envelope: interrupted, AcceptedAt: now, ReadyAt: now}, 0, messageAge)
+			service.mu.Unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := service.deliveryTick(ctx); err != nil {
+				t.Fatal(err)
+			}
+			status([]string{claimed, unclaimed, fresh}, []string{fresh})
+			readNotice(stableID("queued-notice." + unclaimed))
+			if _, err := service.state.Get(ctx, "message."+expiredNoticeID(unclaimed)); !errors.Is(err, jetstream.ErrKeyNotFound) {
+				t.Fatalf("staged tick created an expiry notice: %v", err)
+			}
+			pending, _, err := readState[messageRecord](ctx, service.state, "message."+interrupted.ID)
+			if err != nil || pending.Sequence != 0 {
+				t.Fatalf("staged tick published an interrupted expiry notice: seq=%d err=%v", pending.Sequence, err)
+			}
+			setStaged(false)
+			readMode(true)
+			if err := service.deliveryTick(ctx); err != nil {
+				t.Fatal(err)
+			}
+			status([]string{claimed, unclaimed, fresh}, []string{unclaimed, fresh})
+			readNotice(expiredNoticeID(unclaimed))
+			readNotice(interrupted.ID)
+			call(b, "ctl.receipt.expiry-recipient", sendResult{claimed, "delivered"}, "")
+		})
 	})
 
 	for _, cli := range []string{"claude", "codex"} {
