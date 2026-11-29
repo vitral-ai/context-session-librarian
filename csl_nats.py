@@ -881,6 +881,8 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
     from nats.errors import Error, TimeoutError as NatsTimeout
     from csl_nats_renewal import renew_if_due
 
+    from csl_nats_hierarchy import Hierarchy, HierarchySubscription
+
     stop = stop or connector.stop
 
     def stopping():
@@ -902,6 +904,8 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
         try:
             client = await Client.connect_active(settings, agent)
             inbox = await client.pull()
+            hierarchy = HierarchySubscription(client, Hierarchy(
+                Path.home() / 'agent-notes' / 'AGENTS-HIERARCHY.md', settings['tenant']))
             if ready is not None:
                 ready.set()
             pending = ClaudePending(claude) if claude else None
@@ -919,6 +923,12 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
                 if time.monotonic() >= next_recovery:
                     await recover_acks(client, ledger, errors)
                     await replay_outbox(client, ledger, errors)
+                    try:
+                        if not hierarchy.subscribed:
+                            await hierarchy.start()
+                        await hierarchy.refresh()
+                    except errors as error:
+                        LOG.debug('NATS hierarchy refresh deferred (%s)', type(error).__name__)
                     next_recovery = time.monotonic() + 15
                 fetch_size = batch_size
                 if pending:
