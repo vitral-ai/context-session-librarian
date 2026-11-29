@@ -1619,10 +1619,22 @@ func TestOperatorMode(t *testing.T) {
 			if settled := <-moving; settled.State != "pending" || settled.Step != "delivery_ack" {
 				t.Fatalf("unacknowledged move did not remain pending: %+v", settled)
 			}
-			op, _, err = readState[rebindOperation](ctx, service.state, opKey)
+			op, opRevision, err := readState[rebindOperation](ctx, service.state, opKey)
 			claims, claimErr := jwt.DecodeUserClaims(installed.JWT)
 			if err != nil || claimErr != nil || op.KeyCutoff.Unix() != claims.IssuedAt || op.KeyExpires.Unix() != claims.Expires {
 				t.Fatal("candidate timestamps do not match its JWT")
+			}
+			oldState := "dropped"
+			if cli == "claude" {
+				// The ACK reached control after the waiter timed out. Simulate
+				// expiry after preparing completion but before its fence release.
+				previous := fixtureConnect(t, url, name, credentials{JWT: installed.JWT, Seed: installed.Seed})
+				call(previous, "ctl.receipt."+name, testReceipt(installed, expiredID), "")
+				op.Phase = "done"
+				if err := writeState(ctx, service.state, opKey, op, opRevision); err != nil {
+					t.Fatal(err)
+				}
+				oldState = "acked"
 			}
 			setClock(func() time.Time { return op.KeyExpires.Add(time.Second) })
 			if err := json.Unmarshal(call(owner, "ctl.admin.owner", move, ""), &pending); err != nil ||
@@ -1646,8 +1658,8 @@ func TestOperatorMode(t *testing.T) {
 			}
 			call(sender, "ctl.enrollment_witness.sender", lookup, "not_found")
 			late := call(moved, "ctl.receipt."+name, testReceipt(installed, expiredID), "")
-			if err := json.Unmarshal(late, &superseded); err != nil || superseded.State != "dropped" {
-				t.Fatal("a late signed receipt reopened the abandoned witness")
+			if err := json.Unmarshal(late, &superseded); err != nil || superseded.State != oldState {
+				t.Fatal("abandoned witness did not preserve its historical state")
 			}
 			call(moved, "ctl.receipt."+name, testReceipt(installed, movedID), "forbidden")
 			call(moved, "ctl.receipt."+name, testReceipt(replacement, movedID), "")

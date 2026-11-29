@@ -124,11 +124,8 @@ func (s *Service) rebind(ctx context.Context, request rebindRequest) (enrollment
 	if op.Phase == "aborted" {
 		return enrollmentResult{ID: request.ID, State: "failed", Step: "pre_fence", SourceResumeSafe: true}, nil
 	}
-	if op.Phase == "done" {
-		if err := s.clearRebind(ctx, request); err != nil {
-			return pending("registry"), err
-		}
-		return enrollmentResult{ID: request.ID, State: "rebound", Step: "complete"}, nil
+	if op.Phase == "done" || op.Phase == "retiring" {
+		return s.finishRebind(ctx, key, op, revision, op.Phase == "done")
 	}
 	if s.config.ProvisionConn == nil || s.config.RevokeUsers == nil ||
 		!slices.Contains(s.config.RebindMachines, request.Machine) {
@@ -151,41 +148,71 @@ func (s *Service) rebind(ctx context.Context, request rebindRequest) (enrollment
 	if op.Phase != "witness" {
 		return pending("operation_read"), errors.New("unknown rebind phase")
 	}
-	id := enrollmentTestID(request.Name, request.Thread, op.Key)
 	if !s.clock().Before(op.KeyExpires) {
-		acked, err := s.abandonExpiredWitness(ctx, key, id, &op, &revision)
-		if err != nil {
-			return pending("reconcile_witness"), err
-		}
-		if !acked {
-			// Persist the abandoned witness before a subsequent attempt
-			// fences this candidate and requests the replacement.
-			return pending("replace_expired_key"), nil
-		}
-	} else {
-		if err := s.ensureRebindWitness(ctx, id, op); err != nil {
-			return pending("delivery_test"), nil
-		}
-		if !awaitEnrollment(ctx, func() (bool, error) {
-			state, _, err := readState[messageState](ctx, s.state, "msg."+id)
-			return state.State == "acked", err
-		}) {
-			return pending("delivery_ack"), nil
-		}
+		return s.finishRebind(ctx, key, op, revision, false)
 	}
+	id := enrollmentTestID(request.Name, request.Thread, op.Key)
+	if err := s.ensureRebindWitness(ctx, id, op); err != nil {
+		return pending("delivery_test"), nil
+	}
+	if !awaitEnrollment(ctx, func() (bool, error) {
+		state, _, err := readState[messageState](ctx, s.state, "msg."+id)
+		return state.State == "acked", err
+	}) {
+		return pending("delivery_ack"), nil
+	}
+	return s.finishRebind(ctx, key, op, revision, true)
+}
+
+func (s *Service) finishRebind(ctx context.Context, key string, op rebindOperation, revision uint64, verified bool) (enrollmentResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, _, err := s.rebindAgent(ctx, request); err != nil {
-		return pending("registry"), nil
+	request := op.Request
+	pending := func(step string) enrollmentResult {
+		return enrollmentResult{ID: request.ID, State: "pending", Step: step}
 	}
-	op.Phase = "done"
-	if err := writeState(ctx, s.state, key, op, revision); err != nil {
-		return pending("operation_write"), err
-	}
-	if err := s.clearRebindLocked(ctx, request); err != nil {
+	complete := enrollmentResult{ID: request.ID, State: "rebound", Step: "complete"}
+	agentKey := "agent." + request.Name
+	agent, agentRevision, err := readState[Agent](ctx, s.state, agentKey)
+	if err != nil {
 		return pending("registry"), err
 	}
-	return enrollmentResult{ID: request.ID, State: "rebound", Step: "complete"}, nil
+	if op.Phase == "done" && agent.RebindID != request.ID {
+		// A durable fence release commits the move. Later exact retries
+		// replay that result without renewing or changing the current binding.
+		return complete, nil
+	}
+	if agent.RebindID != request.ID || agent.Machine != request.Machine {
+		return pending("registry"), forbidden("agent rebind fence changed")
+	}
+	if err := s.activeAgent(ctx, request.Name); err != nil {
+		return pending("registry"), err
+	}
+	if verified && s.clock().Before(op.KeyExpires) && op.Phase != "done" {
+		op.Phase = "done"
+		if err := s.saveRebind(ctx, key, op, &revision); err != nil {
+			return pending("operation_write"), err
+		}
+	}
+	// A prepared completion can outlive its credential if a write was
+	// slow or a process died before releasing the issuance fence.
+	if op.Phase != "done" || !s.clock().Before(op.KeyExpires) {
+		if op.Phase != "retiring" {
+			op.Phase = "retiring"
+			if err := s.saveRebind(ctx, key, op, &revision); err != nil {
+				return pending("operation_write"), err
+			}
+		}
+		if err := s.abandonExpiredWitness(ctx, key, &op, &revision); err != nil {
+			return pending("reconcile_witness"), err
+		}
+		return pending("replace_expired_key"), nil
+	}
+	agent.RebindID = ""
+	if err := writeState(ctx, s.state, agentKey, agent, agentRevision); err != nil {
+		return pending("registry"), err
+	}
+	return complete, nil
 }
 
 func (s *Service) startRebind(ctx context.Context, key string, request rebindRequest) error {
@@ -294,24 +321,31 @@ func (s *Service) rebindBatchCutoff(ctx context.Context, name string, batch []st
 	return cutoff, nil
 }
 
-func (s *Service) abandonExpiredWitness(ctx context.Context, key, id string, op *rebindOperation, revision *uint64) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	state, _, err := readState[messageState](ctx, s.state, "msg."+id)
-	switch {
-	case err == nil && state.State == "acked":
-		return true, nil
-	case err == nil && state.State != "dropped":
-		if err := s.markDropped(ctx, id, s.clock().UTC()); err != nil {
-			return false, err
-		}
-	case err != nil && !errors.Is(err, jetstream.ErrKeyNotFound):
-		return false, err
+// abandonExpiredWitness runs with the control lock and retains any signed ACK
+// as history. Neither a historical ACK nor an unacknowledged abandoned probe
+// can complete the move. The replacement key gets a different witness ID.
+func (s *Service) abandonExpiredWitness(ctx context.Context, key string, op *rebindOperation, revision *uint64) error {
+	id := enrollmentTestID(op.Request.Name, op.Request.Thread, op.Key)
+	record, messageRevision, err := readState[messageRecord](ctx, s.state, "message."+id)
+	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+		return err
 	}
-	// If broker publication was attempted, the state exists. Marking it
-	// dropped leaves a replayable tombstone and prevents scheduler delivery.
+	if err == nil && !record.OnboardAbandoned {
+		record.OnboardAbandoned = true
+		if _, err := s.writeExpiring(ctx, "message."+id, record, messageRevision, messageAge); err != nil {
+			return err
+		}
+	}
+	state, _, err := readState[messageState](ctx, s.state, "msg."+id)
+	if err == nil && state.State != "acked" && state.State != "dropped" {
+		if err := s.markDropped(ctx, id, s.clock().UTC()); err != nil {
+			return err
+		}
+	} else if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+		return err
+	}
 	op.Phase = "target"
-	return false, s.saveRebind(ctx, key, *op, revision)
+	return s.saveRebind(ctx, key, *op, revision)
 }
 
 func (s *Service) saveRebind(ctx context.Context, key string, op rebindOperation, revision *uint64) error {
@@ -404,19 +438,4 @@ func (s *Service) ensureRebindWitness(ctx context.Context, id string, op rebindO
 		return err
 	}
 	return s.publishRecord(ctx, record, revision)
-}
-
-func (s *Service) clearRebind(ctx context.Context, request rebindRequest) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.clearRebindLocked(ctx, request)
-}
-
-func (s *Service) clearRebindLocked(ctx context.Context, request rebindRequest) error {
-	agent, revision, err := readState[Agent](ctx, s.state, "agent."+request.Name)
-	if err != nil || agent.RebindID != request.ID {
-		return err
-	}
-	agent.RebindID = ""
-	return writeState(ctx, s.state, "agent."+request.Name, agent, revision)
 }

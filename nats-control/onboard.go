@@ -245,7 +245,7 @@ func (s *Service) enrollmentWitness(ctx context.Context, caller string, body []b
 		return nil, err
 	}
 	result := "active"
-	if state.State == "dropped" {
+	if record.OnboardAbandoned || state.State == "dropped" {
 		result = "abandoned"
 	}
 	return sendResult{ID: request.ID, State: result}, nil
