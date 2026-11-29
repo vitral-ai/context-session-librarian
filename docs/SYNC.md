@@ -464,8 +464,9 @@ WantedBy=default.target
 
 To notify comms-orchestrator on a terminal stop, add
 `--notice-from LOCAL_AGENT --notice-machine MACHINE` to `ExecStart`. Use an
-enrolled sender with an approved pair to comms-orchestrator. The collector
-attempts one send per terminal stop and keeps exit 78 if it cannot confirm
+enrolled sender with an approved pair to comms-orchestrator. Pass
+`--notice-csl PATH` if the NATS-enabled launcher is installed outside
+`~/.local/bin/csl`. The collector attempts one send per terminal stop and keeps exit 78 if it cannot confirm
 the notice.
 
 

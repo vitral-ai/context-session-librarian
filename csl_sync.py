@@ -481,6 +481,8 @@ def add_commands(subparsers, csl):
             runner.add_argument('--interval', type=positive, default=30)
             runner.add_argument('--notice-from', help='Locally enrolled CSL agent for the terminal stop notice.')
             runner.add_argument('--notice-machine', help='Machine label included in the terminal stop notice.')
+            runner.add_argument('--notice-csl', type=Path, default=Path.home() / '.local' / 'bin' / 'csl',
+                                help='Local NATS-enabled CSL launcher for sending watchdog notices.')
     parser.set_defaults(func=lambda args: command(args, csl))
 
 

@@ -173,7 +173,7 @@ def send_stop_notice(args, code):
     if code == 'invalid_stop_notice_config' or not (args.notice_from and args.notice_machine):
         return
     body = f'CSL collector on {args.notice_machine} stopped ({code}); sign the collector in again.'
-    command = [sys.executable, str(Path(__file__).with_name('codex_sessions.py')), 'send',
+    command = [str(args.notice_csl.expanduser().absolute()), 'send', '--again',
                '--from', args.notice_from, '--to', 'comms-orchestrator', '--text', body]
     try:
         outcome = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
