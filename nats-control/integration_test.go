@@ -1365,7 +1365,15 @@ func TestOperatorMode(t *testing.T) {
 			service.mu.Lock()
 			service.config.ProvisionConn = provision
 			service.config.RebindMachines = []string{"destination"}
+			verifyPairs := service.config.VerifyPairs
+			service.config.VerifyPairs = func(context.Context, []PairReadback) error { return nil }
 			service.mu.Unlock()
+			defer func() {
+				service.mu.Lock()
+				service.config.VerifyPairs = verifyPairs
+				service.mu.Unlock()
+			}()
+			admin(map[string]any{"action": "settings", "notices_to": "sender"})
 			name := "enrolled-" + cli
 			input := enrollmentRequest{Action: "onboard", Name: name, Machine: "fixture", CLI: cli,
 				Thread: "6f84c0a7-a072-418c-8cb6-0a1fcfa62f95", Coordinator: "sender"}
