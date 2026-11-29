@@ -21,6 +21,9 @@ type adminRequest struct {
 	FromMachine   string         `json:"from_machine,omitempty"`
 	Thread        string         `json:"thread,omitempty"`
 	Transcript    string         `json:"transcript,omitempty"`
+	Mode          string         `json:"mode,omitempty"`
+	Until         time.Time      `json:"until,omitzero"`
+	Force         bool           `json:"force,omitempty"`
 	Offset        int64          `json:"offset,omitempty"`
 	Allowed       []string       `json:"allowed,omitempty"`
 	From          string         `json:"from,omitempty"`
@@ -58,6 +61,8 @@ func (s *Service) adminAs(ctx context.Context, body []byte, actor string) (respo
 			"action", request.Action, "agent", request.Name, "target_tenant", request.Tenant, "notices_to", request.NoticesTo, "success", err == nil, "at", s.clock().UTC())
 	}()
 	switch request.Action {
+	case "drain":
+		return s.drainLease(ctx, request, actor)
 	case "move-retain-findings":
 		return s.recordMoveRetention(ctx, request, actor)
 	case "delegations-show", "delegations-set":
