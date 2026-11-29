@@ -1156,11 +1156,31 @@ func TestOperatorMode(t *testing.T) {
 		}
 		message := Envelope{V: 1, ID: randomID(), To: "progress-b", Kind: "message",
 			CreatedAt: time.Now(), Urgency: "normal", Body: "progress", ClientVersion: "1.3.0+abc"}
+		assertHistoryStage := func(id, stage string, expected map[string]time.Time) {
+			t.Helper()
+			raw := call(a, "ctl.history.progress-a", map[string]string{"id": id}, "")
+			var history struct{ Messages []historyEntry }
+			if err := json.Unmarshal(raw, &history); err != nil || len(history.Messages) != 1 {
+				t.Fatalf("could not read %s from history: %s", stage, raw)
+			}
+			entry := history.Messages[0]
+			if entry.State != stage || !maps.Equal(entry.Times, expected) {
+				t.Fatalf("history immediately after %s: state=%s times=%v, want %v", stage, entry.State, entry.Times, expected)
+			}
+		}
 		call(a, "send.progress-a", message, "")
 		call(a, "ctl.receipt.progress-a", sendResult{message.ID, "woken"}, "not_found")
 		for _, stage := range []string{"delivered", "woken", "acked"} {
 			advance(time.Second)
-			call(b, "ctl.receipt.progress-b", sendResult{message.ID, stage}, "")
+			raw := call(b, "ctl.receipt.progress-b", sendResult{message.ID, stage}, "")
+			var receipt deliveryReceipt
+			if err := json.Unmarshal(raw, &receipt); err != nil || receipt.State != stage || receipt.Times[stage].IsZero() {
+				t.Fatalf("invalid %s receipt: %s", stage, raw)
+			}
+			// There is no scheduler tick, retry, or sleep between the
+			// receipt response and either history lookup.
+			assertHistoryStage(message.ID, stage, receipt.Times)
+			assertHistoryStage(message.ID[:8], stage, receipt.Times)
 		}
 		call(b, "ctl.receipt.progress-b", sendResult{message.ID, "delivered"}, "")
 		advance(time.Second)
