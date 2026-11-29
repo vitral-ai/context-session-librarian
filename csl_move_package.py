@@ -89,6 +89,11 @@ def receive_package(stream, destination, *, confirm=None):
             with package_reader(destination) as (existing, existing_size):
                 if existing_size != size or hashlib.file_digest(existing, "sha256").digest() != digest.digest():
                     raise BridgeError("Move operation already has a different package") from None
+    directory = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
     return destination
 
 

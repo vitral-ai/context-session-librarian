@@ -1,6 +1,7 @@
 import hashlib
 import io
 import os
+import stat
 from pathlib import Path
 import sys
 import tempfile
@@ -40,6 +41,26 @@ class MovePackageTests(unittest.TestCase):
         with self.assertRaisesRegex(BridgeError, "already has a different package"):
             move.receive_package(io.BytesIO(self.frame()), self.destination)
         self.assertNotEqual(self.destination.read_bytes(), self.bundle.read_bytes())
+
+    def test_retry_syncs_directory_after_uncertain_publish(self):
+        frame = self.frame()
+        real_fsync = os.fsync
+        directory_syncs = []
+
+        def sync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                self.assertEqual(self.destination.read_bytes(), self.bundle.read_bytes())
+                directory_syncs.append(fd)
+                if len(directory_syncs) == 1:
+                    raise OSError("injected directory sync failure")
+            real_fsync(fd)
+
+        with patch.object(move.os, "fsync", side_effect=sync):
+            with self.assertRaisesRegex(OSError, "injected directory sync failure"):
+                move.receive_package(io.BytesIO(frame), self.destination)
+            self.assertEqual(self.destination.read_bytes(), self.bundle.read_bytes())
+            self.assertEqual(move.receive_package(io.BytesIO(frame), self.destination), self.destination)
+        self.assertEqual(len(directory_syncs), 2)
 
     def test_bad_transfers_leave_no_package(self):
         frame = self.frame()
