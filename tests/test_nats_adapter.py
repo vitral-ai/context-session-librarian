@@ -1587,6 +1587,22 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(BridgeError, 'incarnation could not be verified'):
                 await Client.consumer_incarnation(self.client)
 
+    async def test_legacy_datetime_ack_intent_requires_exact_redelivery(self):
+        self.client.consumer_created = '2026-11-29T17:00:00.123456789Z'
+        legacy = '2026-11-29 17:00:00.123456+00:00'
+        fingerprint = delivery_fingerprint(json.loads(self.message.data))
+        self.ledger.delivered(self.id, fingerprint, self.turn)
+        self.ledger.mark(self.id, 'ack_intent', self.client.broker, self.message.reply, consumer=legacy)
+        await recover_acks(self.client, self.ledger, (TimeoutError,))
+        self.connection.request.assert_not_awaited()
+        self.assertEqual(self.ledger.pending(self.client.broker, legacy)[0]['ack_state'], 'ack_intent')
+
+        self.message.reply = '$JS.ACK.CSL_MSG.agent-alice.2.42.3.1235.0'
+        self.assertTrue(await receive_one(self.client, self.ledger, self.message, self.deliver))
+        self.message.ack_sync.assert_awaited_once()
+        self.deliver.assert_not_called()
+        self.assertEqual(self.rows()[0]['ack_state'], 'acked')
+
     def test_byte_limit(self):
         self.assertEqual(body_text('é' * 24576), 'é' * 24576)
         with self.assertRaises(BridgeError):
