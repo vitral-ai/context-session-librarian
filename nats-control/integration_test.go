@@ -1227,6 +1227,28 @@ func TestOperatorMode(t *testing.T) {
 		if _, _, err := readState[messageRecord](ctx, service.state, "message."+stableID("queued-notice."+revokedTarget.ID)); !errors.Is(err, jetstream.ErrKeyNotFound) {
 			t.Fatalf("queued notice for a revoked recipient: %v", err)
 		}
+
+		register("progress-group", "orchestrator")
+		admin(map[string]any{"action": "settings", "name": "progress-group", "delivery": "grouped:15"})
+		admin(map[string]any{"action": "pairs", "pair_action": "allow", "a": "progress-a", "b": "progress-group"})
+		advance(now.Truncate(15 * time.Minute).Add(15*time.Minute + time.Second).Sub(now))
+		grouped := message
+		grouped.ID, grouped.To = randomID(), "progress-group"
+		call(a, "send.progress-a", grouped, "")
+		undelivered = grouped
+		advance(10*time.Minute + time.Second)
+		testNotice(false)
+		advance(5 * time.Minute)
+		if err := service.Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+		record, _, err := readState[messageRecord](ctx, service.state, "message."+grouped.ID)
+		if err != nil || record.Sequence == 0 {
+			t.Fatalf("grouped message was not published in its digest: %v", err)
+		}
+		testNotice(false)
+		advance(10 * time.Minute)
+		testNotice(true)
 	})
 
 	t.Run("VisibleReplyAndGlobalHistory", func(t *testing.T) {
