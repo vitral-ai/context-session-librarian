@@ -1,14 +1,17 @@
 import json
+import sys
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 import uuid
 
 from csl_bridge_hooks import surface_nats
 from csl_bridge_store import Store
-from csl_nats import ControlRejected
+from csl_nats import Client, ControlRejected, receive_loop
 from csl_nats_turns import prepare, record, report
 
 
@@ -49,6 +52,44 @@ class ControllerTurnTests(unittest.IsolatedAsyncioTestCase):
         client = SimpleNamespace(request=request)
         self.assertFalse(await report(client, self.store, self.route))
         self.assertEqual(len(self.store.rows('SELECT id FROM nats_turn_events')), 1)
+
+    async def test_control_upgrade_retries_the_same_event_on_the_live_connection(self):
+        with self.store.transaction() as db:
+            record(db, self.route, 'idle')
+        tenant, agent, thread = self.route
+        connector = SimpleNamespace(store=self.store, stop=Event())
+        ticks = 0
+
+        async def fetch(*args, **kwargs):
+            nonlocal ticks
+            ticks += 15
+            if ticks == 30:
+                connector.stop.set()
+            return []
+
+        receipt = ControlRejected('not_found', 'unknown control operation')
+        request = AsyncMock()
+        client = SimpleNamespace(connection=SimpleNamespace(close=AsyncMock(), is_closed=False),
+                                 broker='fixture', request=request,
+                                 pull=AsyncMock(return_value=SimpleNamespace(fetch=fetch)))
+
+        async def reply(operation, body, **kwargs):
+            if not ticks:
+                raise receipt
+            return body
+
+        request.side_effect = reply
+        settings = {'tenant': tenant, 'agents': {agent: {'credentials': Path('/fixture/creds')}}}
+        with (patch.dict(sys.modules, {'nats.errors': SimpleNamespace(Error=ConnectionError, TimeoutError=TimeoutError)}),
+              patch.object(Client, 'connect_active', AsyncMock(return_value=client)) as connect,
+              patch('csl_nats_renewal.renew_if_due', AsyncMock(return_value=False)),
+              patch('csl_nats.time', wraps=time) as clock):
+            clock.monotonic.side_effect = lambda: ticks
+            await receive_loop(connector, settings, agent, thread, '/fixture')
+        connect.assert_awaited_once()
+        self.assertEqual(request.await_count, 2)
+        self.assertEqual(request.await_args_list[0], request.await_args_list[1])
+        self.assertEqual(self.store.rows('SELECT * FROM nats_turn_events'), [])
 
     def test_claude_records_idle_only_when_stop_finishes_the_turn(self):
         from csl_nats import ClaudeInbox

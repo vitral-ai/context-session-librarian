@@ -917,7 +917,6 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
             if pending:
                 progress = asyncio.create_task(pending.refresh(errors))
             next_recovery = next_wake = 0
-            turn_reports = True
             while not stopping() and not client.connection.is_closed:
                 if time.monotonic() >= next_renewal:
                     next_renewal = time.monotonic() + 300
@@ -929,12 +928,11 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
                 if time.monotonic() >= next_recovery:
                     await recover_acks(client, ledger, errors)
                     await replay_outbox(client, ledger, errors)
-                    next_recovery = time.monotonic() + 15
-                if turn_reports:
                     try:
-                        turn_reports = await csl_nats_turns.report(client, turn_store, turn_route)
+                        await csl_nats_turns.report(client, turn_store, turn_route)
                     except errors as error:
                         LOG.debug('NATS turn report for %s deferred (%s)', agent, type(error).__name__)
+                    next_recovery = time.monotonic() + 15
                 fetch_size = batch_size
                 if pending:
                     await pending.settle(client, ledger, deliver, errors)
