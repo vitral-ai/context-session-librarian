@@ -156,7 +156,8 @@ class Receivers:
             if thread['id'] != session:
                 return False
             status = thread['status']['type']
-            return status == 'idle' or (status == 'notLoaded' and not codex_source_may_be_open(session))
+            return status == 'idle' or (status == 'notLoaded' and
+                                        not codex_source_may_be_open(session, thread.get('path')))
         from csl_bridge_claude_notify import wake_incarnation
         from csl_nats import ClaudeInbox
 

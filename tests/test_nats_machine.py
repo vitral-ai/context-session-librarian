@@ -146,7 +146,7 @@ class MachineTests(unittest.TestCase):
             for status, expected in (('idle', True), ('active', False), ('notLoaded', True)):
                 runtime.call.return_value = {'thread': {'id': self.thread, 'status': {'type': status}}}
                 self.assertEqual(receivers.source_idle('worker', {'session': self.thread}, 'vi'), expected)
-            process.assert_called_once_with(self.thread)
+            process.assert_called_once_with(self.thread, None)
             process.return_value = True
             self.assertFalse(receivers.source_idle('worker', {'session': self.thread}, 'vi'))
             runtime.call.assert_called_with('thread/read', {'threadId': self.thread, 'includeTurns': False})
