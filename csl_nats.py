@@ -389,6 +389,15 @@ class ClaudeInbox:
                                (*self.route, encode([item['id'] for item in members])))
         return rows[0]['surfaced'] == len(members)
 
+    def unstaged_ids(self, envelope, ids):
+        rows = self.store.rows('''SELECT id FROM nats_claude_inbox
+            WHERE tenant=? AND agent=? AND session=?
+            AND (id=? OR id IN (SELECT value FROM json_each(?)))''',
+                               (*self.route, envelope['id'], encode(ids)))
+        staged = {row['id'] for row in rows}
+        # Older mailbox layouts staged the entire digest under its own ID.
+        return [] if envelope['id'] in staged else [item for item in ids if item not in staged]
+
     def reconcile_turn(self):
         with self.store.transaction() as db:
             self.require_session(db)
@@ -920,7 +929,8 @@ async def expired_delivery_ids(client, ids):
 
 async def receive_one(client, ledger, message, deliver, *, retry_delay=60, woken_ids=None,
                       staged=False, hold=None, retire=None, check_probe=None,
-                      defer=None, check_expiry=False, native_ready=True):
+                      defer=None, check_expiry=False, native_ready=True, unstaged=None,
+                      excluded=None):
     if message.subject != f'{client.root}.agent.{client.agent}.inbox':
         raise BridgeError('Unexpected NATS inbox subject')
     subject = validate_ack_subject(message.reply, client.consumer)
@@ -944,15 +954,17 @@ async def receive_one(client, ledger, message, deliver, *, retry_delay=60, woken
             if row is not None:
                 ledger.mark(message_id, 'acked', client.broker)
             return True
-    expired = set()
+    expired = excluded or set()
     if row is None:
-        if check_expiry and not enrollment_test:
+        if check_expiry and excluded is None:
             items = envelope['items'] if members else [envelope]
             eligible = [item['id'] for item in items if item['kind'] in ('message', 'reply')]
+            if unstaged and eligible:
+                eligible = unstaged(envelope, eligible)
             expired = await expired_delivery_ids(client, eligible)
-            if expired == set(members or [message_id]):
-                await message.ack_sync(timeout=3)
-                return True
+        if expired == set(members or [message_id]):
+            await message.ack_sync(timeout=3)
+            return True
         if not native_ready:
             return False
         live_members = [member for member in members if member not in expired]
@@ -968,10 +980,13 @@ async def receive_one(client, ledger, message, deliver, *, retry_delay=60, woken
             turn = await asyncio.to_thread(deliver, envelope, fingerprint)
         if turn is None:
             if hold:
-                await hold(message, staged_envelope, [*members, message_id])
+                if expired:
+                    await hold(message, staged_envelope, [*live_members, message_id], expired=expired)
+                else:
+                    await hold(message, staged_envelope, [*live_members, message_id])
                 return False
             if staged:
-                for receipt_id in [*members, message_id]:
+                for receipt_id in [*live_members, message_id]:
                     await client.receipt(receipt_id, 'delivered')
                 await report_woken(client, woken_ids(envelope))
             await message.nak(delay=retry_delay)
@@ -999,6 +1014,7 @@ class HeldClaudeMessage:
     message: object
     envelope: dict
     delivery_receipts: list
+    expired: set = field(default_factory=set)
     reported_wakes: set = field(default_factory=set)
 
 
@@ -1021,8 +1037,8 @@ class ClaudePending:
         self.retire = retire
         self.messages = {}
 
-    async def hold(self, message, envelope, receipt_ids):
-        self.messages[envelope['id']] = HeldClaudeMessage(message, envelope, receipt_ids)
+    async def hold(self, message, envelope, receipt_ids, *, expired=None):
+        self.messages[envelope['id']] = HeldClaudeMessage(message, envelope, receipt_ids, expired or set())
         await message.in_progress()
 
     async def refresh(self, expected_errors):
@@ -1048,7 +1064,8 @@ class ClaudePending:
                         entry.delivery_receipts.pop(0)
                 if surfaced:
                     settled = await receive_one(client, ledger, entry.message, deliver, woken_ids=self.inbox.woken_ids,
-                                                staged=True, hold=self.hold, retire=self.retire)
+                                                staged=True, hold=self.hold, retire=self.retire,
+                                                excluded=entry.expired)
                     if settled:
                         self.messages.pop(message_id, None)
                     continue
@@ -1099,7 +1116,7 @@ class CodexPending:
         for frame in self.messages.values():
             frame.connection = client.connection
 
-    async def hold(self, message, envelope, *_):
+    async def hold(self, message, envelope, *_, expired=None):
         previous = self.messages.get(envelope['id'])
         if previous is message:
             return
@@ -1236,7 +1253,9 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
                         await receive_one(client, ledger, message, deliver, woken_ids=woken_ids,
                                           staged=claude is not None, hold=pending.hold if pending else None,
                                           retire=pending.retire if pending else None, check_probe=check_probe,
-                                          defer=codex_pending.hold if codex_pending else None)
+                                          defer=codex_pending.hold if codex_pending else None,
+                                          check_expiry=claude is not None,
+                                          unstaged=claude.unstaged_ids if claude else None)
                     except errors as error:
                         LOG.warning('NATS inbox %s left unacknowledged (%s)', agent, type(error).__name__)
                 if claude and not stopping() and time.monotonic() >= next_wake:

@@ -159,6 +159,36 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.ledger.receipt_ids(self.id), [live_id, self.id])
         self.assertTrue(all(call.args[0] != expired_id for call in self.client.receipt.await_args_list))
 
+    async def test_claude_ignores_expired_digest_member_and_recovers_staged_member(self):
+        with self.store.transaction() as db:
+            db.execute('INSERT INTO agents VALUES (?,?)', ('alice', self.thread))
+        inbox = ClaudeInbox(self.store, 'vi', 'alice', self.thread)
+        deliver = partial(inbox.stage, config_path=self.config_path)
+        pending = ClaudePending(inbox)
+        env = json.loads(self.message.data)
+        expired_id, staged_id = str(uuid.uuid4()), str(uuid.uuid4())
+        expired = dict(env, id=expired_id, body='old body')
+        staged = dict(env, id=staged_id, body='still staged')
+        deliver(staged, delivery_fingerprint(staged))
+        self.message.data = encode(dict(env, kind='digest', body='', items=[expired, staged],
+                                        **{'from': 'csl-control'})).encode()
+        self.message.in_progress = AsyncMock()
+        self.client.receipt = AsyncMock()
+        self.client.request = AsyncMock(return_value={'expired': [expired_id]})
+        self.assertFalse(await receive_one(self.client, self.ledger, self.message, deliver,
+                                           check_expiry=True, unstaged=inbox.unstaged_ids,
+                                           staged=True, hold=pending.hold))
+        self.client.request.assert_awaited_once_with('ctl.delivery_status', {'ids': [expired_id]}, timeout=2)
+        output = Mock()
+        inbox.surface(str, output, 10)
+        self.assertIn('still staged', output.call_args.args[0])
+        self.assertNotIn('old body', output.call_args.args[0])
+        self.client.request.side_effect = OSError('unavailable after staging')
+        await pending.settle(self.client, self.ledger, deliver, (OSError,))
+        self.assertEqual(pending.messages, {})
+        self.assertEqual(self.ledger.receipt_ids(self.id), [staged_id, self.id])
+        self.assertEqual(self.client.request.await_count, 1)
+
     async def test_promoted_broker_can_reassign_session_without_rendering_again(self):
         envelope = dict(json.loads(self.message.data), session_id=str(uuid.uuid4()))
         self.message.data = encode(envelope).encode()
