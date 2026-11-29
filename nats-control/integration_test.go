@@ -1569,7 +1569,7 @@ func TestOperatorMode(t *testing.T) {
 		turn(claude, "team-claude", "idle", now)
 		tick()
 		first, body := read("team-group", true)
-		if strings.Count(body, "idle (new)") != 2 {
+		if strings.Count(body, "  idle  ") != 2 || !strings.Contains(body, "— 0 working:") {
 			t.Fatalf("expected both new idle workers: %s", body)
 		}
 		read("team-live", true)
@@ -1577,15 +1577,51 @@ func TestOperatorMode(t *testing.T) {
 		if again, _ := read("team-group", true); again.Sequence != first.Sequence {
 			t.Fatal("team digest repeated within the same slot")
 		}
+		expect := map[string]any{"agent": "team-claude", "reason": "Waiting for deployment", "until": now.Add(20 * time.Minute)}
+		call(codex, "ctl.expect.team-codex", expect, "forbidden")
+		call(group, "ctl.expect.team-group", expect, "")
+		for _, deadline := range []any{
+			"2099-01-01T00:00:00+00:60", "0001-01-01T00:00:00Z",
+			"2099-01-01T00:00:00+24:00", "2099-01-01T00:00:00,1Z", "", nil,
+		} {
+			call(group, "ctl.expect.team-group", map[string]any{
+				"agent": "team-claude", "reason": "Invalid update", "until": deadline,
+			}, "invalid")
+		}
+		call(group, "ctl.expect.team-group", map[string]any{
+			"agent": "team-claude", "clear": true, "until": nil,
+		}, "invalid")
+		preserved, _, err := readState[teamExpectation](ctx, service.state, teamExpectationKey("team-group", "team-claude"))
+		if err != nil || preserved.Reason != "Waiting for deployment" || !preserved.Until.Equal(now.Add(20*time.Minute)) {
+			t.Fatalf("invalid deadline altered expectation: %#v, %v", preserved, err)
+		}
 		advance(15 * time.Minute)
 		turn(codex, "team-codex", "idle", now)
 		turn(claude, "team-claude", "idle", now)
 		tick()
-		read("team-group", false)
-		read("team-live", false)
-
-		question := Envelope{V: 1, ID: randomID(), To: "team-group", Kind: "message", CreatedAt: now, Urgency: "now", Body: "Can you check this?", ClientVersion: "1.3.0+abc"}
+		_, body = read("team-group", true)
+		if !strings.Contains(body, "still idle: team-codex") || strings.Contains(body, "team-claude") {
+			t.Fatalf("expect did not hide the worker from the grouped report: %s", body)
+		}
+		_, body = read("team-live", true)
+		if !strings.Contains(body, "team-claude") {
+			t.Fatalf("expect incorrectly hid worker from its other coordinator: %s", body)
+		}
+		call(group, "ctl.expect.team-group", map[string]any{"agent": "team-claude", "clear": true}, "")
+		advance(time.Second)
+		turn(codex, "team-codex", "running", now)
+		question := Envelope{V: 1, ID: randomID(), To: "team-group", Kind: "message", CreatedAt: now, Urgency: "now", Body: "Can you check this? " + strings.Repeat("é", 100), ClientVersion: "1.3.0+abc"}
 		call(codex, "send.team-codex", question, "")
+		waitID := stableID("team.waiting.team-group.team-codex." + question.ID)
+		if _, _, err := readState[messageRecord](ctx, service.state, "message."+waitID); !errors.Is(err, jetstream.ErrKeyNotFound) {
+			t.Fatalf("working worker triggered a waiting notice: %v", err)
+		}
+		advance(time.Second)
+		turn(codex, "team-codex", "idle", now)
+		wait, _, err := readState[messageRecord](ctx, service.state, "message."+waitID)
+		if err != nil || wait.Sequence == 0 || !strings.Contains(wait.Envelope.Body, teamQuote(question.Body, question.ID)) {
+			t.Fatalf("idle event did not publish its waiting notice immediately: %v", err)
+		}
 		unrelated := question
 		unrelated.ID, unrelated.To, unrelated.Body = randomID(), "team-codex", "An unrelated update."
 		call(group, "send.team-group", unrelated, "")
@@ -1607,18 +1643,20 @@ func TestOperatorMode(t *testing.T) {
 		turn(claude, "team-claude", "idle", futureOrder.Add(2*time.Microsecond))
 		tick()
 		_, body = read("team-group", true)
-		if !strings.Contains(body, "team-codex: waiting on you") || !strings.Contains(body, "team-claude: free (complete)") {
+		if !strings.Contains(body, "waiting on you  team-codex") || !strings.Contains(body, "free  team-claude") ||
+			!strings.Contains(body, teamQuote(question.Body, question.ID)) ||
+			strings.Index(body, "waiting on you") > strings.Index(body, "free  team-claude") {
 			t.Fatalf("expected waiting and free: %s", body)
 		}
 		_, body = read("team-live", true)
-		if !strings.Contains(body, "still idle: team-codex") || !strings.Contains(body, "team-claude: free (complete)") {
-			t.Fatalf("expected a compact still-idle line and a free entry: %s", body)
+		if !strings.Contains(body, "idle  team-codex") || !strings.Contains(body, "free  team-claude") {
+			t.Fatalf("expected a fresh idle line and a free entry: %s", body)
 		}
 		advance(15 * time.Minute)
 		turn(codex, "team-codex", "idle", now)
 		tick()
 		_, body = read("team-group", true)
-		if !strings.Contains(body, "team-claude: offline") || strings.Contains(body, "free (complete)") {
+		if !strings.Contains(body, "offline  team-claude") || strings.Contains(body, "free  team-claude") {
 			t.Fatalf("expected offline without repeat free: %s", body)
 		}
 		reply := unrelated
@@ -1627,9 +1665,18 @@ func TestOperatorMode(t *testing.T) {
 		advance(15 * time.Minute)
 		turn(codex, "team-codex", "idle", now)
 		tick()
+		read("team-group", false)
+		persisted, _, err := readState[messageRecord](ctx, service.state, "message."+waitID)
+		if err != nil || persisted.Sequence != wait.Sequence {
+			t.Fatalf("waiting notice was duplicated: %v", err)
+		}
+		advance(15 * time.Minute)
+		turn(codex, "team-codex", "idle", now)
+		tick()
 		_, body = read("team-group", true)
-		if strings.Contains(body, "waiting on you") || !strings.Contains(body, "still idle: team-codex") {
-			t.Fatalf("expected exact reply to clear the waiting entry: %s", body)
+		if strings.Contains(body, "waiting on you") || strings.Contains(body, "offline  team-claude") ||
+			!strings.Contains(body, "still idle: team-codex") || !strings.Contains(body, teamQuote(question.Body, question.ID)) {
+			t.Fatalf("expected a quoted hourly still-idle line only: %s", body)
 		}
 		turn(claude, "team-claude", "running", futureOrder.Add(3*time.Microsecond))
 		call(claude, "ctl.complete.team-claude", completion, "")
