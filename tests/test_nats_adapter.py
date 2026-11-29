@@ -1527,26 +1527,40 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_pull_restores_only_missing_durable_before_binding(self):
         try:
+            from nats.errors import NoRespondersError
             from nats.js.errors import NotFoundError, ServiceUnavailableError
         except ImportError:
             self.skipTest('nats-py is not installed')
-        js = SimpleNamespace(consumer_info=AsyncMock(), pull_subscribe_bind=AsyncMock())
+        js = SimpleNamespace(pull_subscribe_bind=AsyncMock())
         self.connection.jetstream = lambda: js
+        self.client.consumer_incarnation = Client.consumer_incarnation.__get__(self.client)
+        subject = '$JS.API.CONSUMER.INFO.CSL_MSG.agent-alice'
+        created = '2026-11-29T17:00:00.123456789Z'
+
+        def response(**fields):
+            return SimpleNamespace(data=encode(fields).encode())
+
+        good = response(stream_name='CSL_MSG', name='agent-alice', created=created)
+        self.connection.request.return_value = good
         with patch.object(self.client, 'request', new=AsyncMock()) as request:
             await self.client.pull()
+            self.assertEqual(self.client.consumer_created, created)
+            self.connection.request.assert_awaited_once_with(subject, b'', timeout=5)
             request.assert_not_awaited()
-            js.consumer_info.side_effect = ServiceUnavailableError
+            self.connection.request.side_effect = NoRespondersError
             with self.assertRaises(ServiceUnavailableError):
                 await self.client.pull()
-            js.consumer_info.side_effect = NotFoundError(code=404, err_code=10059, description='stream not found')
+            self.connection.request.side_effect = None
+            self.connection.request.return_value = response(
+                error={'code': 404, 'err_code': 10059, 'description': 'stream not found'})
             with self.assertRaises(NotFoundError):
                 await self.client.pull()
             request.assert_not_awaited()
             js.pull_subscribe_bind.assert_awaited_once()
 
-            js.consumer_info.side_effect = [
-                NotFoundError(code=404, err_code=10014, description='consumer not found'),
-                SimpleNamespace(created='new-consumer'),
+            self.connection.request.side_effect = [
+                response(error={'code': 404, 'err_code': 10014, 'description': 'consumer not found'}),
+                good,
             ]
 
             async def bind(**kwargs):
@@ -1557,8 +1571,37 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
 
             js.pull_subscribe_bind.side_effect = bind
             self.assertEqual(await self.client.pull(), 'bound')
-            self.assertEqual(self.client.consumer_created, 'new-consumer')
-            js.consumer_info.assert_awaited_with('CSL_MSG', 'agent-alice')
+            self.assertEqual(self.client.consumer_created, created)
+            self.connection.request.assert_awaited_with(subject, b'', timeout=5)
+
+    async def test_raw_consumer_identity_rejects_missing_creation_and_wrong_durable(self):
+        try:
+            import nats.js.errors  # noqa: F401
+        except ImportError:
+            self.skipTest('nats-py is not installed')
+        stale = {'stream_name': 'CSL_MSG', 'name': 'other',
+                 'created': '2026-11-29T17:00:00.123456789Z'}
+        missing = {'stream_name': 'CSL_MSG', 'name': 'agent-alice'}
+        for fields in (stale, missing):
+            self.connection.request.return_value = SimpleNamespace(data=encode(fields).encode())
+            with self.assertRaisesRegex(BridgeError, 'incarnation could not be verified'):
+                await Client.consumer_incarnation(self.client)
+
+    async def test_legacy_datetime_ack_intent_requires_exact_redelivery(self):
+        self.client.consumer_created = '2026-11-29T17:00:00.123456789Z'
+        legacy = '2026-11-29 17:00:00.123456+00:00'
+        fingerprint = delivery_fingerprint(json.loads(self.message.data))
+        self.ledger.delivered(self.id, fingerprint, self.turn)
+        self.ledger.mark(self.id, 'ack_intent', self.client.broker, self.message.reply, consumer=legacy)
+        await recover_acks(self.client, self.ledger, (TimeoutError,))
+        self.connection.request.assert_not_awaited()
+        self.assertEqual(self.ledger.pending(self.client.broker, legacy)[0]['ack_state'], 'ack_intent')
+
+        self.message.reply = '$JS.ACK.CSL_MSG.agent-alice.2.42.3.1235.0'
+        self.assertTrue(await receive_one(self.client, self.ledger, self.message, self.deliver))
+        self.message.ack_sync.assert_awaited_once()
+        self.deliver.assert_not_called()
+        self.assertEqual(self.rows()[0]['ack_state'], 'acked')
 
     def test_byte_limit(self):
         self.assertEqual(body_text('é' * 24576), 'é' * 24576)
