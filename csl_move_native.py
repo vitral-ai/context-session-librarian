@@ -1,5 +1,6 @@
 """Validate source process identity before stopping it after a confirmed move."""
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 import re
@@ -73,7 +74,20 @@ def codex_may_resume(args, session):
     return True
 
 
-def rollout_confirms_other_session(process, session, identity):
+def native_rollout_descriptor(fd, info, expected):
+    descriptor = os.open(fd, os.O_RDONLY | os.O_NONBLOCK)
+    with os.fdopen(descriptor, 'rb') as stream:
+        current = os.fstat(stream.fileno())
+        if (info.st_dev, info.st_ino) != (current.st_dev, current.st_ino):
+            return False
+        try:
+            record = json.loads(stream.readline(65536))
+            return record.get('type') == 'session_meta' and record['payload']['id'] == expected
+        except (ValueError, AttributeError, KeyError, TypeError):
+            return False
+
+
+def rollout_confirms_other_session(process, session, identity, codex_home):
     # Native resume retains an append descriptor. Compare the inode, and also
     # the pathname in case a writer still holds a replaced or unlinked rollout.
     other_writer = False
@@ -86,8 +100,9 @@ def rollout_confirms_other_session(process, session, identity):
         if ((info.st_dev, info.st_ino) == identity
                 or target.name.endswith(f'{session}.jsonl')):
             return False
-        if (stat.S_ISREG(info.st_mode) and
-                re.fullmatch(r'rollout-.*[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.jsonl', target.name)):
+        match = re.fullmatch(r'rollout-.*([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.jsonl', target.name)
+        if (match and stat.S_ISREG(info.st_mode) and
+                any(target.is_relative_to(codex_home / name) for name in ('sessions', 'archived_sessions'))):
             try:
                 fields = (process / 'fdinfo' / fd.name).read_text().splitlines()
                 current = fd.stat()
@@ -95,17 +110,19 @@ def rollout_confirms_other_session(process, session, identity):
                 continue
             if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
                 continue
-            for line in fields:
-                if line.startswith('flags:'):
-                    flags = int(line.split(':', 1)[1], 8)
-                    other_writer |= (flags & os.O_ACCMODE) in (os.O_WRONLY, os.O_RDWR)
-                    break
+            flags = next((int(line.split(':', 1)[1], 8) for line in fields if line.startswith('flags:')), 0)
+            if (flags & os.O_ACCMODE) in (os.O_WRONLY, os.O_RDWR):
+                try:
+                    other_writer |= native_rollout_descriptor(fd, info, match[1])
+                except FileNotFoundError:
+                    continue
     return other_writer
 
 
 def codex_source_may_be_open(session, rollout=None, *, proc=Path('/proc')):
     session = identifier(session)
     identity = None
+    codex_home = None
     if rollout:
         rollout = Path(rollout)
         if rollout.is_absolute() and rollout.name.endswith(f'{session}.jsonl'):
@@ -113,6 +130,8 @@ def codex_source_may_be_open(session, rollout=None, *, proc=Path('/proc')):
                 info = rollout.lstat()
                 if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid():
                     identity = (info.st_dev, info.st_ino)
+                    codex_home = next((parent.parent for parent in rollout.parents
+                                       if parent.name in ('sessions', 'archived_sessions')), None)
             except OSError:
                 pass  # no positive file identity, keep the conservative scan
     expected = session.encode('ascii')
@@ -125,7 +144,8 @@ def codex_source_may_be_open(session, rollout=None, *, proc=Path('/proc')):
                 if any(expected in token.lower() for token in args[1:]):
                     return True
                 if codex_may_resume(args, session):
-                    if identity is None or not rollout_confirms_other_session(process, session, identity):
+                    if (identity is None or codex_home is None or
+                            not rollout_confirms_other_session(process, session, identity, codex_home)):
                         return True
         except (FileNotFoundError, ProcessLookupError):
             continue

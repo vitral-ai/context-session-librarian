@@ -35,9 +35,11 @@ class MoveOperatorTests(unittest.TestCase):
             (process / 'comm').write_text('codex\n')
             arguments = process / 'cmdline'
             arguments.write_bytes(b'codex\0resume\0--all\0')
-            rollout = root / f'rollout-{SOURCE}.jsonl'
+            native = root / 'codex-home' / 'sessions' / '2026' / '11' / '29'
+            native.mkdir(parents=True)
+            rollout = native / f'rollout-{SOURCE}.jsonl'
             rollout.touch()
-            unrelated = root / f'rollout-{TARGET}.jsonl'
+            unrelated = native / f'rollout-{TARGET}.jsonl'
             unrelated.touch()
             self.assertTrue(codex_source_may_be_open(SOURCE, rollout, proc=process.parent))
             (process / 'fd' / '3').symlink_to(unrelated)
@@ -45,7 +47,17 @@ class MoveOperatorTests(unittest.TestCase):
             self.assertTrue(codex_source_may_be_open(SOURCE, rollout, proc=process.parent))
             (process / 'fdinfo' / '3').write_text('flags:\t0100001\n')
             self.assertTrue(codex_source_may_be_open(SOURCE, proc=process.parent))
+            self.assertTrue(codex_source_may_be_open(SOURCE, rollout, proc=process.parent))
+            metadata = json.dumps({'type': 'session_meta', 'payload': {'id': TARGET}}) + '\n'
+            unrelated.write_text(metadata)
             self.assertFalse(codex_source_may_be_open(SOURCE, rollout, proc=process.parent))
+            outside = root / unrelated.name
+            outside.write_text(metadata)
+            (process / 'fd' / '3').unlink()
+            (process / 'fd' / '3').symlink_to(outside)
+            self.assertTrue(codex_source_may_be_open(SOURCE, rollout, proc=process.parent))
+            (process / 'fd' / '3').unlink()
+            (process / 'fd' / '3').symlink_to(unrelated)
             (process / 'fd' / '4').symlink_to(rollout)
             self.assertTrue(codex_source_may_be_open(SOURCE, rollout, proc=process.parent))
             (process / 'fd' / '4').unlink()
