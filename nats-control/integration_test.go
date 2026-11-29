@@ -1444,7 +1444,7 @@ func TestOperatorMode(t *testing.T) {
 	}
 
 	t.Run("TeamStatus", func(t *testing.T) {
-		register("team-group", "orchestrator")
+		group := register("team-group", "orchestrator")
 		register("team-live", "orchestrator")
 		admin(map[string]any{"action": "settings", "name": "team-live", "delivery": "immediate"})
 		codex := register("team-codex", "worker")
@@ -1544,6 +1544,9 @@ func TestOperatorMode(t *testing.T) {
 
 		question := Envelope{V: 1, ID: randomID(), To: "team-group", Kind: "message", CreatedAt: now, Urgency: "now", Body: "Can you check this?", ClientVersion: "1.3.0+abc"}
 		call(codex, "send.team-codex", question, "")
+		unrelated := question
+		unrelated.ID, unrelated.To, unrelated.Body = randomID(), "team-codex", "An unrelated update."
+		call(group, "send.team-group", unrelated, "")
 		turn(claude, "team-claude", "running", now)
 		call(claude, "ctl.complete.team-claude", map[string]string{}, "")
 		advance(time.Second)
@@ -1566,6 +1569,16 @@ func TestOperatorMode(t *testing.T) {
 		_, body = read("team-group", true)
 		if !strings.Contains(body, "team-claude: offline") || strings.Contains(body, "free (complete)") {
 			t.Fatalf("expected offline without repeat free: %s", body)
+		}
+		reply := unrelated
+		reply.ID, reply.Kind, reply.ReplyTo = randomID(), "reply", &question.ID
+		call(group, "send.team-group", reply, "")
+		advance(15 * time.Minute)
+		turn(codex, "team-codex", "idle", now)
+		tick()
+		_, body = read("team-group", true)
+		if strings.Contains(body, "waiting on you") || !strings.Contains(body, "still idle: team-codex") {
+			t.Fatalf("expected exact reply to clear the waiting entry: %s", body)
 		}
 	})
 

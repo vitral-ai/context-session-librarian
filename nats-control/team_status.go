@@ -19,10 +19,6 @@ type teamWorker struct {
 	revision uint64
 }
 
-type teamConversation struct {
-	sent, received messageRecord
-}
-
 func later(a, b time.Time) time.Time {
 	if a.Before(b) {
 		return b
@@ -99,7 +95,8 @@ func (s *Service) teamStatus(ctx context.Context, entries []messageEntry, groups
 			}
 		}
 	}
-	conversations := make(map[[2]string]teamConversation)
+	lastSent := make(map[[2]string]messageRecord)
+	replied := make(map[[3]string]bool)
 	previous := make(map[string]messageRecord)
 	grouped := make(map[string]bool)
 	for _, group := range groups {
@@ -117,20 +114,12 @@ func (s *Service) teamStatus(ctx context.Context, entries []messageEntry, groups
 			continue
 		}
 		pair := [2]string{env.From, env.To}
-		if member[pair] {
-			c := conversations[pair]
-			if r.AcceptedAt.After(c.sent.AcceptedAt) {
-				c.sent = r
-				conversations[pair] = c
-			}
+		if member[pair] && r.AcceptedAt.After(lastSent[pair].AcceptedAt) {
+			lastSent[pair] = r
 		}
 		pair = [2]string{env.To, env.From}
-		if member[pair] {
-			c := conversations[pair]
-			if r.AcceptedAt.After(c.received.AcceptedAt) {
-				c.received = r
-				conversations[pair] = c
-			}
+		if member[pair] && env.Kind == "reply" && env.ReplyTo != nil {
+			replied[[3]string{env.To, env.From, *env.ReplyTo}] = true
 		}
 	}
 
@@ -156,7 +145,7 @@ func (s *Service) teamStatus(ctx context.Context, entries []messageEntry, groups
 		if !active {
 			continue
 		}
-		body, noteworthy := renderTeamStatus(name, team, conversations, last.TeamSlot, slot, now)
+		body, noteworthy := renderTeamStatus(name, team, lastSent, replied, last.TeamSlot, slot, now)
 		if !noteworthy && (immediate || len(groups[name]) == 0) {
 			continue
 		}
@@ -189,16 +178,15 @@ func (s *Service) teamStatus(ctx context.Context, entries []messageEntry, groups
 	return recipients, nil
 }
 
-func renderTeamStatus(coordinator string, workers []teamWorker, conversations map[[2]string]teamConversation, previous, slot, now time.Time) (string, bool) {
+func renderTeamStatus(coordinator string, workers []teamWorker, lastSent map[[2]string]messageRecord, replied map[[3]string]bool, previous, slot, now time.Time) (string, bool) {
 	sort.Slice(workers, func(i, j int) bool { return workers[i].name < workers[j].name })
 	lines := []string{"Team status"}
 	var still []string
 	noteworthy := false
 	for _, worker := range workers {
 		name, agent := worker.name, worker.agent
-		conversation := conversations[[2]string{name, coordinator}]
-		sent := conversation.sent
-		waiting := sent.Envelope.ID != "" && sent.AcceptedAt.After(conversation.received.AcceptedAt)
+		sent := lastSent[[2]string{name, coordinator}].Envelope
+		waiting := sent.ID != "" && !replied[[3]string{name, coordinator, sent.ID}]
 		eligibleIdle := agent.TurnState == "idle" && !agent.TurnRecorded.After(slot)
 		since := agent.TurnSince.UTC().Format(time.RFC3339)
 		switch {
@@ -212,10 +200,10 @@ func renderTeamStatus(coordinator string, workers []teamWorker, conversations ma
 			}
 		case eligibleIdle && agent.TurnRecorded.After(previous):
 			line := name + ": idle (new) since " + since
-			if sent.Envelope.ID != "" {
-				preview := []rune(strings.Join(strings.Fields(sent.Envelope.Body), " "))
-				line += fmt.Sprintf(" — %s (%s)", string(preview[:min(len(preview), 120)]), sent.Envelope.ID[:8])
-				if waiting && teamMessageAsks(sent.Envelope.Body) {
+			if sent.ID != "" {
+				preview := []rune(strings.Join(strings.Fields(sent.Body), " "))
+				line += fmt.Sprintf(" — %s (%s)", string(preview[:min(len(preview), 120)]), sent.ID[:8])
+				if waiting && teamMessageAsks(sent.Body) {
 					line += " (asked you)"
 				}
 			}

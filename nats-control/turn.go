@@ -20,6 +20,8 @@ func (s *Service) recordTurn(ctx context.Context, caller string, body []byte, ag
 		return nil, invalid("invalid turn state event")
 	}
 	result := sendResult{ID: event.ID, State: event.State}
+	// The adapter persists a strictly increasing event timestamp in its
+	// FIFO. Replays keep their timestamp and cannot replace a newer event.
 	if event.ID == agent.TurnID || !event.At.After(agent.TurnAt) {
 		return result, nil
 	}
@@ -29,7 +31,7 @@ func (s *Service) recordTurn(ctx context.Context, caller string, body []byte, ag
 	}
 	agent.LastSeen = now
 	agent.AdapterSeen = now
-	if event.State == "running" && (agent.TeamFreeAt.IsZero() || event.At.After(agent.TeamFreeAt)) {
+	if event.State == "running" {
 		agent.Status, agent.TaskComplete, agent.TeamFreeAt = "working", false, time.Time{}
 	} else {
 		agent.Status = "idle"
