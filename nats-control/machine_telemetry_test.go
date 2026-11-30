@@ -2,6 +2,7 @@ package control
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"reflect"
 	"testing"
@@ -72,9 +73,9 @@ func TestMachineAges(t *testing.T) {
 	}
 	check := func(s *Service, want ...MachineAge) {
 		t.Helper()
-		got, err := s.MachineAges(ctx, now)
-		if err != nil || !reflect.DeepEqual(got, want) {
-			t.Fatalf("MachineAges: got %#v, want %#v, err %v", got, want, err)
+		got, err := s.SampleMachineTelemetry(ctx, now)
+		if err != nil || !reflect.DeepEqual(got.Machines, want) {
+			t.Fatalf("machine ages: got %#v, want %#v, err %v", got, want, err)
 		}
 	}
 	check(service, MachineAge{"laptop", 0}, MachineAge{"threadripper", 0})
@@ -113,4 +114,99 @@ func TestMachineAges(t *testing.T) {
 	check(afterRollback, MachineAge{"laptop", 8}, MachineAge{"threadripper", 0})
 	elapsed = time.Minute
 	check(afterRollback, MachineAge{"laptop", 9}, MachineAge{"threadripper", 1})
+
+	// Latch state is separate from the ages so a telemetry-only rollback
+	// can continue to store receiver activity without erasing an outage.
+	afterRollback.config.EnableOutageLatch = true
+	if err := writeState(ctx, state, "agent.local", Agent{Machine: "laptop"}, 0); err != nil {
+		t.Fatal(err)
+	}
+	sample := func(s *Service, latched int, expectError bool) OutageEvent {
+		t.Helper()
+		got, err := s.SampleMachineTelemetry(ctx, now)
+		if (err != nil) != expectError || len(got.Outages) != 2 || got.Outages[0] != (MachineOutage{"laptop", latched}) {
+			t.Fatalf("unexpected outage sample: %#v, %v", got, err)
+		}
+		if expectError && len(got.Machines) != 0 {
+			t.Fatal("failed collection returned age data")
+		}
+		for _, event := range got.OutageEvents {
+			if event.Machine == "laptop" {
+				return event
+			}
+		}
+		return OutageEvent{}
+	}
+	offline := sample(afterRollback, 1, false)
+	if !messageID.MatchString(offline.ID) || offline.Generation != 1 || offline.State != "offline" {
+		t.Fatalf("unexpected first offline event: %#v", offline)
+	}
+	swapped := &Service{state: state, stream: stream, config: afterRollback.config,
+		clock: service.clock, leaseClock: service.leaseClock}
+	drain, err := swapped.drainLease(ctx, adminRequest{Machine: "laptop", Mode: "status"}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := swapped.drainLease(ctx, adminRequest{Machine: "laptop", Mode: "acquire",
+		ID: randomID(), Until: drain.Now.Add(time.Minute)}, "owner"); err != nil {
+		t.Fatal(err)
+	}
+	leasedPull := pull("local")
+	if got := sample(swapped, 1, false); got != offline {
+		t.Fatal("lease or restart changed the offline event")
+	}
+	for range leasedPull.Messages() {
+	}
+	swapped.leaseClock = func() (leaseStamp, error) { return leaseStamp{}, errors.New("fixture clock unavailable") }
+	if got := sample(swapped, 1, true); got != offline {
+		t.Fatal("failed collection changed the outage")
+	}
+	swapped.leaseClock = service.leaseClock
+	advance(time.Minute + time.Second)
+	if got := sample(swapped, 1, false); got != offline {
+		t.Fatal("lease expiry or historical activity resolved the outage")
+	}
+	freshPull := pull("local")
+	if got := sample(swapped, 0, false); got != offline {
+		t.Fatal("recovery replaced the unacknowledged offline event")
+	}
+	if err := swapped.AcknowledgeOutageEvents(ctx, []OutageEvent{offline}); err != nil {
+		t.Fatal(err)
+	}
+	recovered := sample(swapped, 0, false)
+	if !messageID.MatchString(recovered.ID) || recovered.ID == offline.ID ||
+		recovered.Generation != offline.Generation || recovered.State != "recovered" {
+		t.Fatalf("unexpected recovery event: %#v", recovered)
+	}
+	if err := swapped.AcknowledgeOutageEvents(ctx, []OutageEvent{offline}); err != nil {
+		t.Fatal(err)
+	}
+	if got := sample(swapped, 0, false); got != recovered {
+		t.Fatal("stale publish acknowledgement consumed recovery")
+	}
+	for range freshPull.Messages() {
+	}
+	if err := swapped.AcknowledgeOutageEvents(ctx, []OutageEvent{recovered}); err != nil {
+		t.Fatal(err)
+	}
+	if got := sample(swapped, 0, false); got.ID != "" {
+		t.Fatal("repeated sample emitted a second recovery event")
+	}
+	// A healthy but leased machine never opens an outage from absence.
+	drain, err = swapped.drainLease(ctx, adminRequest{Machine: "laptop", Mode: "status"}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := swapped.drainLease(ctx, adminRequest{Machine: "laptop", Mode: "acquire",
+		ID: randomID(), Until: drain.Now.Add(6 * time.Minute)}, "owner"); err != nil {
+		t.Fatal(err)
+	}
+	advance(5 * time.Minute)
+	if got := sample(swapped, 0, false); got.ID != "" {
+		t.Fatal("active lease created an offline event")
+	}
+	advance(time.Minute)
+	if got := sample(swapped, 1, false); got.ID == offline.ID || got.Generation != 2 || got.State != "offline" {
+		t.Fatalf("unleased subsequent outage did not advance its generation: %#v", got)
+	}
 }

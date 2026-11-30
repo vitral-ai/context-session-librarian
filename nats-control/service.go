@@ -36,6 +36,7 @@ type Config struct {
 
 	DisableDeliveryExpiry bool
 	TelemetryPlacement    map[string]string
+	EnableOutageLatch     bool
 }
 
 type Service struct {
