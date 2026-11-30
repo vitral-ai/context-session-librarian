@@ -46,6 +46,11 @@ func (state messageState) timestamps(acceptedAt time.Time) map[string]time.Time 
 type deliveryReceipt struct {
 	sendResult
 	Times map[string]time.Time `json:"times,omitempty"`
+	Kind  string               `json:"kind,omitempty"`
+}
+
+func (r messageRecord) receipt(state string, times map[string]time.Time) deliveryReceipt {
+	return deliveryReceipt{sendResult{r.Envelope.ID, state}, times, r.Envelope.messagePurpose()}
 }
 
 func (s *Service) recordMessageProgress(ctx context.Context, entry messageRecord, stage string, now time.Time) (deliveryReceipt, error) {
@@ -79,7 +84,7 @@ func (s *Service) recordMessageProgress(ctx context.Context, entry messageRecord
 			return deliveryReceipt{}, err
 		}
 	}
-	return deliveryReceipt{sendResult{id, state.State}, times}, nil
+	return entry.receipt(state.State, times), nil
 }
 
 func (s *Service) markReplyReceived(ctx context.Context, reply Envelope) error {
@@ -150,11 +155,11 @@ func (s *Service) noticeQueued(ctx context.Context, entries []messageEntry, now 
 			return nil
 		}
 		if !s.config.DisableDeliveryExpiry && state.Handoff == "" {
-			session, err := s.deliverySession(ctx, record, sessions)
+			expired, err := s.deliveryExpired(ctx, record, sessions, now)
 			if err != nil {
 				return err
 			}
-			if conversationExpired(record, session, now) {
+			if expired {
 				expiredAt, err := s.expireDelivery(ctx, record, state, entry.Revision(), now)
 				if err != nil {
 					return err

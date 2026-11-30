@@ -140,7 +140,7 @@ func (s *Service) teamStatus(ctx context.Context, entries []messageEntry, groups
 			continue
 		}
 		pair := [2]string{env.From, env.To}
-		if member[pair] && r.AcceptedAt.After(lastSent[pair].AcceptedAt) {
+		if env.MessageKind != "dialog" && member[pair] && r.AcceptedAt.After(lastSent[pair].AcceptedAt) {
 			lastSent[pair] = r
 		}
 		pair = [2]string{env.To, env.From}

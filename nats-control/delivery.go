@@ -217,6 +217,7 @@ func (s *Service) history(ctx context.Context, caller string, body []byte) (any,
 		ID     string     `json:"id,omitempty"`
 		Before string     `json:"before,omitempty"`
 		Since  *time.Time `json:"since,omitempty"`
+		Agreed bool       `json:"agreed,omitempty"`
 	}
 	if err := decode(body, &request); err != nil {
 		return nil, err
@@ -232,12 +233,12 @@ func (s *Service) history(ctx context.Context, caller string, body []byte) (any,
 		return nil, invalid("invalid pair or history limit")
 	}
 	if request.ID != "" {
-		if request.With != "" || request.Before != "" || request.Since != nil ||
+		if request.With != "" || request.Before != "" || request.Since != nil || request.Agreed ||
 			(!messageID.MatchString(request.ID) && !validMessagePrefix(request.ID)) {
 			return nil, invalid("provide one message ID or pair name")
 		}
 	} else if request.With == "" {
-		if request.Since == nil {
+		if request.Since == nil && !request.Agreed {
 			return nil, invalid("history requires a pair, message ID or since timestamp")
 		}
 	} else if _, err := pairKey(caller, request.With); err != nil {
@@ -281,6 +282,11 @@ func (s *Service) history(ctx context.Context, caller string, body []byte) (any,
 	} else {
 		matches = matches[max(0, len(matches)-retention):]
 	}
+	if request.Agreed {
+		matches = slices.DeleteFunc(matches, func(row historyRecord) bool {
+			return row.MessageKind != "dialog" || row.Agreed == ""
+		})
+	}
 	if request.Before != "" {
 		index := slices.IndexFunc(matches, func(entry historyRecord) bool {
 			return entry.ID == request.Before
@@ -304,6 +310,7 @@ func (s *Service) history(ctx context.Context, caller string, body []byte) (any,
 		if request.ID != "" && item.ID != request.ID {
 			continue
 		}
+		item.MessageKind = item.messagePurpose()
 		if item.State == "" {
 			current, _, err := readState[messageState](ctx, s.state, "msg."+item.ID)
 			if err != nil {
@@ -591,7 +598,7 @@ func (s *Service) markNewWork(ctx context.Context, env Envelope) error {
 		return err
 	}
 	for _, item := range items {
-		if item.Kind != "message" && item.Kind != "reply" {
+		if (item.Kind != "message" && item.Kind != "reply") || item.MessageKind == "dialog" {
 			continue
 		}
 		sender, _, err := readState[Agent](ctx, s.state, "agent."+item.From)

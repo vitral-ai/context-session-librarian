@@ -44,7 +44,7 @@ func (s *Service) setReviewer(ctx context.Context, name string, caller Agent, bo
 }
 
 func (s *Service) copyReviewSummary(ctx context.Context, env Envelope) error {
-	if env.Kind != "message" && env.Kind != "reply" {
+	if (env.Kind != "message" && env.Kind != "reply") || env.MessageKind == "dialog" {
 		return nil
 	}
 	line := strings.TrimSpace(env.Body)

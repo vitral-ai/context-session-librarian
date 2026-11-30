@@ -1366,7 +1366,7 @@ func TestOperatorMode(t *testing.T) {
 		send := func(label string) string {
 			t.Helper()
 			env := Envelope{V: 1, ID: randomID(), To: "expiry-recipient", Kind: "message", Body: label,
-				Urgency: "now", CreatedAt: time.Now().UTC(), ClientVersion: "1.3.0+abc"}
+				Urgency: "normal", CreatedAt: time.Now().UTC(), ClientVersion: "1.3.0+abc"}
 			call(a, "send.expiry-sender", env, "")
 			return env.ID
 		}
@@ -2420,6 +2420,128 @@ func TestOperatorMode(t *testing.T) {
 		check(map[string]any{"action": "pairs", "pair_action": "deny", "a": "delegated-worker-a", "b": "delegated-worker-b"}, "forbidden")
 	})
 
+	t.Run("MessagePurpose", func(t *testing.T) {
+		service.mu.Lock()
+		originalVerify := service.config.VerifyPairs
+		service.config.VerifyPairs = func(context.Context, []PairReadback) error { return nil }
+		service.mu.Unlock()
+		t.Cleanup(func() {
+			service.mu.Lock()
+			service.config.VerifyPairs = originalVerify
+			service.mu.Unlock()
+		})
+		const worker, orch = "purpose-worker", "purpose-orch"
+		a, b := register(worker, "worker"), register(orch, "orchestrator")
+		admin(map[string]any{"action": "pairs", "pair_action": "allow", "a": worker, "b": orch})
+		stamp := time.Now().UTC()
+		message := func(to, body string) Envelope {
+			stamp = stamp.Add(time.Second)
+			return Envelope{V: 1, ID: randomID(), To: to, Kind: "message", Urgency: "normal",
+				Body: body, CreatedAt: stamp, ClientVersion: "1.3.0+abc"}
+		}
+		send := func(conn *nats.Conn, caller string, msg Envelope, purpose string) messageRecord {
+			t.Helper()
+			raw := call(conn, "send."+caller, msg, "")
+			var receipt deliveryReceipt
+			if err := json.Unmarshal(raw, &receipt); err != nil || receipt.Kind != purpose || receipt.ID != msg.ID {
+				t.Fatalf("unexpected purpose receipt: %s", raw)
+			}
+			record, _, err := readState[messageRecord](ctx, service.state, "message."+msg.ID)
+			if err != nil || record.Envelope.MessageKind != purpose {
+				t.Fatalf("stored purpose: %q, %v", record.Envelope.MessageKind, err)
+			}
+			return record
+		}
+		hello := call(a, "ctl.hello."+worker, map[string]string{"client_version": "1.3.0+abc"}, "")
+		var capability struct {
+			MessageKinds bool `json:"message_kinds"`
+		}
+		if err := json.Unmarshal(hello, &capability); err != nil || !capability.MessageKinds {
+			t.Fatalf("missing capability: %s", hello)
+		}
+		dialog := message(orch, "QUESTION Can we use the new fixture?")
+		dialog.MessageKind, dialog.Agreed = "dialog", " Use the new fixture "
+		record := send(a, worker, dialog, "dialog")
+		if record.Sequence == 0 || record.Envelope.SessionID != "" || record.Envelope.Agreed != "Use the new fixture" {
+			t.Fatalf("dialog must publish directly and carry a one-line summary: %#v", record)
+		}
+		if replay := send(a, worker, dialog, "dialog"); replay.Sequence != record.Sequence {
+			t.Fatal("exact agreed replay republished the message")
+		}
+		changed := dialog
+		changed.Agreed = "Changed decision"
+		call(a, "send."+worker, changed, "invalid")
+		reply := message(worker, "Yes")
+		reply.Kind, reply.ReplyTo = "reply", &dialog.ID
+		if got := send(b, orch, reply, "dialog"); got.Sequence == 0 || got.Envelope.SessionID != "" {
+			t.Fatal("unflagged reply did not inherit dialog")
+		}
+		key, _ := pairKey(worker, orch)
+		if _, err := service.state.Get(ctx, key); !errors.Is(err, jetstream.ErrKeyNotFound) {
+			t.Fatalf("dialog opened a pair session: %v", err)
+		}
+		task := message(orch, "Run the new fixture")
+		task.Kind, task.ReplyTo, task.MessageKind = "reply", &reply.ID, "task"
+		if got := send(a, worker, task, "task"); got.Sequence != 0 || got.Envelope.SessionID == "" {
+			t.Fatal("explicit task reply did not return to grouped delivery")
+		}
+		legacy := message(orch, "Immediate follow-up")
+		legacy.Urgency = "now"
+		if got := send(a, worker, legacy, "dialog"); got.Sequence == 0 {
+			t.Fatal("legacy now did not publish as dialog")
+		}
+		legacyKey := "message." + legacy.ID
+		old, revision, err := readState[messageRecord](ctx, service.state, legacyKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		old.Envelope.MessageKind = ""
+		if _, err := service.writeExpiring(ctx, legacyKey, old, revision, messageAge); err != nil {
+			t.Fatal(err)
+		}
+		raw := call(a, "send."+worker, legacy, "")
+		var legacyReceipt deliveryReceipt
+		if err := json.Unmarshal(raw, &legacyReceipt); err != nil || legacyReceipt.Kind != "dialog" {
+			t.Fatalf("legacy accepted replay: %s", raw)
+		}
+		if got, _, err := readState[messageRecord](ctx, service.state, legacyKey); err != nil ||
+			got.Fingerprint != old.Fingerprint || got.Sequence != old.Sequence || got.Envelope.MessageKind != "" {
+			t.Fatalf("legacy replay changed the persisted record: %#v, %v", got, err)
+		}
+		bad := message(orch, "bad summary")
+		bad.Agreed = "unexpected task agreement"
+		call(a, "send."+worker, bad, "invalid")
+		bad.MessageKind, bad.Agreed = "dialog", "multiple\nlines"
+		call(a, "send."+worker, bad, "invalid")
+
+		agreement := func(conn *nats.Conn, name string, request map[string]any, want bool) {
+			t.Helper()
+			raw := call(conn, "ctl.history."+name, request, "")
+			var result struct{ Messages []historyEntry }
+			if err := json.Unmarshal(raw, &result); err != nil {
+				t.Fatal(err)
+			}
+			if !want && len(result.Messages) == 0 {
+				return
+			}
+			if !want || len(result.Messages) != 1 || result.Messages[0].ID != dialog.ID ||
+				result.Messages[0].Agreed != "Use the new fixture" {
+				t.Fatalf("unexpected agreed history: %s", raw)
+			}
+		}
+		agreement(a, worker, map[string]any{"agreed": true, "last": 1}, true)
+		agreement(b, orch, map[string]any{"agreed": true, "with": worker}, true)
+		agreement(peer, "worker-a", map[string]any{"agreed": true, "with": worker}, false)
+
+		closed := map[string]PairSession{key: {Closed: true}}
+		for _, elapsed := range []time.Duration{time.Minute, pairIdleLimit} {
+			expired, err := service.deliveryExpired(ctx, record, closed, record.AcceptedAt.Add(elapsed))
+			if err != nil || expired != (elapsed == pairIdleLimit) {
+				t.Fatalf("dialog expiry depends on its own age: %t, %v", expired, err)
+			}
+		}
+	})
+
 	t.Run("DeliveryCheck", func(t *testing.T) {
 		coordinator := register("check-orch", "orchestrator")
 		worker := register("check-worker", "worker")
@@ -2608,7 +2730,10 @@ func TestOperatorMode(t *testing.T) {
 		call(group, "ctl.expect.team-group", map[string]any{"agent": "team-claude", "clear": true}, "")
 		advance(time.Second)
 		turn(codex, "team-codex", "running", now)
-		question := Envelope{V: 1, ID: randomID(), To: "team-group", Kind: "message", CreatedAt: now, Urgency: "now", Body: "Can you check this " + strings.Repeat("é", 100) + "?", ClientVersion: "1.3.0+abc"}
+		question := Envelope{V: 1, ID: randomID(), To: "team-group", Kind: "message", CreatedAt: now, Urgency: "urgent", Reason: "blocked", Body: "Can you check this " + strings.Repeat("é", 100) + "?", ClientVersion: "1.3.0+abc"}
+		dialog := question
+		dialog.ID, dialog.Urgency, dialog.Reason = randomID(), "now", ""
+		call(codex, "send.team-codex", dialog, "")
 		call(codex, "send.team-codex", question, "")
 		waitID := stableID("team.waiting.team-group.team-codex." + question.ID)
 		if _, _, err := readState[messageRecord](ctx, service.state, "message."+waitID); !errors.Is(err, jetstream.ErrKeyNotFound) {
@@ -2616,6 +2741,10 @@ func TestOperatorMode(t *testing.T) {
 		}
 		advance(time.Second)
 		turn(codex, "team-codex", "idle", now)
+		dialogWaitID := stableID("team.waiting.team-group.team-codex." + dialog.ID)
+		if _, err := service.state.Get(ctx, "message."+dialogWaitID); !errors.Is(err, jetstream.ErrKeyNotFound) {
+			t.Fatalf("dialog created a waiting notice: %v", err)
+		}
 		wait, _, err := readState[messageRecord](ctx, service.state, "message."+waitID)
 		if err != nil || wait.Sequence == 0 || !strings.Contains(wait.Envelope.Body, teamQuote(question.Body, question.ID)) {
 			t.Fatalf("idle event did not publish its waiting notice immediately: %v", err)

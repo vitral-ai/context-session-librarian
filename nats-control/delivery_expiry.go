@@ -15,6 +15,17 @@ func pendingConversationMessage(record messageRecord) bool {
 	return (kind == "message" || kind == "reply") && record.HeldUntil.IsZero() && record.Sequence != 0
 }
 
+func (s *Service) deliveryExpired(ctx context.Context, record messageRecord, sessions map[string]PairSession, now time.Time) (bool, error) {
+	if record.Envelope.MessageKind == "dialog" {
+		return !now.Before(record.AcceptedAt.Add(pairIdleLimit)), nil
+	}
+	session, err := s.deliverySession(ctx, record, sessions)
+	if err != nil {
+		return false, err
+	}
+	return conversationExpired(record, session, now), nil
+}
+
 func (s *Service) deliverySession(ctx context.Context, record messageRecord, sessions map[string]PairSession) (PairSession, error) {
 	key, err := pairKey(record.Envelope.From, record.Envelope.To)
 	if err != nil {
@@ -179,11 +190,11 @@ func (s *Service) applyDeliveryHandoff(ctx context.Context, request deliveryStat
 		}
 		id := entry.record.Envelope.ID
 		if !s.config.DisableDeliveryExpiry {
-			session, err := s.deliverySession(ctx, entry.record, sessions)
+			due, err := s.deliveryExpired(ctx, entry.record, sessions, now)
 			if err != nil {
 				return nil, err
 			}
-			if conversationExpired(entry.record, session, now) {
+			if due {
 				entry.state.Handoff = ""
 				if _, err := s.expireDelivery(ctx, entry.record, entry.state, entry.revision, now); err != nil {
 					return nil, err

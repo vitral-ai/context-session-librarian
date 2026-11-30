@@ -39,6 +39,8 @@ type Envelope struct {
 	From          string       `json:"from"`
 	To            string       `json:"to"`
 	Kind          string       `json:"kind"`
+	MessageKind   string       `json:"message_kind,omitempty"`
+	Agreed        string       `json:"agreed,omitempty"`
 	Urgency       string       `json:"urgency"`
 	Reason        string       `json:"reason,omitempty"`
 	ReplyTo       *string      `json:"reply_to"`
@@ -175,15 +177,6 @@ func (s *Service) send(ctx context.Context, caller string, body []byte) (deliver
 			caller, envelope.To,
 		))
 	}
-	if envelope.ReplyTo != nil {
-		matches, err := s.historyRecords(ctx, caller, "", *envelope.ReplyTo)
-		if err != nil {
-			return deliveryReceipt{}, err
-		}
-		if len(matches) != 1 {
-			return deliveryReceipt{}, missing("reply target is unavailable")
-		}
-	}
 	if err := s.authorizeAttachments(ctx, envelope); err != nil {
 		return deliveryReceipt{}, err
 	}
@@ -194,6 +187,27 @@ func (s *Service) send(ctx context.Context, caller string, body []byte) (deliver
 			return deliveryReceipt{}, invalid("message ID was already used")
 		}
 	} else if errors.Is(err, jetstream.ErrKeyNotFound) {
+		var parent Envelope
+		if envelope.ReplyTo != nil {
+			matches, err := s.historyRecords(ctx, caller, "", *envelope.ReplyTo)
+			if err != nil {
+				return deliveryReceipt{}, err
+			}
+			if len(matches) != 1 {
+				return deliveryReceipt{}, missing("reply target is unavailable")
+			}
+			parent = matches[0].Envelope
+		}
+		envelope.MessageKind = envelope.resolveMessageKind(parent)
+		if envelope.Agreed != "" {
+			if envelope.MessageKind != "dialog" {
+				return deliveryReceipt{}, invalid("agreed requires dialog")
+			}
+			envelope.Agreed = strings.TrimSpace(envelope.Agreed)
+		}
+		if envelope.MessageKind == "dialog" {
+			envelope.Urgency = "now"
+		}
 		if err := s.checkArchiveID(ctx, envelope.ID); err != nil {
 			return deliveryReceipt{}, err
 		}
@@ -202,13 +216,15 @@ func (s *Service) send(ctx context.Context, caller string, body []byte) (deliver
 		if err != nil {
 			return deliveryReceipt{}, err
 		}
-		pair, _ := pairKey(caller, envelope.To)
-		session, _, err := readState[PairSession](ctx, s.state, pair)
-		if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
-			return deliveryReceipt{}, err
+		if envelope.MessageKind != "dialog" {
+			pair, _ := pairKey(caller, envelope.To)
+			session, _, err := readState[PairSession](ctx, s.state, pair)
+			if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+				return deliveryReceipt{}, err
+			}
+			session = session.mention(caller, now)
+			envelope.SessionID = stableID(pair + "." + session.OpenedAt.Format(time.RFC3339Nano))
 		}
-		session = session.mention(caller, now)
-		envelope.SessionID = stableID(pair + "." + session.OpenedAt.Format(time.RFC3339Nano))
 		if _, err := digestItemSize(envelope); err != nil {
 			return deliveryReceipt{}, err
 		}
@@ -224,7 +240,7 @@ func (s *Service) send(ctx context.Context, caller string, body []byte) (deliver
 		if !allowed {
 			record.HeldUntil = now.Add(pairHold)
 		}
-		if envelope.Urgency == "normal" && interval != 0 {
+		if envelope.MessageKind == "task" && interval != 0 {
 			record.ReadyAt = now.Truncate(interval).Add(interval)
 		}
 		revision, err = s.writeExpiring(ctx, key, record, 0, messageAge)
@@ -240,7 +256,7 @@ func (s *Service) send(ctx context.Context, caller string, body []byte) (deliver
 	if !record.HeldUntil.IsZero() {
 		state, _, err := readState[messageState](ctx, s.state, "msg."+record.Envelope.ID)
 		if err != nil || state.State == "dropped" {
-			return deliveryReceipt{sendResult{record.Envelope.ID, state.State}, state.timestamps(record.AcceptedAt)}, err
+			return record.receipt(state.State, state.timestamps(record.AcceptedAt)), err
 		}
 		if err := s.requestPairApproval(ctx, record, s.clock().UTC()); err != nil {
 			return deliveryReceipt{}, err
@@ -251,7 +267,7 @@ func (s *Service) send(ctx context.Context, caller string, body []byte) (deliver
 			return deliveryReceipt{}, err
 		}
 		if delivery.State == "dropped" {
-			return deliveryReceipt{sendResult{record.Envelope.ID, "dropped"}, delivery.timestamps(record.AcceptedAt)}, nil
+			return record.receipt("dropped", delivery.timestamps(record.AcceptedAt)), nil
 		}
 		if err := s.mentionPair(ctx, record); err != nil {
 			return deliveryReceipt{}, err
@@ -264,11 +280,14 @@ func (s *Service) send(ctx context.Context, caller string, body []byte) (deliver
 	}
 	now := s.clock().UTC()
 	agent.ClientVersion, agent.LastSeen = envelope.ClientVersion, now
-	agent.TeamLastSent = later(agent.TeamLastSent, record.AcceptedAt)
+	if record.Envelope.MessageKind != "dialog" {
+		agent.TeamLastSent = later(agent.TeamLastSent, record.AcceptedAt)
+	}
 	if err := writeState(ctx, s.state, "agent."+caller, agent, rev); err != nil {
 		return deliveryReceipt{}, err
 	}
-	if allowed && record.HeldUntil.IsZero() && agent.Role == "worker" && recipient.Role == "orchestrator" &&
+	if record.Envelope.MessageKind != "dialog" && allowed && record.HeldUntil.IsZero() &&
+		agent.Role == "worker" && recipient.Role == "orchestrator" &&
 		slices.Contains(agent.Coordinators, envelope.To) {
 		s.trackTeamMessage(ctx, caller, envelope.To, agent, record, now)
 	}
@@ -281,7 +300,33 @@ func (s *Service) send(ctx context.Context, caller string, body []byte) (deliver
 	if err == nil && !record.HeldUntil.IsZero() && delivery.State != "dropped" {
 		delivery.State = "pending_pair"
 	}
-	return deliveryReceipt{sendResult{record.Envelope.ID, delivery.State}, delivery.timestamps(record.AcceptedAt)}, err
+	return record.receipt(delivery.State, delivery.timestamps(record.AcceptedAt)), err
+}
+
+func (e Envelope) messagePurpose() string {
+	if e.Kind != "message" && e.Kind != "reply" {
+		return ""
+	}
+	if e.MessageKind != "" {
+		return e.MessageKind
+	}
+	switch e.Urgency {
+	case "urgent":
+		return "urgent"
+	case "now":
+		return "dialog"
+	}
+	return "task"
+}
+
+func (e Envelope) resolveMessageKind(parent Envelope) string {
+	if e.MessageKind != "" {
+		return e.MessageKind
+	}
+	if e.Urgency == "normal" && parent.messagePurpose() == "dialog" {
+		return "dialog"
+	}
+	return e.messagePurpose()
 }
 
 func validateSend(caller string, envelope Envelope) error {
@@ -314,7 +359,28 @@ func validateSend(caller string, envelope Envelope) error {
 			return invalid("urgent messages require an approved reason")
 		}
 	default:
-		return invalid("urgency must be normal or urgent")
+		return invalid("urgency must be normal, now or urgent")
+	}
+	switch envelope.MessageKind {
+	case "":
+	case "task":
+		if envelope.Urgency != "normal" {
+			return invalid("task requires normal urgency")
+		}
+	case "urgent":
+		if envelope.Urgency != "urgent" {
+			return invalid("urgent kind requires urgent urgency")
+		}
+	case "dialog":
+		if envelope.Urgency == "urgent" {
+			return invalid("dialog cannot be urgent")
+		}
+	default:
+		return invalid("invalid message kind")
+	}
+	if envelope.Agreed != "" && (len(envelope.Agreed) > 512 || strings.TrimSpace(envelope.Agreed) == "" ||
+		strings.ContainsAny(envelope.Agreed, "\r\n\u0085\u2028\u2029")) {
+		return invalid("agreed must be one nonempty line of at most 512 bytes")
 	}
 	for _, attachment := range envelope.Attachments {
 		if !fileID.MatchString(attachment.ID) || attachment.Name == "" || len(attachment.Name) > 255 || attachment.Size < 0 {
@@ -363,7 +429,7 @@ func (s *Service) admitUrgent(ctx context.Context, envelope *Envelope, now time.
 		return err
 	}
 	if len(uses) >= policy.UrgentCap {
-		envelope.Urgency, envelope.Reason = "normal", ""
+		envelope.MessageKind, envelope.Urgency, envelope.Reason = "task", "normal", ""
 		s.config.Logger.Warn("urgent message downgraded", "tenant", s.config.Tenant,
 			"agent", envelope.From, "message_id", envelope.ID)
 		s.notice(ctx, "Urgent cap reached", envelope.From, envelope.To)
@@ -409,6 +475,9 @@ func (s *Service) ensureMessageState(ctx context.Context, record messageRecord) 
 
 func (s *Service) mentionPair(ctx context.Context, record messageRecord) error {
 	env := record.Envelope
+	if env.MessageKind == "dialog" {
+		return nil
+	}
 	key, err := pairKey(env.From, env.To)
 	if err != nil {
 		return err
@@ -438,7 +507,8 @@ func (s *Service) publish(ctx context.Context, envelope Envelope) (uint64, error
 }
 
 func (s *Service) publishRecord(ctx context.Context, record messageRecord, revision uint64) error {
-	if (record.Envelope.Kind == "digest" || record.Envelope.Kind == "system" || !record.HeldUntil.IsZero() || record.TeamWait ||
+	if (record.Envelope.Kind == "digest" || record.Envelope.Kind == "system" || record.Envelope.MessageKind == "dialog" ||
+		!record.HeldUntil.IsZero() || record.TeamWait ||
 		!record.TeamSlot.IsZero() || record.OnboardKey != "" || record.CheckCaller != "") && record.PublishFrom == 0 {
 		info, err := s.stream.Info(ctx)
 		if err != nil {
