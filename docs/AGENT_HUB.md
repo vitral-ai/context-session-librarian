@@ -336,6 +336,23 @@ contains a heartbeat and an empty machine list. Treat omitted ages as missing
 data and require actual receiver activity for owner recovery. The publisher is
 disabled by default and does not send CSL messages.
 
+`--machine-outage-latch` enables the matching helper's outage fields. The
+optional `outages` array contains `{"machine":"laptop","latched":1}` readings
+for the `MachineOutageLatched` gauge. Five minutes without receiver activity
+opens an outage when the machine is unleased. An active lease prevents both
+transitions. Failed age collection preserves the last durable latch when KV is
+readable. Only a fresh receiver pull on an unleased machine clears an outage.
+
+The optional `outage_events` array carries at most one pending event per
+machine. Each event has an `id` UUID, `machine`, positive `generation`,
+`state` (`offline` or `recovered`), and UTC RFC3339 `occurred_at`.
+Both transitions of an outage share a generation. Control persists them in
+order and retries the same ID until the helper reports successful ingestion.
+The helper must fail if the event sink is unavailable or unconfigured when
+events are present. Consumers deduplicate event rows by ID. The owner alert
+uses the latch gauge. Azure may coalesce metric changes between evaluations
+or retry notifications, so verify the rule transitions and owner receipts.
+
 ## Published NATS hierarchy
 
 The owner maintains the dated delegation policy with

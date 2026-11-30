@@ -58,6 +58,7 @@ func run() (string, error) {
 	disableDeliveryExpiry := flag.Bool("disable-delivery-expiry", false, "keep handoff RPCs active while deferring published-message expiry")
 	telemetryHelper := flag.String("machine-telemetry-helper", "", "absolute path to the node-local machine metrics publisher")
 	telemetryPlacement := flag.String("machine-telemetry-placement", "", "comma-separated verified agent=machine overrides")
+	outageLatch := flag.Bool("machine-outage-latch", false, "publish persisted outage state and transitions with the matched telemetry helper")
 	flag.Parse()
 	placement, err := parseTelemetryPlacement(*telemetryPlacement)
 	if err != nil {
@@ -68,6 +69,9 @@ func run() (string, error) {
 	}
 	if len(placement) > 0 && *telemetryHelper == "" {
 		return *tenant, errors.New("machine telemetry placement requires its publisher")
+	}
+	if *outageLatch && *telemetryHelper == "" {
+		return *tenant, errors.New("machine outage latch requires its publisher")
 	}
 	if *broker == "" || *creds == "" || *signerFile == "" {
 		return *tenant, errors.New("nats, credentials and signer-file are required")
@@ -104,6 +108,7 @@ func run() (string, error) {
 	config := control.Config{Tenant: *tenant, Account: *account, Signer: signer, Upgrade: *upgrade, EraseTenant: *erase, OwnerDelegate: *ownerDelegate}
 	config.DisableDeliveryExpiry = *disableDeliveryExpiry
 	config.TelemetryPlacement = placement
+	config.EnableOutageLatch = *outageLatch
 	if *provisionCreds != "" {
 		if err := verifyCredentialAccount(*provisionCreds, *account); err != nil {
 			return *tenant, err
@@ -228,7 +233,8 @@ func run() (string, error) {
 	}
 	runMinute := func() {
 		if *telemetryHelper != "" {
-			if err := publishMachineTelemetry(ctx, *telemetryHelper, service.MachineAges); err != nil && ctx.Err() == nil {
+			if err := publishMachineTelemetry(ctx, *telemetryHelper, service.SampleMachineTelemetry,
+				service.AcknowledgeOutageEvents); err != nil && ctx.Err() == nil {
 				slog.Error("control machine telemetry failed", "tenant", *tenant, "error", err)
 			}
 		}

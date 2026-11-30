@@ -29,12 +29,45 @@ type receiverActivity struct {
 	last    time.Time
 }
 
-// MachineAges measures receiver activity, independent of ordinary sender
-// traffic and the worker status synthesized for coordinator digests.
-func (s *Service) MachineAges(ctx context.Context, now time.Time) ([]MachineAge, error) {
+type MachineTelemetry struct {
+	Machines     []MachineAge    `json:"machines"`
+	Outages      []MachineOutage `json:"outages,omitempty"`
+	OutageEvents []OutageEvent   `json:"outage_events,omitempty"`
+}
+
+func (s *Service) SampleMachineTelemetry(ctx context.Context, now time.Time) (MachineTelemetry, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	var state outageState
+	var revision uint64
+	var latchErr error
+	if s.config.EnableOutageLatch {
+		state, revision, latchErr = s.readOutages(ctx)
+	}
+	ages, pulls, ageErr := s.machineAges(ctx, now)
+	sample := MachineTelemetry{Machines: ages}
+	if !s.config.EnableOutageLatch || latchErr != nil {
+		return sample, errors.Join(ageErr, latchErr)
+	}
+	if ageErr == nil && state.observe(ages, pulls, now) {
+		if err := writeState(ctx, s.state, machineOutagesKey, state, revision); err != nil {
+			// Read back after an ambiguous write. Never publish an assumed
+			// transition or a stale healthy state after a committed write.
+			persisted, _, readErr := s.readOutages(ctx)
+			if readErr == nil {
+				sample.Outages, sample.OutageEvents = persisted.projection()
+			}
+			return sample, errors.Join(err, readErr)
+		}
+	}
+	sample.Outages, sample.OutageEvents = state.projection()
+	return sample, ageErr
+}
+
+// Receiver activity is independent of ordinary sender traffic and the worker
+// status synthesized for coordinator digests.
+func (s *Service) machineAges(ctx context.Context, now time.Time) ([]MachineAge, map[string]bool, error) {
 	active := make(map[string]string)
 	err := s.visitSnapshot(ctx, "agent.*", func(entry jetstream.KeyValueEntry) error {
 		var agent Agent
@@ -56,7 +89,7 @@ func (s *Service) MachineAges(ctx context.Context, now time.Time) ([]MachineAge,
 		return err
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	current := make(map[string]receiverActivity)
@@ -78,34 +111,34 @@ func (s *Service) MachineAges(ctx context.Context, now time.Time) ([]MachineAge,
 		current[machine] = observation
 	}
 	if err := consumers.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	drains, drainRevision, err := s.readDrains(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var drainAt time.Time
 	if len(drains.Machines) != 0 {
 		observation, err := s.observeLease(ctx, &drains, &drainRevision)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		drainAt = observation.at
 	}
 	state, revision, err := readState[machineSeenState](ctx, s.state, machineSeenKey)
 	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
-		return nil, err
+		return nil, nil, err
 	}
 	if state.Seen == nil {
 		state.Seen = make(map[string]time.Time)
 	}
 	stamp, err := s.leaseStamp()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// Advance through wall corrections on the same boot. Across boots, keep
 	// the durable floor and start counting elapsed time from the new sample.
@@ -114,6 +147,7 @@ func (s *Service) MachineAges(ctx context.Context, now time.Time) ([]MachineAge,
 		at = state.ObservedAt.Add(stamp.Elapsed - state.Clock.Elapsed)
 	}
 	ages := make([]MachineAge, 0, 2)
+	pulls := make(map[string]bool)
 	for _, machine := range []string{"laptop", "threadripper"} {
 		next := state.Seen[machine]
 		activity := current[machine]
@@ -131,11 +165,12 @@ func (s *Service) MachineAges(ctx context.Context, now time.Time) ([]MachineAge,
 		state.Seen[machine] = next
 		if !drains.Machines[machine].active(drainAt) {
 			ages = append(ages, MachineAge{machine, at.Sub(next).Minutes()})
+			pulls[machine] = activity.waiting
 		}
 	}
 	state.ObservedAt, state.WallAt, state.Clock = at, later(state.WallAt, now), stamp
 	if err := writeState(ctx, s.state, machineSeenKey, state, revision); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return ages, nil
+	return ages, pulls, nil
 }

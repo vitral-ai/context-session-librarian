@@ -32,29 +32,36 @@ func parseTelemetryPlacement(raw string) (map[string]string, error) {
 }
 
 type machineTelemetry struct {
-	ObservedAt time.Time            `json:"observed_at"`
-	Machines   []control.MachineAge `json:"machines"`
-	Heartbeat  int                  `json:"heartbeat"`
+	ObservedAt time.Time `json:"observed_at"`
+	control.MachineTelemetry
+	Heartbeat int `json:"heartbeat"`
 }
 
 func publishMachineTelemetry(ctx context.Context, helper string,
-	collect func(context.Context, time.Time) ([]control.MachineAge, error)) error {
+	collect func(context.Context, time.Time) (control.MachineTelemetry, error),
+	acknowledge func(context.Context, []control.OutageEvent) error) error {
 	at := time.Now().UTC()
 	readCtx, cancelRead := context.WithTimeout(ctx, 5*time.Second)
-	ages, readErr := collect(readCtx, at)
+	sample, readErr := collect(readCtx, at)
 	cancelRead()
-	// A collector failure must not turn into either a healthy age or a
-	// missing publisher heartbeat. Always emit a sample batch.
-	if readErr != nil || ages == nil {
-		ages = []control.MachineAge{}
+	// Age collection failures omit ages; keep any independently read
+	// durable state and the publisher heartbeat.
+	if sample.Machines == nil {
+		sample.Machines = []control.MachineAge{}
 	}
-	body, err := json.Marshal(machineTelemetry{at, ages, 1})
+	body, err := json.Marshal(machineTelemetry{at, sample, 1})
 	if err != nil {
 		return errors.Join(readErr, err)
 	}
 	sendCtx, cancelSend := context.WithTimeout(ctx, 8*time.Second)
-	defer cancelSend()
 	command := exec.CommandContext(sendCtx, helper)
 	command.Stdin = bytes.NewReader(body)
-	return errors.Join(readErr, command.Run())
+	sendErr := command.Run()
+	cancelSend()
+	if sendErr != nil || len(sample.OutageEvents) == 0 {
+		return errors.Join(readErr, sendErr)
+	}
+	ackCtx, cancelAck := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelAck()
+	return errors.Join(readErr, acknowledge(ackCtx, sample.OutageEvents))
 }
