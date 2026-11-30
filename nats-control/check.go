@@ -148,7 +148,7 @@ func (s *Service) readCheckReceipt(ctx context.Context, record messageRecord) (c
 	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
 		return checkReceipt{}, err
 	}
-	result := checkReceipt{deliveryReceipt{sendResult{id, state.State}, state.timestamps(record.AcceptedAt)}, step}
+	result := checkReceipt{record.receipt(state.State, state.timestamps(record.AcceptedAt)), step}
 	if step != "" {
 		result.State = "failed"
 	}
