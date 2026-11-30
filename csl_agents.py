@@ -461,7 +461,7 @@ def _execute(args):
         return send_command(args)
     if getattr(args, 'urgent', False) or getattr(args, 'now', False) or getattr(args, 'reason', None):
         raise BridgeError('Urgency options require --nats-config')
-    if getattr(args, 'task', False) or getattr(args, 'agreed', None) is not None:
+    if args.hub_action == 'send' and (args.task or args.agreed is not None):
         raise BridgeError('Message purpose options require --nats-config')
     if getattr(args, 'attach', []):
         raise BridgeError('Attachments require --nats-config')
