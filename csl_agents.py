@@ -429,8 +429,11 @@ def _execute(args):
     if nats_tool or (dual_tool and args.nats_config):
         from csl_nats_tools import command
         return command(args)
-    if args.hub_action == 'history' and args.since is not None:
-        raise BridgeError('--since requires NATS history')
+    if args.hub_action == 'history':
+        if getattr(args, 'agreed', False):
+            raise BridgeError('--agreed requires NATS history')
+        if args.since is not None:
+            raise BridgeError('--since requires NATS history')
     if args.hub_action == 'send':
         if args.id and not args.source and (args.nats_config is not None or hub_config is not None):
             raise BridgeError('Use --id with the original --from sender from the printed retry_from option')
@@ -458,6 +461,8 @@ def _execute(args):
         return send_command(args)
     if getattr(args, 'urgent', False) or getattr(args, 'now', False) or getattr(args, 'reason', None):
         raise BridgeError('Urgency options require --nats-config')
+    if args.hub_action == 'send' and (args.task or args.agreed is not None):
+        raise BridgeError('Message purpose options require --nats-config')
     if getattr(args, 'attach', []):
         raise BridgeError('Attachments require --nats-config')
     settings = config(hub_config)
@@ -601,9 +606,12 @@ def add_commands(subparsers, _):
         route.add_argument('--hub-config', type=Path)
         route.add_argument('--nats-config', type=Path)
         send.add_argument('--attach', action='append', default=[], metavar='FILE_ID')
-        urgency = send.add_mutually_exclusive_group()
-        urgency.add_argument('--urgent', action='store_true')
-        urgency.add_argument('--now', action='store_true', help='Deliver immediately without claiming urgency.')
+        purpose = send.add_mutually_exclusive_group()
+        purpose.add_argument('--urgent', action='store_true', help='Deliver immediately with an urgent reason.')
+        purpose.add_argument('--dialog', '--now', dest='now', action='store_true',
+                             help='Deliver a dialog message immediately in either direction.')
+        purpose.add_argument('--task', action='store_true', help='Send as task work, including when replying to dialog.')
+        send.add_argument('--agreed', metavar='SUMMARY', help='Record a one-line decision on a dialog message.')
         send.add_argument('--reason', choices=('blocked', 'needs_approval', 'security', 'operation_failed'))
         send.add_argument('--again', action='store_true', help='Send a fresh message even if the body was sent in the last minute.')
         if action == 'reply':
@@ -615,6 +623,7 @@ def add_commands(subparsers, _):
     selection = history.add_mutually_exclusive_group()
     selection.add_argument('--with', dest='partner')
     selection.add_argument('--id', dest='message_id')
+    history.add_argument('--agreed', action='store_true', help='List decisions recorded in your dialog history.')
     add_options(history)
     history.add_argument('--hub-config', dest='hub_config', type=Path, default=argparse.SUPPRESS)
     history.add_argument('--last', type=int)

@@ -45,6 +45,25 @@ class NatsToolsTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(BridgeError, '--id selects one message'):
             await history(SimpleNamespace(request=request), message_id=cursor, since='30m')
 
+    async def test_agreed_history_pages_with_optional_filters_and_requires_support(self):
+        newer = {'id': str(uuid.uuid4()), 'agreed': 'Second decision'}
+        older = {'id': str(uuid.uuid4()), 'agreed': 'First decision'}
+        request = AsyncMock(side_effect=[
+            {'messages': [newer], 'retention': 200, 'next_before': newer['id']},
+            {'messages': [older], 'retention': 200},
+        ])
+        client = SimpleNamespace(request=request, message_kinds=True)
+        result = await history(client, agreed=True)
+        self.assertEqual(result['messages'], [older, newer])
+        self.assertEqual(request.await_args_list[0].args, ('ctl.history', {'agreed': True}))
+        request.assert_awaited_with('ctl.history', {'agreed': True, 'last': 200, 'before': newer['id']})
+        with self.assertRaisesRegex(BridgeError, '--id selects one message'):
+            await history(client, message_id=newer['id'], agreed=True)
+        client.message_kinds = False
+        with self.assertRaisesRegex(BridgeError, 'requires NATS control'):
+            await history(client, agreed=True)
+        self.assertEqual(request.await_count, 2)
+
     async def test_since_only_pages_across_all_pairs(self):
         newer, older = str(uuid.uuid4()), str(uuid.uuid4())
         since = '2026-11-27T11:30:00Z'

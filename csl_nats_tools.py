@@ -161,12 +161,17 @@ def since_timestamp(value):
         raise BridgeError('History duration is out of range') from None
 
 
-async def history(client, *, partner=None, message_id=None, last=None, since=None):
-    if (message_id and (partner or since is not None)) or not (partner or message_id or since is not None):
-        raise BridgeError('History requires --with, --id or --since; --id selects one message')
+async def history(client, *, partner=None, message_id=None, last=None, since=None, agreed=False):
+    if (message_id and (partner or since is not None or agreed)) or not (
+            partner or message_id or since is not None or agreed):
+        raise BridgeError('History requires --with, --id, --since or --agreed; --id selects one message')
     if last is not None and (type(last) is not int or not 1 <= last <= 10000):
         raise BridgeError('Invalid history limit')
     request = {}
+    if agreed:
+        if not getattr(client, 'message_kinds', False):
+            raise BridgeError('--agreed requires NATS control with message kinds enabled')
+        request['agreed'] = True
     if partner:
         request['with'] = agent_name(partner, registration=True)
     if message_id:
@@ -180,7 +185,7 @@ async def history(client, *, partner=None, message_id=None, last=None, since=Non
         return page
     messages = page['messages']
     retention = page['retention']
-    remaining = None if last is None and since is not None and not partner else (
+    remaining = None if last is None and (agreed or (since is not None and not partner)) else (
         (last if last is not None else min(5, retention)) - len(messages))
     seen = set()
     while (remaining is None or remaining > 0) and page.get('next_before'):
@@ -280,7 +285,7 @@ def command(args):
             return await client.request('ctl.move', move)
         if args.hub_action == 'history':
             return await history(client, partner=args.partner, message_id=args.message_id, last=args.last,
-                                 since=args.since)
+                                 since=args.since, agreed=getattr(args, 'agreed', False))
         if args.hub_action in ('allow', 'deny'):
             return await client.request('ctl.pairs', {'action': args.hub_action,
                                         'a': agent_name(args.pair_a, registration=True),

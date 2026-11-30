@@ -516,6 +516,7 @@ class Client:
                 # Hello runs through the same control queue as other requests.
                 hello = await client.request('ctl.hello', {'client_version': build_version()})
                 client.ordered_complete = isinstance(hello, dict) and hello.get('ordered_complete') is True
+                client.message_kinds = isinstance(hello, dict) and hello.get('message_kinds') is True
                 return client
             except (Error, OSError):
                 if client:
@@ -1617,6 +1618,19 @@ async def print_unread(client, target):
             LOG.debug('NATS unread hint could not be written (%s)', type(error).__name__)
 
 
+def agreed_summary(value):
+    summary = value.strip()
+    try:
+        valid = summary.splitlines() == [summary] and len(summary.encode('utf-8')) <= 512
+    except UnicodeError:
+        valid = False
+    if not valid or '\0' in summary:
+        raise BridgeError('--agreed requires one nonempty line of at most 512 UTF-8 bytes')
+    if contains_findings(summary):
+        raise BridgeError('Possible secrets detected; redact the agreement before sending')
+    return summary
+
+
 def send_command(args):
     settings = config(args.nats_config)
     source = agent_name(args.source or os.environ.get('CSL_AGENT'), registration=True)
@@ -1646,6 +1660,12 @@ def send_command(args):
     if urgent != bool(reason):
         raise BridgeError('Use --urgent and --reason together')
     now = getattr(args, 'now', False)
+    task = getattr(args, 'task', False)
+    agreed = getattr(args, 'agreed', None)
+    if agreed is not None:
+        if task or urgent or not (now or reply_to):
+            raise BridgeError('--agreed requires a dialog message or reply')
+        agreed = agreed_summary(agreed)
     again = getattr(args, 'again', False)
     if again and args.id:
         raise BridgeError('Use either --again or --id')
@@ -1657,6 +1677,13 @@ def send_command(args):
                 'client_version': build_version(), 'attachments': [], 'items': []}
     if reason:
         envelope['reason'] = reason
+    # Legacy urgency "now" is the wire spelling of explicit dialog. Keep it
+    # byte-compatible with saved sends. Unflagged replies inherit on control.
+    if task:
+        envelope['message_kind'] = 'task'
+    if agreed is not None:
+        envelope['agreed'] = agreed
+    needs_message_kinds = task or agreed is not None
     from csl_nats_tools import attachment, file_id
     file_ids = list(dict.fromkeys(file_id(value) for value in getattr(args, 'attach', [])))
     thread = settings['agents'][source]['session']
@@ -1674,6 +1701,8 @@ def send_command(args):
     async def send(remembered):
         client = await Client.connect_active(settings, source)
         try:
+            if needs_message_kinds and not getattr(client, 'message_kinds', False):
+                raise BridgeError('Explicit task and agreement options require NATS control with message kinds enabled')
             for value in file_ids:
                 metadata = await client.request('ctl.fetch', {'id': value, 'offset': 0})
                 info = attachment({key: metadata.get(key) for key in ('id', 'name', 'size')})
@@ -1689,7 +1718,7 @@ def send_command(args):
 
     try:
         # Persist and print a retry ID only once the send can be retried.
-        remembered = None if file_ids else save()
+        remembered = None if file_ids or needs_message_kinds else save()
         result = run_cli(send(remembered))
     except BridgeError:
         raise
