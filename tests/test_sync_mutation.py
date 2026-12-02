@@ -131,6 +131,45 @@ class MutationTests(unittest.TestCase):
                 self.assertFalse(broker.serve(self.state, fd))
                 self.assertEqual(child.call_count, 1)
 
+    def test_cleanup_serializes_successor_publication_after_read(self):
+        directory = self.state.root/'writer-mutation'
+        old, successor = str(uuid.uuid4()), str(uuid.uuid4())
+        private_json(directory/'request.json', {'invocation':old})
+        read = broker.read_private_json
+        def interleave(path):
+            value = read(path)
+            # Exact reported boundary: successor cannot publish between the
+            # old cleanup's read and unlink, even after client.lock was freed.
+            with self.assertRaises(SyncError) as busy:
+                with exclusive(directory, 'queue.lock'):
+                    private_json(directory/'request.json', {'invocation':successor})
+            self.assertEqual(busy.exception.code, 'collector_busy')
+            return value
+        with patch.object(broker, 'read_private_json', side_effect=interleave):
+            broker.cleanup_request(directory, old)
+        with exclusive(directory, 'queue.lock'):
+            private_json(directory/'request.json', {'invocation':successor})
+        broker.cleanup_request(directory, old)
+        self.assertEqual(read(directory/'request.json')['invocation'], successor)
+
+    def test_claim_does_not_unlink_successor_published_before_claim_read(self):
+        directory = self.state.root/'writer-mutation'
+        with exclusive(self.state.root) as fd, watch_owner(self.state):
+            old = self.envelope(request()); successor = self.envelope(request())
+            private_json(directory/'request.json', old)
+            read = broker.read_private_json
+            def interleave(path):
+                value = read(path)
+                if path.name.startswith('claimed-'):
+                    with exclusive(directory, 'queue.lock'):
+                        private_json(directory/'request.json', successor)
+                return value
+            with patch.object(broker, 'read_private_json', side_effect=interleave), \
+                    patch.object(broker, 'run_worker', return_value={'error':'fixture','retryable':False}) as run:
+                self.assertTrue(broker.serve(self.state, fd))
+            self.assertEqual(run.call_args.args[2], old)
+            self.assertEqual(read(directory/'request.json'), successor)
+
     def test_optional_watch_tuple_only_from_same_verified_owner(self):
         from csl_sync import status_snapshot
         with exclusive(self.state.root), watch_owner(self.state):
@@ -158,7 +197,7 @@ class MutationTests(unittest.TestCase):
 
     @unittest.skipIf(os.name == 'nt', 'POSIX executable mode and symlink case')
     def test_installed_host_binding_rejects_redirect_and_untrusted_writes(self):
-        home = Path(self.temp.name)/'host'; home.mkdir(mode=0o700)
+        home = Path(self.temp.name).resolve()/'host'; home.mkdir(mode=0o700)
         binary = home/'vitral-host'; binary.write_text('#!/bin/sh\nexit 0\n'); binary.chmod(0o700)
         value = dict(schema_version=1,host_home=str(home),host_binary=str(binary))
         private_json(self.state.root/'standalone-host.json', value)

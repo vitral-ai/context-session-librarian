@@ -80,7 +80,8 @@ def submit(state, request):
                             deadline=time.monotonic() + QUEUE_SECONDS, request=request)
             encoded(envelope)
             if not owner_matches(state, expected): raise SyncError('writer_watch_changed')
-            private_json(directory / 'request.json', envelope)
+            with exclusive(directory, 'queue.lock'):
+                private_json(directory / 'request.json', envelope)
             # The worker has its own bounded deadline; a caller timeout is never
             # permission to manufacture another operation UUID.
             deadline = time.monotonic() + QUEUE_SECONDS + WORKER_SECONDS + 10
@@ -106,14 +107,20 @@ def submit(state, request):
             raise SyncError('writer_request_busy', retryable=True) from None
         raise
     finally:
-        # Never remove a successor client's request. An already dispatched
-        # worker is reaped by the supervisor before any pass may start.
+        # Cleanup shares the publication/claim lock: an invocation comparison
+        # and unlink can never straddle a successor's publication.
         try:
-            current = read_private_json(directory / 'request.json')
-            if current and current.get('invocation') == locals().get('invocation'):
-                (directory / 'request.json').unlink(missing_ok=True)
+            cleanup_request(directory, locals().get('invocation'))
         except (OSError, SyncError):
             pass
+
+
+def cleanup_request(directory, invocation):
+    with exclusive(directory, 'queue.lock'):
+        current = read_private_json(directory / 'request.json')
+        if invocation and current and current.get('invocation') == invocation:
+            (directory / 'request.json').unlink(missing_ok=True)
+
 
 
 def run_worker(state, fd, envelope):
@@ -156,17 +163,21 @@ def run_worker(state, fd, envelope):
 def serve(state, fd):
     """Called only between passes while the supervisor owns collector.lock."""
     directory = state.root / 'writer-mutation'
+    # Atomically detach the queue slot under the same short lock used by
+    # publishers and cleanup. Only this unique claimed path is read/unlinked.
+    claimed = directory / ('claimed-' + str(uuid.uuid4()) + '.json')
     try:
-        value = read_private_json(directory / 'request.json')
+        with exclusive(directory, 'queue.lock'):
+            try:
+                (directory / 'request.json').rename(claimed)
+            except FileNotFoundError:
+                return False
+        try:
+            value = read_private_json(claimed)
+        finally:
+            claimed.unlink(missing_ok=True)
+        if value is None or not valid_envelope(state, value): return False
     except (SyncError, OSError, ValueError):
-        return False
-    if value is None: return False
-    if not valid_envelope(state, value):
-        return False
-    # Remove before dispatch: one ephemeral invocation can never execute twice.
-    try:
-        (directory / 'request.json').unlink()
-    except OSError:
         return False
     try:
         result = run_worker(state, fd, value)
