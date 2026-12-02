@@ -92,13 +92,15 @@ class WatchTests(unittest.TestCase):
         delays = []
         def pause(value):
             delays.append(value)
-            if len(delays)==8: raise KeyboardInterrupt()
+            if sum(delays)==183: raise KeyboardInterrupt()
         out,err=io.StringIO(),io.StringIO()
         with patch('csl_sync_watch.run_pass',return_value=(-11,'','private transcript must not be echoed',123)), \
              patch('csl_sync_watch.time.sleep',side_effect=pause),redirect_stdout(out),redirect_stderr(err), \
              self.assertRaises(KeyboardInterrupt):
             watch(self.args,self.state,self.hints)
-        self.assertEqual(delays,[1,2,4,8,16,32,60,60])
+        self.assertEqual(delays,[1]*183)
+        self.assertEqual([json.loads(v)['retry_in_seconds'] for v in err.getvalue().splitlines()],
+                         [1,2,4,8,16,32,60,60])
         self.assertNotIn('private transcript',out.getvalue()+err.getvalue())
 
     def test_revoked_credentials_stop_without_replaying_old_token_forever(self):

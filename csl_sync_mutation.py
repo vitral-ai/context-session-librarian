@@ -1,0 +1,208 @@
+"""Private, single-client rendezvous with the continuously locked watch supervisor.
+
+The queue is not an operation journal. An unknown worker outcome is recovered
+only through the operation's durable intent and exact Registry readback.
+"""
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+from csl_sync_state import SyncError, exclusive, private_json, read_private_json
+
+QUEUE_SECONDS = 60
+WORKER_SECONDS = 120
+MAX_WIRE = 16 * 1024
+
+
+def encoded(value):
+    try:
+        raw = json.dumps(value, separators=(',', ':'), allow_nan=False).encode('utf-8')
+        if len(raw) > MAX_WIRE: raise ValueError()
+        return raw
+    except (ValueError, UnicodeError, TypeError):
+        raise SyncError('invalid_standalone_writer_request') from None
+
+
+def read_wire(stream):
+    from csl_canonical import strict_json
+    try:
+        raw = stream.read(MAX_WIRE + 1)
+        if len(raw) > MAX_WIRE: raise ValueError()
+        value = strict_json(raw)
+        if not isinstance(value, dict): raise ValueError()
+        return value
+    except (ValueError, UnicodeError, TypeError):
+        raise SyncError('invalid_standalone_writer_request') from None
+
+
+def owner_matches(state, expected):
+    from csl_sync_watch import watch_identity
+    return expected is not None and watch_identity(state) == expected
+
+
+def valid_envelope(state, value):
+    """Check the original client and watcher incarnations before dispatch."""
+    from csl_sync_watch import process_birth
+    try:
+        if (set(value) != {'invocation', 'owner', 'client', 'deadline', 'request'} or
+                str(uuid.UUID(value['invocation'])) != value['invocation'] or
+                type(value['deadline']) not in (int, float) or not math.isfinite(value['deadline']) or
+                not time.monotonic() < value['deadline'] <= time.monotonic() + QUEUE_SECONDS or
+                not owner_matches(state, value['owner']) or
+                set(value['client']) != {'pid', 'birth'} or not value['client']['birth'] or
+                process_birth(value['client']['pid']) != value['client']['birth']):
+            return False
+        encoded(value)
+        return True
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return False
+
+
+def submit(state, request):
+    """No direct execution fallback, including when the watcher disappears."""
+    from csl_sync_watch import process_birth
+    expected = {'pid': request['expected_watch_pid'], 'birth': request['expected_watch_birth']}
+    if not owner_matches(state, expected): raise SyncError('writer_watch_changed')
+    client = {'pid': os.getpid(), 'birth': process_birth(os.getpid())}
+    if not client['birth']: raise SyncError('writer_watch_changed')
+    directory = state.root / 'writer-mutation'
+    try:
+        with exclusive(directory, 'client.lock'):
+            invocation = str(uuid.uuid4())
+            envelope = dict(invocation=invocation, owner=expected, client=client,
+                            deadline=time.monotonic() + QUEUE_SECONDS, request=request)
+            encoded(envelope)
+            if not owner_matches(state, expected): raise SyncError('writer_watch_changed')
+            private_json(directory / 'request.json', envelope)
+            # The worker has its own bounded deadline; a caller timeout is never
+            # permission to manufacture another operation UUID.
+            deadline = time.monotonic() + QUEUE_SECONDS + WORKER_SECONDS + 10
+            while time.monotonic() < deadline:
+                result = read_private_json(directory / 'result.json')
+                if result and result.get('invocation') == invocation:
+                    if set(result) != {'invocation', 'result'}: raise SyncError('writer_outcome_unknown', retryable=True)
+                    answer = result['result']
+                    if not isinstance(answer, dict): raise SyncError('writer_outcome_unknown', retryable=True)
+                    if set(answer) == {'error', 'retryable'}:
+                        code = answer['error']
+                        if not isinstance(code, str) or not re.fullmatch(r'[a-z0-9_]{1,64}', code):
+                            raise SyncError('writer_outcome_unknown', retryable=True)
+                        raise SyncError(code, retryable=answer['retryable'] is True)
+                    from csl_standalone_writer import validate_response
+                    return validate_response(request, answer)
+                if not owner_matches(state, expected):
+                    raise SyncError('writer_outcome_unknown', retryable=True)
+                time.sleep(0.1)
+            raise SyncError('writer_outcome_unknown', retryable=True)
+    except SyncError as error:
+        if error.code == 'collector_busy':
+            raise SyncError('writer_request_busy', retryable=True) from None
+        raise
+    finally:
+        # Never remove a successor client's request. An already dispatched
+        # worker is reaped by the supervisor before any pass may start.
+        try:
+            current = read_private_json(directory / 'request.json')
+            if current and current.get('invocation') == locals().get('invocation'):
+                (directory / 'request.json').unlink(missing_ok=True)
+        except (OSError, SyncError):
+            pass
+
+
+def run_worker(state, fd, envelope):
+    """Only this fixed worker inherits the profile lock; parse bounded output."""
+    from csl_sync_fs import WINDOWS
+    from csl_sync_watch import LOCK_ENV
+    command = [sys.executable, '-E', str(Path(__file__).resolve()), '--worker', str(state.root)]
+    env = dict(os.environ)
+    options = {}
+    if WINDOWS:
+        import msvcrt
+        handle = msvcrt.get_osfhandle(fd)
+        env[LOCK_ENV] = str(handle)
+        options['startupinfo'] = subprocess.STARTUPINFO(lpAttributeList={'handle_list': [handle]})
+        os.set_handle_inheritable(handle, True)
+    else:
+        env[LOCK_ENV] = str(fd)
+        options.update(pass_fds=(fd,), start_new_session=True)
+    with tempfile.TemporaryFile() as output:
+        try:
+            child = subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=output,
+                                     stderr=subprocess.DEVNULL, **options)
+        finally:
+            if WINDOWS: os.set_handle_inheritable(handle, False)
+        try:
+            child.communicate(encoded(envelope), timeout=WORKER_SECONDS)
+            output.seek(0)
+            value = read_wire(output)
+            if child.returncode: raise SyncError('writer_outcome_unknown', retryable=True)
+            return value
+        except (subprocess.TimeoutExpired, OSError, SyncError):
+            return {'error': 'writer_outcome_unknown', 'retryable': True}
+        finally:
+            if child.poll() is None:
+                child.terminate()
+                try: child.wait(timeout=5)
+                except subprocess.TimeoutExpired: child.kill(); child.wait()
+
+
+def serve(state, fd):
+    """Called only between passes while the supervisor owns collector.lock."""
+    directory = state.root / 'writer-mutation'
+    try:
+        value = read_private_json(directory / 'request.json')
+    except (SyncError, OSError, ValueError):
+        return False
+    if value is None: return False
+    if not valid_envelope(state, value):
+        return False
+    # Remove before dispatch: one ephemeral invocation can never execute twice.
+    try:
+        (directory / 'request.json').unlink()
+    except OSError:
+        return False
+    try:
+        result = run_worker(state, fd, value)
+    except OSError:
+        result = {'error': 'writer_outcome_unknown', 'retryable': True}
+    try:
+        private_json(directory / 'result.json', {'invocation': value['invocation'], 'result': result})
+    except (SyncError, OSError):
+        # The durable operation journal, rather than delivery of this reply,
+        # determines recovery. Keep the watch service alive on delivery loss.
+        pass
+    return True
+
+
+def worker(root):
+    from csl_sync_state import State
+    from csl_sync_watch import LOCK_ENV, pass_lock
+    from csl_standalone_writer import validate, execute
+    if LOCK_ENV not in os.environ: raise SyncError('invalid_pass_lock')
+    state = State(root)
+    try:
+        envelope = read_wire(sys.stdin.buffer)
+        with pass_lock(state.root):
+            if not valid_envelope(state, envelope): raise SyncError('writer_watch_changed')
+            request = validate(envelope['request'])
+            if envelope['owner'] != {'pid': request['expected_watch_pid'], 'birth': request['expected_watch_birth']}:
+                raise SyncError('writer_watch_changed')
+            result = execute(state, request)
+        print(json.dumps(result, separators=(',', ':')), flush=True)
+    except SyncError as error:
+        print(json.dumps({'error': error.code, 'retryable': error.retryable}), flush=True)
+    finally:
+        state.close()
+
+
+if __name__ == '__main__':
+    if len(sys.argv) != 3 or sys.argv[1] != '--worker': raise SystemExit(1)
+    try: worker(Path(sys.argv[2]))
+    except (SyncError, OSError, ValueError): raise SystemExit(1) from None

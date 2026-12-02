@@ -28,6 +28,8 @@ jobs:
         run: |
           python -m unittest discover -s tests -p test_sync_watch.py -v
           python -m unittest discover -s tests -p test_sync_cli.py -v
+      - name: Verify native watcher mutation serialization
+        run: python -m unittest discover -s tests -p test_sync_mutation.py -v
   windows-cli:
     runs-on: windows-latest
     steps:
@@ -40,6 +42,8 @@ jobs:
       - name: Execute collector timeout retry in PowerShell with spaced paths
         working-directory: tests
         run: python -m unittest test_sync_cli.CLITests.test_powershell_retry_quotes_spaced_paths_and_apostrophes test_sync_cli.CLITests.test_powershell_retry_executes_with_spaced_script_path -v
+      - name: Verify native watcher mutation serialization
+        run: python -m unittest discover -s tests -p test_sync_mutation.py -v
   transfer:
     runs-on: ubuntu-latest
     strategy:

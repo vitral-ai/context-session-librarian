@@ -108,7 +108,8 @@ def watch_owner(state):
         state.set('watch_owner', None)
 
 
-def watch_pid(state):
+def watch_identity(state):
+    """Return one verified owner observation; never join PID and birth reads."""
     record = state.get('watch_owner')
     if not isinstance(record, dict) or not record.get('birth'): return None
     pid = record.get('pid')
@@ -119,7 +120,12 @@ def watch_pid(state):
         if error.code != 'collector_busy': raise
     # Do not combine an earlier lock observation with a replacement owner.
     if state.get('watch_owner') != record or process_birth(pid) != record['birth']: return None
-    return pid
+    return record
+
+
+def watch_pid(state):
+    record = watch_identity(state)
+    return record['pid'] if record else None
 
 
 def history_notification(provider, filename):
@@ -232,6 +238,7 @@ def send_stop_notice(args, code):
 def watch(args, state, hints):
     """Keep one installation lock while each independent interpreter runs a pass."""
     backoff = 1
+    from csl_sync_mutation import serve
     previous = signal.getsignal(signal.SIGTERM)
     def terminate(*_): raise KeyboardInterrupt()
     signal.signal(signal.SIGTERM, terminate)
@@ -248,6 +255,7 @@ def watch(args, state, hints):
         with exclusive(state.root) as fd, watch_owner(state), notifications as changes:
             state.set('lock_action', 'watch')
             while True:
+                serve(state, fd)
                 started = time.monotonic()
                 try:
                     code, stdout, stderr, pid = run_pass(args, fd)
@@ -272,13 +280,24 @@ def watch(args, state, hints):
                              'error': detail, 'retry_in_seconds': backoff}
                     state.set('last_error', detail or ('pass_signal_' + str(number) if number else 'pass_failed'))
                     print(json.dumps(event), file=sys.stderr, flush=True)
-                    time.sleep(backoff)
+                    # A failed pass must not make mutation requests wait behind
+                    # the entire crash backoff. No worker overlaps a pass.
+                    remaining = backoff
+                    while remaining > 0:
+                        serve(state, fd)
+                        delay = min(1, remaining)
+                        time.sleep(delay)
+                        remaining -= delay
                     backoff = min(backoff * 2, 60)
                     continue
                 backoff = 1
                 hints.load_hints(args.providers or ('codex', 'claude'))
                 deadline = started + args.interval
                 while True:
+                    if serve(state, fd):
+                        # Refresh discovery after a staged import, then resume
+                        # the ordinary pass loop with the same watcher identity.
+                        break
                     remaining = deadline - time.monotonic()
                     if remaining <= 0: break
                     if changes is not None:
