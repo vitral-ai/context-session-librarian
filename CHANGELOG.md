@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.15
+
+- Identify the macOS collector watch supervisor using the boot-session UUID and
+  full kernel process start time from libproc. Require the existing private
+  installation lock and matching incarnation; partial, inaccessible or exited
+  process reads leave watch_pid absent.
+- Exercise native SDK layout and real process/lock ownership on macOS CI.
+
 ## 0.5.14
 
 - Label browser sign-in as COLLECTOR approval, display its link, attempt browser
