@@ -8,6 +8,24 @@ The version records below refer to their original published tags, which are unch
 
 ## Version records
 
+### v0.5.14 — collector approval guidance release candidate
+
+Normal collector sign-in displays a labeled approval link and explains that this
+PKCE flow has no user code. Browser opening runs separately from callback waiting;
+progress and timeout remain available if the desktop launcher stalls. Timeout
+prints an exact retry command, including PowerShell invocation on Windows.
+Manual-browser and Connect recovery handoffs keep authorization URLs private.
+Guided setup should configure the session policy before sign-in to avoid asking
+for it again. Success JSON and failure exit status stay compatible.
+This release also includes the NATS changes merged since v0.5.13: team receipts
+and status, hierarchy and message purpose, move/drain/standby lifecycle, delivery
+expiry and recovery, and machine outage telemetry.
+Publish after independent review and exact hosted/native checks. For retained
+installs, fetch tags, switch to `v0.5.14`, and re-run `./install.sh` with the same
+prefix (`./install.sh PREFIX` for a custom prefix). With that prefix's `bin` first
+on `PATH`, verify `csl --version` reports 0.5.14, `csl sync sign-in --help` and
+`csl-resume-action --help` work. Preserve profiles and authentication.
+
 ### v0.5.13 — stable-v2 pool enrollment release candidate
 
 Accept the dedicated stable-v2 collector audience with explicit mode, image and
