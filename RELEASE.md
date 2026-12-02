@@ -8,6 +8,23 @@ The version records below refer to their original published tags, which are unch
 
 ## Version records
 
+### v0.5.16 — serialized standalone writer mutations release candidate
+
+The running watcher retains its installation lock and serializes bounded writer
+mutations between collector passes under the native writer lock. Requests bind
+its verified PID/birth identity, the installed Host stopped receipt, account and
+device, snapshot commitment and durable request. Target staging acquires the
+sealed Registry handoff before fetching and validating the scoped native package.
+Lost release, acquire and package replies retry the exact request; pending
+readback never acquires, releases or stages. This requires the paired Host and
+Registry implementation, and does not commission a live provider by itself.
+Publish after independent review and exact hosted/native checks, and notify the
+coordinator before publication. For retained installs, fetch tags, switch to
+`v0.5.16`, and re-run `./install.sh` with the same prefix (`./install.sh PREFIX`
+for a custom prefix). With that prefix's `bin` first on `PATH`, verify
+`csl --version` reports 0.5.16, `csl sync standalone-writer --help` and
+`csl-resume-action --help` work. Preserve profiles and authentication.
+
 ### v0.5.15 — Darwin collector watcher ownership release candidate
 
 On macOS, collector status can identify its foreground watch supervisor with
