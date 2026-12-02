@@ -9,6 +9,7 @@ import stat
 import subprocess
 import tempfile
 import uuid
+from urllib.parse import urlencode
 
 from csl_sync_state import SyncError, private_json, read_private_json
 
@@ -31,6 +32,11 @@ def canonical_uuid(value):
 
 def matches(pattern, value):
     return isinstance(value, str) and re.fullmatch(pattern, value) is not None
+
+
+def snapshot_id(value):
+    try: return isinstance(value, str) and 0 < len(value.encode("utf-8")) <= 512
+    except UnicodeError: return False
 
 
 def stopped(value):
@@ -64,8 +70,9 @@ def validate(q):
                 any(type(v) not in (int, str) or isinstance(v, str) and len(v) > 128 for v in birth) or
                 not matches(r'[0-9a-f]{24}', q['account_id']) or
                 not matches(r'host-[0-9a-f]{16}', q['host_id']) or
-                any(not canonical_uuid(q[k]) for k in ('environment_id', 'native_id', 'snapshot_id', 'request_id',
+                any(not canonical_uuid(q[k]) for k in ('environment_id', 'native_id', 'request_id',
                     'expected_device_id', 'source_device_id', 'target_device_id')) or
+                not snapshot_id(q['snapshot_id']) or
                 not matches(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}', q['registry_session_id']) or
                 any(not matches(r'[0-9a-f]{64}', q[k]) for k in ('setup_sha256', 'manifest_sha256', 'request_sha256')) or
                 type(q['source_generation']) is not int or not 0 <= q['source_generation'] < 2**63 - 1):
@@ -204,7 +211,7 @@ def source_manifest(state, registry, q):
     from csl_canonical import strict_json
     from csl_sync_providers import raw_files
     headers = {'X-Vitral-Session-Writer': str(q['source_generation'])} if q['source_generation'] else {}
-    value = registry.call('GET', '/sessions/' + q['registry_session_id'] + '/package-manifest?snapshot_id=' + q['snapshot_id'], headers=headers)
+    value = registry.call('GET', '/sessions/' + q['registry_session_id'] + '/package-manifest?' + urlencode({'snapshot_id': q['snapshot_id']}), headers=headers)
     try:
         if (set(value) != {'id', 'snapshot_id', 'manifest_json', 'server_time'} or
                 value['id'] != q['registry_session_id'] or value['snapshot_id'] != q['snapshot_id'] or
@@ -396,7 +403,9 @@ def stage(state, registry, q, journal, intent, previous):
         package = directory / 'registry.zip'
         with package.open('xb') as output:
             os.chmod(package, 0o600)
-            registry.download('/sessions/' + q['registry_session_id'] + '/package', output, 4 * 1024**3)
+            registry.download('/sessions/' + q['registry_session_id'] + '/package?' + urlencode(
+                {k: q[k] for k in ('snapshot_id', 'request_id', 'request_sha256')}), output, 4 * 1024**3,
+                headers={'X-Vitral-Session-Writer': str(q['source_generation'] + 1)})
         try:
             with zipfile.ZipFile(package) as archive:
                 manifest = validate_package(archive)

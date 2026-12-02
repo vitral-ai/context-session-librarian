@@ -55,6 +55,43 @@ class MutationTests(unittest.TestCase):
         # Python considers True == 1: receipt validation must also compare types.
         with self.assertRaises(SyncError): writer.validate_response(q, bad)
 
+    def test_snapshot_ids_are_exact_bounded_utf8_and_query_encoded(self):
+        from urllib.parse import parse_qs, urlsplit
+        for value in ('source-checkpoint', 'opaque /?&# +é', 'é'*256):
+            q = writer.validate(request(snapshot_id=value))
+            self.assertEqual(writer.validate_response(q, writer.response(q))['snapshot_id'], value)
+        for value in ('', 'é'*257, '\ud800', 1):
+            with self.subTest(value=repr(value)), self.assertRaises(SyncError):
+                writer.validate(request(snapshot_id=value))
+        q = request(snapshot_id='opaque /?&# +é')
+        registry = unittest.mock.Mock()
+        registry.call.return_value = {}  # stop after capturing the wire
+        with self.assertRaises(SyncError): writer.source_manifest(self.state, registry, q)
+        path = registry.call.call_args.args[1]
+        self.assertEqual(parse_qs(urlsplit(path).query), {'snapshot_id':[q['snapshot_id']]})
+
+    def test_scoped_package_download_keeps_writer_header_and_own_auth(self):
+        from csl_sync_http import Registry
+        tokens = unittest.mock.Mock(); tokens.access_token.return_value = 'fixture-own-token'
+        http = unittest.mock.Mock()
+        registry = Registry('https://fixture.invalid', tokens, http=http)
+        output = io.BytesIO()
+        registry.download('/sessions/ss_fixture/package?snapshot_id=source-checkpoint', output, 1024,
+                          headers={'X-Vitral-Session-Writer':'2'})
+        headers = http.download.call_args.args[1]
+        self.assertEqual(headers['X-Vitral-Session-Writer'],'2')
+        self.assertEqual(headers['Authorization'],'Bearer fixture-own-token')
+
+    def test_cross_device_generation_zero_requires_prior_source_adoption(self):
+        target = str(uuid.uuid4())
+        for action in ('release', 'stage'):
+            changes = dict(action=action, target_device_id=target)
+            if action == 'stage': changes.update(expected_device_id=target, cwd=self.temp.name)
+            q = request(**changes)
+            if action == 'stage': q.pop('stopped_proof')
+            with self.assertRaises(SyncError): writer.validate(q)
+            self.assertEqual(writer.validate(q|dict(source_generation=1))['source_generation'],1)
+
     def test_duplicate_json_and_oversized_wire_refused(self):
         for raw in (b'{"action":1,"action":2}', b' '*17000, b'[]'):
             with self.assertRaises(SyncError): broker.read_wire(io.BytesIO(raw))
@@ -342,10 +379,16 @@ class OperationTests(unittest.TestCase):
         self.package_bytes = output.getvalue()
         return raw
 
-    def download(self, path, output, limit): output.write(self.package_bytes)
+    def download(self, path, output, limit, *, headers=None):
+        from urllib.parse import parse_qs, urlsplit
+        self.assertEqual(parse_qs(urlsplit(path).query),
+            {k:[self.q[k]] for k in ('snapshot_id','request_id','request_sha256')})
+        self.assertEqual(headers, {'X-Vitral-Session-Writer':str(self.q['source_generation']+1)})
+        output.write(self.package_bytes)
 
     def test_stage_exact_package_lost_acquire_ack_and_readback_after_snapshot_advance(self):
-        self.transfer('stage'); raw = self.package()
+        self.transfer('stage'); self.q['snapshot_id'] = 'source-checkpoint /?&# +é'
+        self.row['snapshot_id'] = self.q['snapshot_id']; raw = self.package()
         # A real source release receipt is the sole admission for a new stage.
         self.call('POST','/writer/handoff/release',body=writer.handoff_body(self.q))
         self.row['writer']['state'] = 'released'; self.lose_reply = True

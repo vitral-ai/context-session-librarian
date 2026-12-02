@@ -150,11 +150,12 @@ class Registry:
                     raise
                 self.tokens.access_token(force_refresh=True)
 
-    def download(self, path, sink, limit):
+    def download(self, path, sink, limit, *, headers=None):
         """GET a binary body with the signed-in device's own access token."""
         if not path.startswith('/'):
             raise SyncError('invalid_registry_path')
-        headers = {'X-Request-ID': str(uuid.uuid4()), 'X-App-Version': VERSION}
+        headers = dict(headers or {})
+        headers.update({'X-Request-ID': str(uuid.uuid4()), 'X-App-Version': VERSION})
         for auth_attempt in range(2):
             headers['Authorization'] = 'Bearer ' + self.tokens.access_token()
             try:
