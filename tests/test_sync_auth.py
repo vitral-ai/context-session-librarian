@@ -43,7 +43,7 @@ class AuthTests(unittest.TestCase):
     def tearDown(self):self.server.shutdown();self.server.server_close();self.thread.join(2);self.state.close();self.tmp.cleanup()
 
     def test_browser_pkce_loopback_state_code_exchange_and_private_token_storage(self):
-        seen={};threads=[]
+        seen={};threads=[];progress=[]
         def browser(url):
             params=urllib.parse.parse_qs(urllib.parse.urlsplit(url).query);seen.update(params)
             self.expected_challenge=params['code_challenge'][0]
@@ -54,13 +54,22 @@ class AuthTests(unittest.TestCase):
                 urllib.request.urlopen(params['redirect_uri'][0]+'?'+urllib.parse.urlencode({'code':'fixture-code','state':params['state'][0]}),timeout=2).close()
             t=threading.Thread(target=callback);threads.append(t);t.start();return True
         tokens=Tokens(self.state.root,self.config)
-        result=tokens.sign_in(browser=browser,timeout=3,device_id='fixture-device')
+        result=tokens.sign_in(browser=browser,timeout=3,device_id='fixture-device',progress=progress.append)
         for t in threads:t.join(3)
-        self.assertTrue(result['signed_in']);self.assertNotIn('access_token',result)
+        self.assertTrue(progress);self.assertTrue(result['signed_in']);self.assertNotIn('access_token',result)
         self.assertEqual(seen['code_challenge_method'],['S256']);self.assertTrue(seen['redirect_uri'][0].startswith('http://127.0.0.1:'))
         self.assertEqual(os.stat(tokens.path).st_mode & 0o777,0o600)
         self.assertEqual(self.forms[0]['installation_id'],['fixture-device'])
         self.assertNotIn('client_secret',self.forms[0]);self.assertNotEqual(self.forms[0]['code_verifier'][0],self.expected_challenge)
+
+    def test_timeout_reports_progress_without_saving_credentials_or_exchanging_code(self):
+        progress = []
+        tokens = Tokens(self.state.root, self.config)
+        with self.assertRaisesRegex(SyncError, 'sign_in_timeout'):
+            tokens.sign_in(browser=lambda url: True, timeout=.01, progress=progress.append)
+        self.assertTrue(progress)
+        self.assertEqual(self.forms, [])
+        self.assertFalse(tokens.path.exists())
 
     def rotating(self, grace):
         owner=self

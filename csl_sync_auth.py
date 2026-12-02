@@ -92,7 +92,7 @@ class Tokens:
                         continue
                     raise SyncError('refresh_outcome_unknown') from None
 
-    def sign_in(self, *, browser=webbrowser.open, timeout=180, device_id=None, device_label=None, callback_port=0, validate=None):
+    def sign_in(self, *, browser=webbrowser.open, timeout=180, device_id=None, device_label=None, callback_port=0, validate=None, progress=None):
         verifier = secrets.token_urlsafe(48)
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
         state = secrets.token_urlsafe(32)
@@ -132,7 +132,12 @@ class Tokens:
                 if not browser(checked_url(self.config['authorization_endpoint']) + '?' + urllib.parse.urlencode(params)):
                     raise SyncError('browser_unavailable')
                 deadline = time.monotonic() + timeout
+                next_progress = 0
                 while not result and time.monotonic() < deadline:
+                    remaining = max(0, int(deadline - time.monotonic()))
+                    if progress is not None and time.monotonic() >= next_progress:
+                        progress(remaining)
+                        next_progress = time.monotonic() + 10
                     server.handle_request()
                 if not result:
                     raise SyncError('sign_in_timeout')

@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import urllib.parse
+import webbrowser
 
 from csl_sync_auth import Tokens, discover
 from csl_sync_engine import Collector, PROVIDERS, Providers
@@ -226,6 +227,23 @@ def command(args, csl):
                 options = {'device_id': state.get('device_id'), 'device_label': args.label,
                            'callback_port': getattr(args, 'callback_port', 0),
                            'timeout': getattr(args, 'sign_in_timeout', 180)}
+                print('COLLECTOR approval: allow this collector to sync sessions. Machine approval is a separate setup step.', file=sys.stderr, flush=True)
+                options['progress'] = lambda remaining: print(
+                    f'Waiting for COLLECTOR approval in your browser ({remaining}s remaining)...',
+                    file=sys.stderr, flush=True)
+                def open_collector_browser(url):
+                    print('COLLECTOR sign-in URL (open this link if the browser does not appear):\n' + url,
+                          file=sys.stderr, flush=True)
+                    print('This collector uses a browser link; no user code is required.', file=sys.stderr, flush=True)
+                    try:
+                        opened = webbrowser.open(url)
+                    except (webbrowser.Error, OSError):
+                        opened = False
+                    print('Browser open requested.' if opened else
+                          'Could not open a browser automatically; open the COLLECTOR sign-in URL above.',
+                          file=sys.stderr, flush=True)
+                    return True  # Manual approval can still complete the loopback flow.
+                options['browser'] = open_collector_browser
                 authorization_file = state.root / 'authorization.json'
                 if getattr(args, 'manual_browser', False):
                     def manual_browser(url):
@@ -294,6 +312,12 @@ def command(args, csl):
     except SyncError as error:
         attesting = args.sync_action in ('attest-installation', 'recover-connect-enrollment')
         if state is not None and args.sync_action not in ('status', 'attest-installation', 'recover-connect-enrollment'): state.set('last_error', error.code)
+        if args.sync_action == 'sign-in' and error.code == 'sign_in_timeout' and state is not None:
+            recovery = recovery_action(state, state.get('settings', {}), {'state': 'signed_out'})
+            retry = recovery['argv'] + ['--sign-in-timeout', str(getattr(args, 'sign_in_timeout', 180))]
+            retry_command = subprocess.list2cmdline(retry) if os.name == 'nt' else shlex.join(retry)
+            print("sign_in_timeout: the code expired or wasn't approved; run " + retry_command + ' to try again',
+                  file=sys.stderr, flush=True)
         print(json.dumps({'state': 'stopped', 'error': error.code, 'retryable': error.retryable}), file=sys.stderr)
         if args.sync_action == 'watch' and not error.retryable and error.code != 'collector_busy':
             from csl_sync_watch import send_stop_notice

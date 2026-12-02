@@ -58,6 +58,22 @@ Failures have empty stdout, a fixed diagnostic on stderr, exit 75 for transient
 network/issuer or lock contention and exit 1 for permanent refusal (including
 `recovery_sign_in_required`, stale challenge or owner mismatch).
 
+## Collector approval in the browser
+
+`csl sync sign-in` labels its approval as **COLLECTOR** approval, prints the
+sign-in URL on stderr and tries to open your browser. If no browser opens, copy
+that link into a browser on the same machine. This PKCE flow uses a link, not a
+user code; guided setup's machine approval has its own separate code. The
+collector reports remaining wait time every ten seconds. On timeout it prints
+`sign_in_timeout` with a fully quoted retry command retaining the profile and
+issuer options. Success JSON remains on stdout; failures keep exit status 2.
+
+For protected headless operation, `--manual-browser` continues to put the URL in
+the private `authorization.json` file instead of printing it. Connect recovery
+consent also retains its private-file handoff. Neither flow prints tokens.
+Guided setup can save its chosen upload policy with `sync configure --selection`
+before sign-in to avoid the fresh interactive policy prompt.
+
 ## Enable explicitly
 
 No service, timer or daemon is installed. Installing CSL, using its other commands

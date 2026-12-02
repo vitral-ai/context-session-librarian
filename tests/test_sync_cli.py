@@ -214,6 +214,40 @@ class CLITests(unittest.TestCase):
                     self.assertEqual(state.get('settings')['refresh_replay_grace_seconds'],expected)
                 finally: state.close()
 
+    def test_collector_browser_fallback_progress_and_exact_timeout_retry(self):
+        import shlex
+        for browser_result in (False, OSError('no desktop'), True):
+            with self.subTest(browser=browser_result):
+                args = argparse.Namespace(sync_home=self.home, sync_action='sign-in',
+                    endpoint='http://127.0.0.1:1/v1', client_id='public client',
+                    discovery_url='http://127.0.0.1:1/discovery', scope='session_sync offline_access',
+                    audience='registry', refresh_replay_grace_seconds=0, label='Collector fixture',
+                    kind='local', environment_name=None, manual_browser=False, callback_port=8765,
+                    sign_in_timeout=42)
+                out, err = io.StringIO(), io.StringIO()
+                url = 'http://127.0.0.1/authorize?state=fixture'
+                def flow(**options):
+                    self.assertTrue(options['browser'](url))
+                    options['progress'](41)
+                    raise SyncError('sign_in_timeout')
+                browser = dict(side_effect=browser_result) if isinstance(browser_result, Exception) else dict(return_value=browser_result)
+                with patch('csl_sync.discover', return_value={'authorization_endpoint':'http://127.0.0.1:1/authorize', 'token_endpoint':'http://127.0.0.1:1/token'}), patch('csl_sync.Tokens.sign_in', side_effect=flow), patch('csl_sync.webbrowser.open', **browser) as opened, redirect_stdout(out), redirect_stderr(err):
+                    with self.assertRaises(SystemExit) as exit:
+                        command(args, None)
+                self.assertEqual(exit.exception.code, 2)
+                self.assertEqual(out.getvalue(), '')
+                opened.assert_called_once_with(url)
+                self.assertIn('COLLECTOR sign-in URL', err.getvalue())
+                self.assertIn(url, err.getvalue())
+                self.assertIn('no user code is required', err.getvalue())
+                self.assertIn('41s remaining', err.getvalue())
+                line = next(line for line in err.getvalue().splitlines() if line.startswith('sign_in_timeout:'))
+                retry = shlex.split(line.split('; run ', 1)[1].removesuffix(' to try again'))
+                self.assertEqual(retry[:5], ['csl', 'sync', '--home', str(self.home), 'sign-in'])
+                for flag, value in (('--client-id', 'public client'), ('--label', 'Collector fixture'), ('--callback-port', '8765'), ('--sign-in-timeout', '42')):
+                    self.assertEqual(retry[retry.index(flag)+1], value)
+                self.assertFalse((self.home/'credentials.json').exists())
+
     def test_manual_browser_url_is_private_not_logged_and_removed_after_flow(self):
         args=argparse.Namespace(sync_home=self.home,sync_action='sign-in',endpoint='http://127.0.0.1:1/v1',
             client_id='public-client',discovery_url='http://127.0.0.1:1/discovery',scope='session_sync offline_access',
