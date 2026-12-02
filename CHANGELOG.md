@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.14
+
+- Label browser sign-in as COLLECTOR approval, display its link, attempt browser
+  opening without delaying callbacks, and report progress while waiting. Explain
+  that this approval uses a browser link rather than a machine user code.
+- On timeout, show a retry command preserving the profile, runtime and settings,
+  with PowerShell quoting on Windows. Protected manual/recovery URLs stay private.
+- Include the intervening NATS updates: team status and receipts, agent hierarchy
+  and message purpose, move/drain and standby ownership, delivery expiry and
+  callback recovery, bounded connector lifecycle, and machine outage telemetry.
+
 ## 0.5.13
 
 - Accept managed pool collector stable-v2 assertions with explicit stable mode,
