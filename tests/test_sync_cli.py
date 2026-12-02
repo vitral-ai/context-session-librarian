@@ -270,7 +270,7 @@ class CLITests(unittest.TestCase):
         shell = shutil.which('pwsh') or shutil.which('powershell')
         self.assertIsNotNone(shell)
         script = self.home / "Owner's spaced folder" / 'retry fixture.py'
-        script.parent.mkdir()
+        script.parent.mkdir(parents=True)
         script.write_text('import json, sys; print(json.dumps(sys.argv[1:]))', encoding='utf-8')
         argv = [sys.executable, '-E', str(script), '--label', "Owner's collector"]
         result = subprocess.run([shell, '-NoProfile', '-NonInteractive', '-Command',
