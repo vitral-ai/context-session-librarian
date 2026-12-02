@@ -1,5 +1,6 @@
 """Native Darwin ABI and cross-process watcher ownership, using private fixtures."""
 import json
+from contextlib import closing
 import os
 from pathlib import Path
 import subprocess
@@ -108,9 +109,10 @@ state.close()
             if child.poll() is None:
                 child.kill()
             child.wait(timeout=5)
+            child.stdin.close()
         self.addCleanup(cleanup)
         # Observe native exit without waitpid/reaping, so libproc sees a zombie.
-        with select.kqueue() as queue:
+        with closing(select.kqueue()) as queue:
             event = select.kevent(child.pid, filter=select.KQ_FILTER_PROC,
                                   flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
                                   fflags=select.KQ_NOTE_EXIT)
