@@ -314,7 +314,9 @@ def command(args, csl):
         if state is not None and args.sync_action not in ('status', 'attest-installation', 'recover-connect-enrollment'): state.set('last_error', error.code)
         if args.sync_action == 'sign-in' and error.code == 'sign_in_timeout' and state is not None:
             recovery = recovery_action(state, state.get('settings', {}), {'state': 'signed_out'})
-            retry = recovery['argv'] + ['--sign-in-timeout', str(getattr(args, 'sign_in_timeout', 180))]
+            # Guided setup may invoke the checkout directly without installing csl on PATH.
+            retry = [sys.executable, '-E', str(Path(__file__).resolve().with_name('csl'))] + recovery['argv'][1:]
+            retry += ['--sign-in-timeout', str(getattr(args, 'sign_in_timeout', 180))]
             retry_command = subprocess.list2cmdline(retry) if os.name == 'nt' else shlex.join(retry)
             print("sign_in_timeout: the code expired or wasn't approved; run " + retry_command + ' to try again',
                   file=sys.stderr, flush=True)

@@ -243,7 +243,8 @@ class CLITests(unittest.TestCase):
                 self.assertIn('41s remaining', err.getvalue())
                 line = next(line for line in err.getvalue().splitlines() if line.startswith('sign_in_timeout:'))
                 retry = shlex.split(line.split('; run ', 1)[1].removesuffix(' to try again'))
-                self.assertEqual(retry[:5], ['csl', 'sync', '--home', str(self.home), 'sign-in'])
+                self.assertEqual(retry[:3], [sys.executable, '-E', str(Path(__file__).resolve().parents[1]/'csl')])
+                self.assertEqual(retry[3:7], ['sync', '--home', str(self.home), 'sign-in'])
                 for flag, value in (('--client-id', 'public client'), ('--label', 'Collector fixture'), ('--callback-port', '8765'), ('--sign-in-timeout', '42')):
                     self.assertEqual(retry[retry.index(flag)+1], value)
                 self.assertFalse((self.home/'credentials.json').exists())
