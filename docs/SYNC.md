@@ -348,7 +348,7 @@ requires a positive source generation and the Registry's target-bound handoff
 receipt; a legacy source must first adopt and settle a fresh generation-1 snapshot.
 Source native bytes must match the settled authoritative package manifest. Stage
 validates that exact package and publishes the same native ID without overwriting
-conflicting bytes. It acquires only the receipt's authorized target generation.
+conflicting bytes. It durably records the exact intent and local fence, then acquires only the receipt's authorized target generation before fetching the scoped ZIP. A lost acquire response is recovered through that same request's readback; a failed ZIP read retries under the already acquired generation. Native files are published only after ZIP validation.
 
 Success emits only the closed identity/digest/state receipt (`adopted`, `released`
 or `staged`). Failure leaves stdout empty; exit 75 means retryable or unresolved,

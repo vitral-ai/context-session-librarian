@@ -384,7 +384,30 @@ class OperationTests(unittest.TestCase):
         self.assertEqual(parse_qs(urlsplit(path).query),
             {k:[self.q[k]] for k in ('snapshot_id','request_id','request_sha256')})
         self.assertEqual(headers, {'X-Vitral-Session-Writer':str(self.q['source_generation']+1)})
+        self.assertEqual(self.receipt['state'],'acquired')
+        self.assertEqual(self.row['writer']['state'],'active')
+        self.download_count = getattr(self,'download_count',0)+1
         output.write(self.package_bytes)
+
+    def test_stage_lost_zip_response_retries_same_acquired_request(self):
+        self.transfer('stage'); self.package()
+        self.call('POST','/writer/handoff/release',body=writer.handoff_body(self.q))
+        self.row['writer']['state'] = 'released'
+        from csl_sync_providers import ProviderError
+        download = self.download
+        attempts = []
+        def lose(path, output, limit, **kw):
+            attempts.append(path)
+            download(path, output, limit, **kw)
+            if len(attempts) == 1: raise SyncError('registry_unavailable',retryable=True)
+        with patch('csl_sync_providers._resolve',side_effect=ProviderError('session_not_found')), \
+                patch.object(self,'download',side_effect=lose):
+            with self.assertRaisesRegex(SyncError,'registry_unavailable'): writer.execute(self.state,self.q)
+            self.assertEqual(self.receipt['state'],'acquired')
+            self.assertFalse(list((self.root/'native').rglob('*.jsonl')))
+            self.assertEqual(writer.execute(self.state,self.q)['state'],'staged')
+        self.assertEqual(attempts[0],attempts[1])
+        self.assertEqual(sum(c[0]=='POST' and c[1].endswith('/acquire') for c in self.calls),1)
 
     def test_stage_exact_package_lost_acquire_ack_and_readback_after_snapshot_advance(self):
         self.transfer('stage'); self.q['snapshot_id'] = 'source-checkpoint /?&# +é'
@@ -395,6 +418,8 @@ class OperationTests(unittest.TestCase):
         from csl_sync_providers import ProviderError
         with patch('csl_sync_providers._resolve',side_effect=ProviderError('session_not_found')):
             with self.assertRaisesRegex(SyncError,'network_error'): writer.execute(self.state,self.q)
+            self.assertEqual(getattr(self,'download_count',0),0)
+            self.assertEqual(self.receipt['state'],'acquired')
             self.assertEqual(writer.execute(self.state,self.q)['state'],'staged')
         files = list((self.root/'native'/'sessions').rglob('*.jsonl'))
         self.assertEqual(len(files),1); self.assertEqual(files[0].read_bytes(),raw)

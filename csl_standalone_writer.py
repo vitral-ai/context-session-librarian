@@ -398,6 +398,23 @@ def stage(state, registry, q, journal, intent, previous):
     row = remote_row(registry, q)
     if receipt['state'] == 'acquired' and not active_owner(row, q['target_device_id'], q['source_generation'] + 1):
         raise SyncError('writer_fenced')
+    # Refuse a pre-existing native target before reserving this new operation.
+    # A retry may reuse only files belonging to its already durable intent.
+    if not previous:
+        try:
+            _, existing = _resolve(q['provider'], q['native_id'], None)
+        except ProviderError as error:
+            if error.code != 'session_not_found': raise
+        else:
+            if existing.exists(): raise SyncError('native_destination_conflict')
+        private_json(journal, {'binding': intent, 'state': 'pending'}, durable=True)
+    record_writer(state, q, 'pending', q['source_generation'] + 1)
+    # Acquisition precedes scoped package access. Lost ACK recovery reads the
+    # same sealed request; no package or native file is admitted on uncertainty.
+    if receipt['state'] != 'acquired': receipt = handoff(registry, q, 'acquire')
+    if receipt['state'] != 'acquired': raise SyncError('invalid_writer_response')
+    if not active_owner(remote_row(registry, q), q['target_device_id'], q['source_generation'] + 1):
+        raise SyncError('writer_fenced')
     with tempfile.TemporaryDirectory(prefix='standalone-', dir=state.root) as directory:
         directory = Path(directory)
         package = directory / 'registry.zip'
@@ -436,12 +453,6 @@ def stage(state, registry, q, journal, intent, previous):
                     if destination.exists() and not same_bytes(destination, item['sha256']): raise SyncError('native_destination_conflict')
                     plans.append((primary, local, destination, item['sha256']))
         except (ValueError, zipfile.BadZipFile, KeyError): raise SyncError('writer_package_mismatch') from None
-        if not previous: private_json(journal, {'binding': intent, 'state': 'pending'}, durable=True)
-        record_writer(state, q, 'pending', q['source_generation'] + 1)
-        if receipt['state'] != 'acquired': receipt = handoff(registry, q, 'acquire')
-        if receipt['state'] != 'acquired': raise SyncError('invalid_writer_response')
-        if not active_owner(remote_row(registry, q), q['target_device_id'], q['source_generation'] + 1):
-            raise SyncError('writer_fenced')
         record_writer(state, q, 'publishing', q['source_generation'] + 1)
         for _, local, destination, digest in sorted(plans):
             safe_destination(destination, provider_home(q['provider']))
