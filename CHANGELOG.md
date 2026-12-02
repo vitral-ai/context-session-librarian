@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.16
+
+- Serialize standalone writer adoption, targeted release and same-ID staging
+  through the running collector watcher while retaining its installation lock.
+- Report the verified watcher birth identity alongside its PID, and bind mutation
+  requests to that exact owner, installed Host receipt and durable request intent.
+- Acquire the target-bound Registry handoff before downloading the scoped package;
+  recover lost replies using the same request and generation without duplicate effects.
+- Preserve full Windows uint32 exit statuses in standalone stopped proofs; other
+  process identities retain the 0–255 range.
+- Keep pending readback free of mutations. Standalone Resume requires the paired
+  Host and Registry contracts; cross-device transfer requires a positive source generation.
+
 ## 0.5.15
 
 - Identify the macOS collector watch supervisor using the boot-session UUID and
