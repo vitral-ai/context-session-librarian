@@ -8,6 +8,20 @@ The version records below refer to their original published tags, which are unch
 
 ## Version records
 
+### v0.5.15 — Darwin collector watcher ownership release candidate
+
+On macOS, collector status can identify its foreground watch supervisor with
+libproc's full kernel process start timeval and the boot-session UUID. The
+private installation lock must be busy and both incarnation checks must match.
+Partial, inaccessible and exited process reads omit watch_pid; there is no
+PID-only or second-resolution fallback. Status remains a point-in-time read.
+Native macOS CI compares the SDK ABI and exercises cross-process lock ownership.
+Publish after independent review and exact hosted/native checks. For retained
+installs, fetch tags, switch to `v0.5.15`, and re-run `./install.sh` with the same
+prefix (`./install.sh PREFIX` for a custom prefix). With that prefix's `bin` first
+on `PATH`, verify `csl --version` reports 0.5.15, `csl sync sign-in --help` and
+`csl-resume-action --help` work. Preserve profiles and authentication.
+
 ### v0.5.14 — collector approval guidance release candidate
 
 Normal collector sign-in displays a labeled approval link and explains that this
