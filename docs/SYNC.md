@@ -307,8 +307,10 @@ A profile requiring recovery reports `paired: false` until sign-in succeeds.
 `collector.watch_pid` is optional: it identifies the foreground watch supervisor,
 not its pass worker or a platform service by name. It is emitted only with a busy
 installation lock and a matching live OS process creation identity. Linux uses
-boot ID plus process start ticks; Windows uses process creation time. Unsupported
-or inaccessible process identity (currently including macOS) omits the field.
+boot ID plus process start ticks; Windows uses process creation time. macOS uses
+the boot-session UUID and libproc's full kernel process start time (seconds and
+microseconds), refusing partial reads and exited processes. Unsupported or
+inaccessible process identity omits the field.
 Installers must compare it to their actual service PID, not infer service ownership
 from `running`. Status is a point-in-time observation, not a process lease.
 
