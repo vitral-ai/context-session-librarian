@@ -1,0 +1,463 @@
+"""Fixed standalone writer operations, executed only by the locked watcher worker."""
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import tempfile
+import uuid
+from urllib.parse import urlencode
+
+from csl_sync_state import SyncError, private_json, read_private_json
+
+BASE = {'schema_version', 'action', 'expected_watch_pid', 'expected_watch_birth',
+        'account_id', 'expected_device_id', 'host_id', 'environment_id', 'setup_sha256',
+        'provider', 'native_id', 'registry_session_id', 'snapshot_id', 'manifest_sha256',
+        'request_id', 'request_sha256', 'source_generation', 'source_device_id', 'target_device_id'}
+ACTIONS = {'adopt_legacy', 'release', 'stage'}
+RESPONSE = {'schema_version', 'action', 'request_id', 'request_sha256', 'account_id', 'device_id',
+            'host_id', 'environment_id', 'setup_sha256', 'provider', 'native_id', 'registry_session_id',
+            'snapshot_id', 'manifest_sha256', 'source_device_id', 'target_device_id',
+            'source_generation', 'generation', 'state'}
+STATES = {'adopt_legacy': 'adopted', 'release': 'released', 'stage': 'staged'}
+
+
+def canonical_uuid(value):
+    try: return isinstance(value, str) and str(uuid.UUID(value)) == value
+    except ValueError: return False
+
+
+def matches(pattern, value):
+    return isinstance(value, str) and re.fullmatch(pattern, value) is not None
+
+
+def snapshot_id(value):
+    try: return isinstance(value, str) and 0 < len(value.encode("utf-8")) <= 512
+    except UnicodeError: return False
+
+
+def stopped(value):
+    try:
+        if (set(value) != {'keeper_session_id', 'process', 'end'} or
+                not value['keeper_session_id'].startswith('live-') or
+                not canonical_uuid(value['keeper_session_id'][5:]) or
+                set(value['process']) != {'pid', 'start_identity'} or
+                type(value['process']['pid']) is not int or not 1 <= value['process']['pid'] <= 2147483647 or
+                not matches(r'[a-z0-9._:-]{1,128}', value['process']['start_identity']) or
+                set(value['end']) != {'exited_at', 'exit_status'} or
+                type(value['end']['exit_status']) is not int or not 0 <= value['end']['exit_status'] <= 255 or
+                not matches(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z', value['end']['exited_at'])):
+            return False
+        return datetime.fromisoformat(value['end']['exited_at'].replace('Z', '+00:00')).utcoffset().total_seconds() == 0
+    except (ValueError, TypeError, KeyError, AttributeError): return False
+
+
+def validate(q):
+    try:
+        action = q.get('action')
+        effective = q.get('readback_action') if action == 'readback' else action
+        expected = BASE | ({'readback_action'} if action == 'readback' else set())
+        expected |= {'cwd'} if effective == 'stage' else {'stopped_proof'}
+        birth = q['expected_watch_birth']
+        if (set(q) != expected or type(q['schema_version']) is not int or q['schema_version'] != 1 or
+                effective not in ACTIONS or action not in ACTIONS | {'readback'} or
+                q['provider'] not in ('codex', 'claude') or
+                type(q['expected_watch_pid']) is not int or not 1 <= q['expected_watch_pid'] <= 2147483647 or
+                not isinstance(birth, list) or not birth or len(birth) > 8 or
+                any(type(v) not in (int, str) or isinstance(v, str) and len(v) > 128 for v in birth) or
+                not matches(r'[0-9a-f]{24}', q['account_id']) or
+                not matches(r'host-[0-9a-f]{16}', q['host_id']) or
+                any(not canonical_uuid(q[k]) for k in ('environment_id', 'native_id', 'request_id',
+                    'expected_device_id', 'source_device_id', 'target_device_id')) or
+                not snapshot_id(q['snapshot_id']) or
+                not matches(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}', q['registry_session_id']) or
+                any(not matches(r'[0-9a-f]{64}', q[k]) for k in ('setup_sha256', 'manifest_sha256', 'request_sha256')) or
+                type(q['source_generation']) is not int or not 0 <= q['source_generation'] < 2**63 - 1):
+            raise ValueError()
+        if effective == 'adopt_legacy':
+            if q['source_generation'] != 0 or len({q['expected_device_id'], q['source_device_id'], q['target_device_id']}) != 1:
+                raise ValueError()
+        else:
+            if q['source_generation'] == 0 or q['source_device_id'] == q['target_device_id']:
+                raise ValueError()
+            if q['expected_device_id'] != q['target_device_id' if effective == 'stage' else 'source_device_id']:
+                raise ValueError()
+        if effective == 'stage':
+            if not isinstance(q['cwd'], str) or not Path(q['cwd']).is_absolute() or len(q['cwd']) > 4096 or '\x00' in q['cwd']:
+                raise ValueError()
+        elif not stopped(q['stopped_proof']): raise ValueError()
+        return q
+    except (ValueError, TypeError, KeyError, AttributeError):
+        raise SyncError('invalid_standalone_writer_request') from None
+
+
+def operation(q):
+    return q.get('readback_action', q['action'])
+
+
+def binding(q):
+    # Watch and client incarnations are transport admission, not durable intent.
+    return {**{k: v for k, v in q.items() if k not in
+               ('expected_watch_pid', 'expected_watch_birth', 'action', 'readback_action')}, 'action': operation(q)}
+
+
+def response(q):
+    return {**{k: q[k] for k in RESPONSE - {'device_id', 'generation', 'state'}},
+            'device_id': q['expected_device_id'],
+            'generation': q['source_generation'] if operation(q) == 'release' else q['source_generation'] + 1,
+            'state': STATES[operation(q)]}
+
+
+def validate_response(q, value):
+    if not isinstance(value, dict) or set(value) != RESPONSE or any(value[k] != v or type(value[k]) is not type(v) for k, v in response(q).items()):
+        raise SyncError('writer_outcome_unknown', retryable=True)
+    return value
+
+
+def installed_host(state):
+    from csl_sync_fs import WINDOWS, reparse, open_read
+    value = read_private_json(state.root / 'standalone-host.json')
+    try:
+        if not value or set(value) != {'schema_version', 'host_home', 'host_binary'} or type(value['schema_version']) is not int or value['schema_version'] != 1:
+            raise ValueError()
+        home, binary = Path(value['host_home']), Path(value['host_binary'])
+        if (not home.is_absolute() or not binary.is_absolute() or home.resolve() != home or binary.resolve() != binary or
+                binary.name != ('vitral-host.exe' if WINDOWS else 'vitral-host') or not binary.is_relative_to(home)):
+            raise ValueError()
+        # Every component below the private state root must remain a regular
+        # installed path, never a caller-provided symlink or reparse redirect.
+        info = home.stat()
+        if reparse(home) or not stat.S_ISDIR(info.st_mode): raise ValueError()
+        if WINDOWS:
+            from csl_sync_fs import is_private
+            if not is_private(home) or not is_private(binary): raise ValueError()
+        elif info.st_uid != os.getuid() or info.st_mode & 0o077: raise ValueError()
+        current = home
+        for part in binary.relative_to(home).parts:
+            current = current / part
+            if reparse(current): raise ValueError()
+        with os.fdopen(open_read(binary), 'rb') as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode): raise ValueError()
+            if not WINDOWS and (info.st_uid != os.getuid() or info.st_mode & 0o022 or not info.st_mode & 0o100):
+                raise ValueError()
+        return home, binary
+    except (ValueError, TypeError, OSError):
+        raise SyncError('standalone_host_binding_required') from None
+
+
+def probe(state, q):
+    from csl_sync_mutation import read_wire
+    home, binary = installed_host(state)
+    env = dict(os.environ, VITRAL_TUNNEL_HOME=str(home))
+    try:
+        with tempfile.TemporaryFile() as output:
+            child = subprocess.run([str(binary), 'standalone-keeper-receipt', '--provider', q['provider'],
+                                    '--native-id', q['native_id']], env=env, stdin=subprocess.DEVNULL,
+                                   stdout=output, stderr=subprocess.DEVNULL, timeout=7)
+            output.seek(0)
+            value = read_wire(output)
+        if (child.returncode or set(value) != {'schema_version', 'host_id', 'environment_id', 'collector', 'provider',
+                'native_id', 'keeper_session_id', 'process', 'end'} or
+                type(value['schema_version']) is not int or value['schema_version'] != 1):
+            raise ValueError()
+        if value['collector'] != {k: q[k] for k in ('account_id', 'setup_sha256')} | {'device_id': q['expected_device_id']}:
+            raise ValueError()
+        if any(value[k] != q[k] for k in ('host_id', 'environment_id', 'provider', 'native_id')):
+            raise ValueError()
+        if {k: value[k] for k in ('keeper_session_id', 'process', 'end')} != q['stopped_proof']:
+            raise ValueError()
+    except (ValueError, KeyError, OSError, subprocess.TimeoutExpired, SyncError):
+        raise SyncError('resume_stop_proof_required') from None
+
+
+def manifest_digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True,
+                                     allow_nan=False).encode('ascii')).hexdigest()
+
+
+def manifest_entry(q, manifest):
+    try:
+        if manifest_digest(manifest) != q['manifest_sha256'] or manifest['version'] != 3 or len(manifest['sessions']) != 1:
+            raise ValueError()
+        entry = manifest['sessions'][0]
+        if entry['provider'] != q['provider'] or entry['id'] != q['native_id'] or 'codex_history' in entry:
+            raise ValueError()
+        return entry
+    except (ValueError, KeyError, TypeError):
+        raise SyncError('writer_package_mismatch') from None
+
+
+def remote_row(registry, q, *, snapshot=True):
+    row = registry.call('GET', '/sessions/' + q['registry_session_id'])
+    if (row.get('id') != q['registry_session_id'] or row.get('provider') != q['provider'] or
+            row.get('native_id') != q['native_id']):
+        raise SyncError('writer_fenced')
+    if snapshot and row.get('snapshot_id') != q['snapshot_id']:
+        raise SyncError('writer_snapshot_changed')
+    return row
+
+
+def active_owner(row, device, generation, *, legacy=False):
+    owner = row.get('writer', {})
+    return (owner.get('device_id') == device and type(owner.get('generation')) is int and
+            owner['generation'] == generation and owner.get('state') == ('legacy' if legacy else 'active'))
+
+
+def source_manifest(state, registry, q):
+    from csl_canonical import strict_json
+    from csl_sync_providers import raw_files
+    headers = {'X-Vitral-Session-Writer': str(q['source_generation'])} if q['source_generation'] else {}
+    value = registry.call('GET', '/sessions/' + q['registry_session_id'] + '/package-manifest?' + urlencode({'snapshot_id': q['snapshot_id']}), headers=headers)
+    try:
+        if (set(value) != {'id', 'snapshot_id', 'manifest_json', 'server_time'} or
+                value['id'] != q['registry_session_id'] or value['snapshot_id'] != q['snapshot_id'] or
+                not isinstance(value['manifest_json'], str) or len(value['manifest_json'].encode('utf-8')) > 1024**2):
+            raise ValueError()
+        manifest = strict_json(value['manifest_json'])
+        entry = manifest_entry(q, manifest)
+        files = raw_files(q['provider'], q['native_id'])
+        expected = {(v['file_key'], v['relative_path'], v['role'], v['bytes'], v['sha256']) for v in entry['files']}
+        actual = {(v['file_key'], v['relative_path'], v['role'], v['size'], v['sha256']) for v in files}
+        local = state.session(q['provider'], q['native_id'])
+        if (not files or len(expected) != len(files) or expected != actual or
+                any(v['size'] != v['complete_length'] for v in files) or
+                local.get('status') != 'synced' or local.get('snapshot_id') != q['snapshot_id']):
+            raise SyncError('writer_snapshot_changed')
+        return manifest
+    except (ValueError, KeyError, TypeError, UnicodeError):
+        raise SyncError('writer_package_mismatch') from None
+
+
+def handoff_body(q):
+    return dict(request_id=q['request_id'], request_sha256=q['request_sha256'],
+                expected_snapshot_id=q['snapshot_id'], source_generation=q['source_generation'],
+                source_device_id=q['source_device_id'], target_device_id=q['target_device_id'])
+
+
+def handoff(registry, q, verb=None):
+    path = '/sessions/' + q['registry_session_id'] + '/writer/handoff/'
+    if verb:
+        value = registry.call('POST', path + verb, body=handoff_body(q), key=q['request_id'])
+    else:
+        value = registry.call('GET', path + q['request_id'] + '?request_sha256=' + q['request_sha256'])
+    expected = {k: q[k] for k in ('request_id', 'request_sha256', 'source_device_id', 'target_device_id', 'source_generation')}
+    expected.update(recording_id=q['registry_session_id'], snapshot_id=q['snapshot_id'], target_generation=q['source_generation'] + 1)
+    if (not isinstance(value, dict) or set(value) != set(expected) | {'state'} or
+            any(value[k] != v or type(value[k]) is not type(v) for k, v in expected.items()) or
+            value['state'] not in ('released', 'acquired')):
+        raise SyncError('invalid_writer_response')
+    return value
+
+
+def record_writer(state, q, phase, generation, **extra):
+    from csl_sync_writer import profile_binding, save_fence, writer_incarnation
+    local = state.session(q['provider'], q['native_id'])
+    local['writer'] = dict(endpoint=state.get('settings', {})['endpoint'], registry_id=q['registry_session_id'],
+        snapshot_id=q['snapshot_id'], account_id=q['account_id'], device_id=q['expected_device_id'],
+        request_id=q['request_id'], standalone_request=q['request_sha256'], generation=generation,
+        state=phase, **extra)
+    state.save_session(q['provider'], q['native_id'], local)
+    save_fence(q['provider'], q['native_id'], phase, profile_binding(state),
+               writer=writer_incarnation(local['writer']) if phase == 'active' else None)
+
+
+def verify_local_owner(state, q, *, completed=False):
+    from csl_sync_writer import check_fence, writer_incarnation
+    fence = check_fence(state, q['provider'], q['native_id'])
+    record = state.session(q['provider'], q['native_id']).get('writer', {})
+    if not fence or record.get('request_id') != q['request_id'] or record.get('standalone_request') != q['request_sha256']:
+        raise SyncError('writer_fenced')
+    if completed:
+        phase = 'released' if operation(q) == 'release' else 'active'
+        if fence['state'] != phase or record.get('state') != phase or record.get('generation') != response(q)['generation']:
+            raise SyncError('writer_fenced')
+        if phase == 'active' and fence.get('writer') != writer_incarnation(record): raise SyncError('writer_fenced')
+    return record
+
+
+def verify_completed(state, registry, q):
+    verify_local_owner(state, q, completed=True)
+    if operation(q) == 'release':
+        handoff(registry, q)  # acquired is also proof that the source remains released.
+    else:
+        row = remote_row(registry, q, snapshot=False)
+        if not active_owner(row, q['expected_device_id'], response(q)['generation']):
+            raise SyncError('writer_fenced')
+        if operation(q) == 'stage' and handoff(registry, q)['state'] != 'acquired':
+            raise SyncError('writer_fenced')
+    return response(q)
+
+
+def recover_local_publication(state, q):
+    """Finish only the local row-to-fence write belonging to this durable intent.
+
+    The native lock excludes another local writer. A conflicting active
+    incarnation is never replaced, even when an old operation journal exists.
+    """
+    from csl_sync_writer import check_fence, profile_binding, save_fence, writer_incarnation
+    record = state.session(q['provider'], q['native_id']).get('writer', {})
+    fence = check_fence(state, q['provider'], q['native_id'])
+    if (record.get('request_id') != q['request_id'] or record.get('standalone_request') != q['request_sha256'] or
+            record.get('registry_id') != q['registry_session_id'] or record.get('account_id') != q['account_id'] or
+            record.get('device_id') != q['expected_device_id'] or
+            record.get('endpoint') != state.get('settings', {}).get('endpoint')):
+        raise SyncError('writer_fenced')
+    phase = record.get('state')
+    if phase not in ('pending', 'publishing', 'active', 'releasing', 'released'):
+        raise SyncError('writer_fenced')
+    if fence and fence.get('writer') and fence['writer'] != writer_incarnation(record):
+        raise SyncError('writer_fenced')
+    save_fence(q['provider'], q['native_id'], phase, profile_binding(state),
+               writer=writer_incarnation(record) if phase == 'active' else None)
+    return record
+
+
+def execute(state, q):
+    from csl_sync_auth import Tokens
+    from csl_sync_http import Registry, HTTP
+    from csl_sync_writer import Writer, native_lock, check_fence
+    settings = state.get('settings', {})
+    if not settings.get('enabled'): raise SyncError('sign_in_required')
+    http = HTTP(timeout=7, attempts=1)
+    registry = Registry(settings['endpoint'], Tokens(state.root, settings, http=http, allow_inflight_replay=False), http=http)
+    if Writer(state, registry).attest(q['expected_device_id']) != q['account_id']:
+        raise SyncError('writer_device_required')
+    with native_lock(q['provider'], q['native_id']):
+        path = state.root / 'standalone-writer' / (q['request_id'] + '-' + operation(q) + '.json')
+        intent = binding(q)
+        previous = read_private_json(path)
+        if previous and (set(previous) != {'binding', 'state'} or previous['binding'] != intent or previous['state'] not in ('pending', 'complete')):
+            raise SyncError('writer_request_conflict')
+        if previous and previous['state'] == 'complete': return verify_completed(state, registry, q)
+        if q['action'] == 'readback': raise SyncError('writer_outcome_unknown', retryable=True)
+        fence = check_fence(state, q['provider'], q['native_id'])
+        local = state.session(q['provider'], q['native_id']).get('writer', {})
+        admitted = previous and local.get('request_id') == q['request_id'] and local.get('standalone_request') == q['request_sha256']
+        if admitted:
+            local = recover_local_publication(state, q)
+            verify_local_owner(state, q)
+            terminal = 'released' if operation(q) == 'release' else 'active'
+            if local.get('state') == terminal and local.get('generation') == response(q)['generation']:
+                # The process may have died after publishing the final native
+                # fence but before committing the completion journal. Verify
+                # current ownership without requiring the old snapshot: the
+                # watcher can already have uploaded a newer one at this point.
+                result = verify_completed(state, registry, q)
+                private_json(path, {'binding': intent, 'state': 'complete'}, durable=True)
+                return result
+        elif fence and fence['state'] != 'active' and not (operation(q) == 'stage' and fence['state'] == 'released'):
+            raise SyncError('writer_fenced')
+        if operation(q) == 'stage':
+            stage(state, registry, q, path, intent, admitted)
+        else:
+            probe(state, q)
+            if not admitted:
+                row = remote_row(registry, q)
+                if not active_owner(row, q['source_device_id'], q['source_generation'], legacy=operation(q) == 'adopt_legacy'):
+                    raise SyncError('writer_fenced')
+                if row.get('sync', {}).get('complete') is not True: raise SyncError('source_incomplete')
+                source_manifest(state, registry, q)
+                # Intent precedes local fence, which precedes every remote effect.
+                private_json(path, {'binding': intent, 'state': 'pending'}, durable=True)
+            if operation(q) == 'adopt_legacy':
+                record_writer(state, q, 'pending', 0)
+                result = registry.call('POST', '/sessions/' + q['registry_session_id'] + '/writer/acquire',
+                    body=dict(request_id=q['request_id'], expected_snapshot_id=q['snapshot_id'], expected_generation=0), key=q['request_id'])
+                if not active_owner({'writer': result}, q['expected_device_id'], 1): raise SyncError('invalid_writer_response')
+                row = remote_row(registry, q, snapshot=False)
+                if not active_owner(row, q['expected_device_id'], 1): raise SyncError('writer_fenced')
+                record_writer(state, q, 'active', 1)
+            else:
+                record_writer(state, q, 'releasing', q['source_generation'])
+                try: receipt = handoff(registry, q)
+                except SyncError as error:
+                    if error.status != 404: raise
+                    receipt = handoff(registry, q, 'release')
+                record_writer(state, q, 'released', q['source_generation'])
+        private_json(path, {'binding': intent, 'state': 'complete'}, durable=True)
+        return verify_completed(state, registry, q)
+
+
+def stage(state, registry, q, journal, intent, previous):
+    import zipfile
+    import csl_claude
+    from csl_provider_bundle import validate as validate_package
+    from csl_resume import safe_destination, same_bytes, verify_native_content
+    from csl_sync_providers import provider_home, _resolve, ProviderError
+    from csl_sync_writer import Writer
+    from csl_transfer import publish_session_file
+    from csl_sync_fs import flush_directory
+    cwd = Path(q['cwd'])
+    if not cwd.is_dir(): raise SyncError('native_cwd_missing')
+    receipt = handoff(registry, q)
+    if not previous and receipt['state'] != 'released': raise SyncError('writer_fenced')
+    row = remote_row(registry, q)
+    if receipt['state'] == 'acquired' and not active_owner(row, q['target_device_id'], q['source_generation'] + 1):
+        raise SyncError('writer_fenced')
+    # Refuse a pre-existing native target before reserving this new operation.
+    # A retry may reuse only files belonging to its already durable intent.
+    if not previous:
+        try:
+            _, existing = _resolve(q['provider'], q['native_id'], None)
+        except ProviderError as error:
+            if error.code != 'session_not_found': raise
+        else:
+            if existing.exists(): raise SyncError('native_destination_conflict')
+        private_json(journal, {'binding': intent, 'state': 'pending'}, durable=True)
+    record_writer(state, q, 'pending', q['source_generation'] + 1)
+    # Acquisition precedes scoped package access. Lost ACK recovery reads the
+    # same sealed request; no package or native file is admitted on uncertainty.
+    if receipt['state'] != 'acquired': receipt = handoff(registry, q, 'acquire')
+    if receipt['state'] != 'acquired': raise SyncError('invalid_writer_response')
+    if not active_owner(remote_row(registry, q), q['target_device_id'], q['source_generation'] + 1):
+        raise SyncError('writer_fenced')
+    with tempfile.TemporaryDirectory(prefix='standalone-', dir=state.root) as directory:
+        directory = Path(directory)
+        package = directory / 'registry.zip'
+        with package.open('xb') as output:
+            os.chmod(package, 0o600)
+            registry.download('/sessions/' + q['registry_session_id'] + '/package?' + urlencode(
+                {k: q[k] for k in ('snapshot_id', 'request_id', 'request_sha256')}), output, 4 * 1024**3,
+                headers={'X-Vitral-Session-Writer': str(q['source_generation'] + 1)})
+        try:
+            with zipfile.ZipFile(package) as archive:
+                manifest = validate_package(archive)
+                entry = manifest_entry(q, manifest)
+                try: _, target = _resolve(q['provider'], q['native_id'], None)
+                except ProviderError as error:
+                    if error.code != 'session_not_found': raise
+                    if q['provider'] == 'claude': target = csl_claude.target_path(q['native_id'], cwd)
+                    else:
+                        stamp = datetime.fromisoformat(manifest['created_at'].replace('Z', '+00:00'))
+                        if stamp.tzinfo is None: raise SyncError('invalid_native_timestamp')
+                        stamp = stamp.astimezone(timezone.utc).strftime('%Y-%m-%dT%H-%M-%S')
+                        target = provider_home('codex') / 'sessions' / stamp[:4] / stamp[5:7] / stamp[8:10] / ('rollout-' + stamp + '-' + q['native_id'] + '.jsonl')
+                # A target already present before this operation could be live;
+                # no overwrite/adoption without its own durable staged intent.
+                if target.exists() and not previous: raise SyncError('native_destination_conflict')
+                companion = target.with_suffix('') if q['provider'] == 'claude' else target.parent / q['native_id']
+                plans = []
+                for i, item in enumerate(entry['files']):
+                    primary = item['file'] == entry['primary']
+                    destination = target if primary else companion / item['relative_path'].removeprefix('session/')
+                    safe_destination(destination, provider_home(q['provider']))
+                    local = directory / str(i)
+                    with archive.open(item['file']) as source, local.open('xb') as output:
+                        os.chmod(local, 0o600)
+                        while chunk := source.read(1024**2): output.write(chunk)
+                    if primary: verify_native_content(local, q['provider'], q['native_id'])
+                    if destination.exists() and not same_bytes(destination, item['sha256']): raise SyncError('native_destination_conflict')
+                    plans.append((primary, local, destination, item['sha256']))
+        except (ValueError, zipfile.BadZipFile, KeyError): raise SyncError('writer_package_mismatch') from None
+        record_writer(state, q, 'publishing', q['source_generation'] + 1)
+        for _, local, destination, digest in sorted(plans):
+            safe_destination(destination, provider_home(q['provider']))
+            if not destination.exists(): publish_session_file(local, destination)
+            if not same_bytes(destination, digest): raise SyncError('native_destination_conflict')
+            flush_directory(destination.parent)
+        Writer(state, registry).published(q['provider'], q['native_id'])
+        state.select(q['provider'], q['native_id'], True)

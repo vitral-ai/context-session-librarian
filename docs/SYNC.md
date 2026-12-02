@@ -304,7 +304,9 @@ settings yield null command/argv. Short status prints “Sign in again”
 with that command. `refresh_outcome_unknown` is not retried or cleared by status.
 A profile requiring recovery reports `paired: false` until sign-in succeeds.
 
-`collector.watch_pid` is optional: it identifies the foreground watch supervisor,
+`collector.watch_pid` and `collector.watch_birth` are optional and emitted together
+from the same verified owner observation. The birth value is the opaque native
+JSON tuple; callers must preserve it exactly. The PID identifies the foreground watch supervisor,
 not its pass worker or a platform service by name. It is emitted only with a busy
 installation lock and a matching live OS process creation identity. Linux uses
 boot ID plus process start ticks; Windows uses process creation time. macOS uses
@@ -313,6 +315,51 @@ microseconds), refusing partial reads and exited processes. Unsupported or
 inaccessible process identity omits the field.
 Installers must compare it to their actual service PID, not infer service ownership
 from `running`. Status is a point-in-time observation, not a process lease.
+
+### Standalone writer mutations with a running watcher
+
+The installed Host uses `csl sync --home PROFILE standalone-writer --json-stdin`
+for fixed `adopt_legacy`, `release`, `stage` and `readback` operations. This command
+requires the existing signed-in personal profile and its verified running watcher.
+The watcher retains its lifetime `collector.lock` and serializes a fixed worker
+between sync passes, passing that same native lock to the worker. The worker also
+takes the provider's native writer lock. The Host keeps its launch exclusion but
+must release its native writer lock before calling CSL. No second writer or
+unlocked direct-execution fallback is admitted.
+
+Requests are closed JSON objects of at most 16 KiB. They bind the exact watcher
+PID/birth, Host/account/device/setup identity, provider/native ID, Registry recording,
+snapshot and canonical native-package manifest SHA-256, request UUID/digest, source
+generation and source/target devices. Source mutations include a stopped keeper
+proof; stage includes a Host-selected absolute working directory. Readback includes
+`readback_action` and the original operation's fields. The exact codec is defined
+in `csl_standalone_writer.validate`; unknown fields are refused.
+
+The Host writes private `PROFILE/standalone-host.json` atomically with only
+`schema_version: 1`, absolute canonical `host_home` and `host_binary`. CSL requires
+the binary to be the installed `vitral-host` (`vitral-host.exe` on Windows) within
+that private home. It invokes only `standalone-keeper-receipt --provider PROVIDER
+--native-id UUID` with `VITRAL_TUNNEL_HOME` pinned to that home. The returned Host,
+environment, collector account/device/setup and full stopped proof must match.
+There is no executable, package path or endpoint supplied by a browser request.
+
+Legacy adoption is original-device generation 0 to 1. Cross-device release/stage
+requires a positive source generation and the Registry's target-bound handoff
+receipt; a legacy source must first adopt and settle a fresh generation-1 snapshot.
+Source native bytes must match the settled authoritative package manifest. Stage
+validates that exact package and publishes the same native ID without overwriting
+conflicting bytes. It durably records the exact intent and local fence, then acquires only the receipt's authorized target generation before fetching the scoped ZIP. A lost acquire response is recovered through that same request's readback; a failed ZIP read retries under the already acquired generation. Native files are published only after ZIP validation.
+
+Success emits only the closed identity/digest/state receipt (`adopted`, `released`
+or `staged`). Failure leaves stdout empty; exit 75 means retryable or unresolved,
+and exit 1 means refusal. Queue admission lasts 60 seconds, the serialized worker
+has a 120-second budget, and the client waits at most 190 seconds. A worker is
+terminated and reaped before the watcher starts another pass. A timeout or lost
+reply is `writer_outcome_unknown`: keep the exact request UUID/digest and use
+readback or retry that request. Never issue a new UUID to recover an unknown
+outcome. Readback never acquires, releases, stages or launches; pending/unknown
+operations remain unresolved. Completed replay verifies current ownership and can
+survive a newer snapshot from the same writer.
 
 Titles use the latest nonblank native thread title: Codex's local
 `session_index.jsonl` entry (latest parsed `updated_at` instant, last row on ties), otherwise its
