@@ -262,6 +262,23 @@ class CLITests(unittest.TestCase):
                          "& 'C:\\Program Files\\Python\\python.exe' '-E' "
                          "'C:\\Owner''s files\\csl' 'sync' '--label' 'Owner''s collector'")
 
+    @unittest.skipUnless(os.name == 'nt', 'PowerShell execution requires Windows')
+    def test_powershell_retry_executes_with_spaced_script_path(self):
+        import shutil
+        import subprocess
+        from csl_sync import sign_in_retry_command
+        shell = shutil.which('pwsh') or shutil.which('powershell')
+        self.assertIsNotNone(shell)
+        script = self.home / "Owner's spaced folder" / 'retry fixture.py'
+        script.parent.mkdir()
+        script.write_text('import json, sys; print(json.dumps(sys.argv[1:]))', encoding='utf-8')
+        argv = [sys.executable, '-E', str(script), '--label', "Owner's collector"]
+        result = subprocess.run([shell, '-NoProfile', '-NonInteractive', '-Command',
+                                 sign_in_retry_command(argv, windows=True)],
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), argv[3:])
+
     def test_slow_browser_launcher_does_not_block_approval_wait(self):
         import threading
         from csl_sync import launch_collector_browser
