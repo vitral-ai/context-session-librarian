@@ -12,6 +12,7 @@ import stat
 import sys
 import tempfile
 import time
+import threading
 import urllib.parse
 import webbrowser
 
@@ -26,6 +27,28 @@ WARNING = ('Raw sync uploads the complete transcript bytes and supported compani
            'including any secrets they contain. It does not scrub or encrypt them for the registry. '
            'Only enable it for a registry and account you trust. Nothing syncs until you sign in and run sync.')
 
+
+
+def sign_in_retry_command(argv, windows=None):
+    if windows is None:
+        windows = os.name == 'nt'
+    if windows:
+        # PowerShell needs the call operator for a quoted executable path.
+        return '& ' + ' '.join("'" + arg.replace("'", "''") + "'" for arg in argv)
+    return shlex.join(argv)
+
+
+def launch_collector_browser(url):
+    # Desktop launchers can block. They must not delay callback handling,
+    # progress or the approval deadline. No worker output may outlive sign-in.
+    def launch():
+        try:
+            webbrowser.open(url)
+        except (webbrowser.Error, OSError):
+            pass
+    worker = threading.Thread(target=launch, daemon=True)
+    worker.start()
+    return worker
 
 
 def recovery_action(state, settings, authentication):
@@ -235,13 +258,9 @@ def command(args, csl):
                     print('COLLECTOR sign-in URL (open this link if the browser does not appear):\n' + url,
                           file=sys.stderr, flush=True)
                     print('This collector uses a browser link; no user code is required.', file=sys.stderr, flush=True)
-                    try:
-                        opened = webbrowser.open(url)
-                    except (webbrowser.Error, OSError):
-                        opened = False
-                    print('Browser open requested.' if opened else
-                          'Could not open a browser automatically; open the COLLECTOR sign-in URL above.',
+                    print('Requesting browser open; if it does not appear, open the COLLECTOR sign-in URL above.',
                           file=sys.stderr, flush=True)
+                    launch_collector_browser(url)
                     return True  # Manual approval can still complete the loopback flow.
                 options['browser'] = open_collector_browser
                 authorization_file = state.root / 'authorization.json'
@@ -317,7 +336,7 @@ def command(args, csl):
             # Guided setup may invoke the checkout directly without installing csl on PATH.
             retry = [sys.executable, '-E', str(Path(__file__).resolve().with_name('csl'))] + recovery['argv'][1:]
             retry += ['--sign-in-timeout', str(getattr(args, 'sign_in_timeout', 180))]
-            retry_command = subprocess.list2cmdline(retry) if os.name == 'nt' else shlex.join(retry)
+            retry_command = sign_in_retry_command(retry)
             print("sign_in_timeout: the code expired or wasn't approved; run " + retry_command + ' to try again',
                   file=sys.stderr, flush=True)
         print(json.dumps({'state': 'stopped', 'error': error.code, 'retryable': error.retryable}), file=sys.stderr)

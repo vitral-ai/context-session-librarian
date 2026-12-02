@@ -242,12 +242,45 @@ class CLITests(unittest.TestCase):
                 self.assertIn('no user code is required', err.getvalue())
                 self.assertIn('41s remaining', err.getvalue())
                 line = next(line for line in err.getvalue().splitlines() if line.startswith('sign_in_timeout:'))
-                retry = shlex.split(line.split('; run ', 1)[1].removesuffix(' to try again'))
+                formatted = line.split('; run ', 1)[1].removesuffix(' to try again')
+                if os.name == 'nt':
+                    self.assertTrue(formatted.startswith("& '"))
+                    retry = [part.replace("''", "'") for part in formatted[3:-1].split("' '")]
+                else:
+                    retry = shlex.split(formatted)
                 self.assertEqual(retry[:3], [sys.executable, '-E', str(Path(__file__).resolve().parents[1]/'csl')])
                 self.assertEqual(retry[3:7], ['sync', '--home', str(self.home), 'sign-in'])
                 for flag, value in (('--client-id', 'public client'), ('--label', 'Collector fixture'), ('--callback-port', '8765'), ('--sign-in-timeout', '42')):
                     self.assertEqual(retry[retry.index(flag)+1], value)
                 self.assertFalse((self.home/'credentials.json').exists())
+
+    def test_powershell_retry_quotes_spaced_paths_and_apostrophes(self):
+        from csl_sync import sign_in_retry_command
+        argv = [r"C:\Program Files\Python\python.exe", '-E',
+                r"C:\Owner's files\csl", 'sync', '--label', "Owner's collector"]
+        self.assertEqual(sign_in_retry_command(argv, windows=True),
+                         "& 'C:\\Program Files\\Python\\python.exe' '-E' "
+                         "'C:\\Owner''s files\\csl' 'sync' '--label' 'Owner''s collector'")
+
+    def test_slow_browser_launcher_does_not_block_approval_wait(self):
+        import threading
+        from csl_sync import launch_collector_browser
+        entered, release = threading.Event(), threading.Event()
+        def slow_open(url):
+            entered.set()
+            release.wait(5)
+            return True
+        with patch('csl_sync.webbrowser.open', side_effect=slow_open):
+            worker = launch_collector_browser('https://example.test/authorize')
+            try:
+                self.assertTrue(entered.wait(1))
+                self.assertTrue(worker.is_alive())
+                self.assertTrue(worker.daemon)
+                # Control has returned while the launcher is still blocked:
+                # the caller can handle callbacks/progress and expire normally.
+            finally:
+                release.set()
+                worker.join(1)
 
     def test_manual_browser_url_is_private_not_logged_and_removed_after_flow(self):
         args=argparse.Namespace(sync_home=self.home,sync_action='sign-in',endpoint='http://127.0.0.1:1/v1',

@@ -71,6 +71,33 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(self.forms, [])
         self.assertFalse(tokens.path.exists())
 
+    def test_slow_desktop_launcher_does_not_delay_real_timeout(self):
+        from unittest.mock import patch
+        from csl_sync import launch_collector_browser
+        entered, release = threading.Event(), threading.Event()
+        workers, progress = [], []
+        def slow_open(url):
+            entered.set()
+            release.wait(5)
+            return True
+        def browser(url):
+            workers.append(launch_collector_browser(url))
+            self.assertTrue(entered.wait(1))
+            return True
+        tokens = Tokens(self.state.root, self.config)
+        with patch('csl_sync.webbrowser.open', side_effect=slow_open):
+            try:
+                with self.assertRaisesRegex(SyncError, 'sign_in_timeout'):
+                    tokens.sign_in(browser=browser, timeout=.01, progress=progress.append)
+                self.assertTrue(progress)
+                self.assertTrue(workers[0].is_alive())
+                self.assertFalse(tokens.path.exists())
+                self.assertEqual(self.forms, [])
+            finally:
+                release.set()
+                for worker in workers:
+                    worker.join(1)
+
     def rotating(self, grace):
         owner=self
         class FakeHTTP:
