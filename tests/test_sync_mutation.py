@@ -55,6 +55,22 @@ class MutationTests(unittest.TestCase):
         # Python considers True == 1: receipt validation must also compare types.
         with self.assertRaises(SyncError): writer.validate_response(q, bad)
 
+    def test_standalone_windows_exit_status_preserves_uint32(self):
+        for identity, allowed, refused in (
+                ('windows:12345', (0, 255, 256, 3221225477, 4294967295), (-1, 4294967296, True)),
+                ('linux:12345', (0, 255), (-1, 256, 4294967295, True)),
+                ('darwin:12345', (0, 255), (-1, 256, 4294967295, True)),
+                ('fixture:12345', (0, 255), (-1, 256, 4294967295, True))):
+            for code in allowed + refused:
+                with self.subTest(identity=identity, code=code):
+                    q = request()
+                    q['stopped_proof']['process']['start_identity'] = identity
+                    q['stopped_proof']['end']['exit_status'] = code
+                    if code in allowed and type(code) is int:
+                        self.assertEqual(writer.validate(q)['stopped_proof']['end']['exit_status'], code)
+                    else:
+                        with self.assertRaises(SyncError): writer.validate(q)
+
     def test_snapshot_ids_are_exact_bounded_utf8_and_query_encoded(self):
         from urllib.parse import parse_qs, urlsplit
         for value in ('source-checkpoint', 'opaque /?&# +é', 'é'*256):

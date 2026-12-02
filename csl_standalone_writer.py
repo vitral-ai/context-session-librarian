@@ -48,7 +48,8 @@ def stopped(value):
                 type(value['process']['pid']) is not int or not 1 <= value['process']['pid'] <= 2147483647 or
                 not matches(r'[a-z0-9._:-]{1,128}', value['process']['start_identity']) or
                 set(value['end']) != {'exited_at', 'exit_status'} or
-                type(value['end']['exit_status']) is not int or not 0 <= value['end']['exit_status'] <= 255 or
+                type(value['end']['exit_status']) is not int or
+                not 0 <= value['end']['exit_status'] <= (4294967295 if value['process']['start_identity'].startswith('windows:') else 255) or
                 not matches(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z', value['end']['exited_at'])):
             return False
         return datetime.fromisoformat(value['end']['exited_at'].replace('Z', '+00:00')).utcoffset().total_seconds() == 0
