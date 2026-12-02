@@ -11,6 +11,23 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  macos-watch:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        python: ['3.11', '3.13']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Verify native Darwin process identity and watcher ownership
+        run: python -m unittest discover -s tests -p test_sync_watch_darwin.py -v
+      - name: Verify watcher and status integration
+        run: |
+          python -m unittest discover -s tests -p test_sync_watch.py -v
+          python -m unittest discover -s tests -p test_sync_cli.py -v
   windows-cli:
     runs-on: windows-latest
     steps:

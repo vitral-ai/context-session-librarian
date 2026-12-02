@@ -17,6 +17,49 @@ WATCH_TERMINAL_EXIT = 78
 AUTH_ERRORS = {'sign_in_required', 'credential_revoked', 'session_revoked', 'refresh_outcome_unknown'}
 
 
+def darwin_process_birth(pid):
+    """Read the public libproc ABI, retaining the kernel's full start timeval."""
+    import ctypes
+
+    class BSDInfo(ctypes.Structure):
+        # sys/proc_info.h: struct proc_bsdinfo (PROC_PIDTBSDINFO).
+        _fields_ = [(name, ctypes.c_uint32) for name in (
+            'flags', 'status', 'xstatus', 'pid', 'ppid', 'uid', 'gid',
+            'ruid', 'rgid', 'svuid', 'svgid', 'reserved')]
+        _fields_ += [('comm', ctypes.c_char * 16), ('name', ctypes.c_char * 32)]
+        _fields_ += [(name, ctypes.c_uint32) for name in (
+            'nfiles', 'pgid', 'pjobc', 'tdev', 'tpgid')]
+        _fields_ += [('nice', ctypes.c_int32), ('start_sec', ctypes.c_uint64),
+                     ('start_usec', ctypes.c_uint64)]
+
+    if pid > 0x7fffffff:
+        return None
+    libproc = ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True)
+    libproc.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+                                    ctypes.c_void_p, ctypes.c_int]
+    libproc.proc_pidinfo.restype = ctypes.c_int
+    info = BSDInfo()
+    if libproc.proc_pidinfo(pid, 3, 0, ctypes.byref(info), ctypes.sizeof(info)) != ctypes.sizeof(info):
+        return None
+    # SZOMB and PROC_FLAG_INEXIT; never attribute an exited process.
+    if (info.pid != pid or info.status == 5 or info.flags & 4 or
+            not info.start_sec or info.start_usec >= 1_000_000):
+        return None
+    libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+    libc.sysctlbyname.argtypes = [ctypes.c_char_p, ctypes.c_void_p,
+                                 ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
+    libc.sysctlbyname.restype = ctypes.c_int
+    boot = ctypes.create_string_buffer(37)
+    size = ctypes.c_size_t(ctypes.sizeof(boot))
+    if (libc.sysctlbyname(b'kern.bootsessionuuid', boot, ctypes.byref(size), None, 0) != 0 or
+            size.value != 37 or boot.raw[-1:] != b'\0'):
+        return None
+    boot_id = boot.value.decode('ascii').lower()
+    if not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', boot_id):
+        return None
+    return ['darwin', boot_id, info.start_sec, info.start_usec]
+
+
 def process_birth(pid):
     """Exact OS process incarnation, or None; never fall back to kill(pid, 0)."""
     if type(pid) is not int or pid <= 0: return None
@@ -26,6 +69,8 @@ def process_birth(pid):
             if fields[0] in ('Z', 'X'): return None
             boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
             return ['linux', boot, fields[19]]
+        if sys.platform == 'darwin':
+            return darwin_process_birth(pid)
         if WINDOWS:
             import ctypes
             from ctypes import wintypes
@@ -47,7 +92,7 @@ def process_birth(pid):
                 return ['windows', (created.dwHighDateTime << 32) | created.dwLowDateTime]
             finally:
                 kernel.CloseHandle(handle)
-    except (OSError, ValueError, IndexError):
+    except (OSError, ValueError, IndexError, AttributeError):
         pass
     return None
 
