@@ -22,6 +22,7 @@ Every request carries `v` (1) and `op`.
 | `list` | none | any assignment |
 | `get` | `secret`, `pub` | `use`, type `stored` |
 | `code` | `secret`, `pub` | `code` (or `use`), type `totp` / `received` / `person` |
+| `login.codex` | `code` (`^[A-Z0-9]{4}-[A-Z0-9]{5}$`), `request_id` | `use` on collection `codex-login` |
 | `admin.role.put` | `role`, `grants: [{collection, mode}]`, `coordinator_assignable` | owner |
 | `admin.role.delete` | `role` | owner |
 | `admin.role.list` | none | owner, delegate |
@@ -102,6 +103,20 @@ arrives later on the caller's inbox subject
 `_INBOX.csl.<tenant>.<caller>.secrets.<request_id>` as a sealed reply sealed to
 the same `pub`. (Phase D; the kit keeps the private key in memory only while it
 waits, bounded.)
+
+## `login.codex` (phase C, U4)
+
+The kit runs `codex login --device-auth` on the target and sends the 9-character
+device code. The kit subscribes to `_INBOX.csl.<tenant>.<caller>.secrets.<request_id>`
+before sending. csl-secrets checks the grant (forks and the person identity hold none),
+replies at once `{"v": 1, "request_id": ..., "pending": true}`, and forwards
+`{target, code, request_id}` as a plain request on `csl.<tenant>.approve.codex` to the
+approver (a service user signed in to the plan account in its own browser profile).
+The approver replies once `{state, message}`; a timeout becomes `failed`.
+csl-secrets then publishes the final `{"v": 1, "request_id": ..., "state":
+"approved|person_needed|failed", "message": ...}` to that inbox subject. The kit
+waits at most 5 minutes (the device code's life). A malformed code is `bad_request`.
+Audit and logs keep `request_id` and an 8-hex sha256 prefix of the code, never the code.
 
 ## Ingestion (`admin.put`, `admin.rotate`)
 
