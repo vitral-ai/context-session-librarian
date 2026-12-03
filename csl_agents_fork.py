@@ -91,13 +91,14 @@ def local_fork(args, send, source, new, request):
                                  if os.environ.get('CSL_NATS_MACHINE_CONFIG') else None)
     if metadata is None or not Path(metadata).expanduser().is_file():
         raise BridgeError("Set CSL_NATS_MACHINE_CONFIG or --metadata to this machine's metadata file")
+    # Every check runs before the fork exists: a fork that cannot be registered would be left behind.
+    coordinator = request.get('coordinator') or next(iter(row.get('coordinators') or []), None)
+    if not coordinator:
+        return {'state': 'failed', 'step': 'validate', 'detail': 'the source has no coordinator; give --coordinator'}
     forked = fork_local(metadata, args.nats_config, source, new)
     if not isinstance(forked, dict) or forked.get('state') == 'failed' or not forked.get('session'):
         step = forked.get('step', 'native_fork') if isinstance(forked, dict) else 'native_fork'
         return {'state': 'failed', 'step': step}
-    coordinator = request.get('coordinator') or next(iter(row.get('coordinators') or []), None)
-    if not coordinator:
-        return {'state': 'failed', 'step': 'validate', 'detail': 'the source has no coordinator; give --coordinator'}
     args.metadata, args.role, args.delivery = metadata, None, None
     result = issue_onboard(args, {'action': 'onboard', 'name': new, 'cli': 'claude', 'machine': row['machine'],
                                   'thread': forked['session'], 'coordinator': coordinator,

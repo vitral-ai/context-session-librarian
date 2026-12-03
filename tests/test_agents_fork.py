@@ -113,7 +113,7 @@ class ForkTests(unittest.TestCase):
 
     def test_laptop_needs_coordinator_without_status(self):
         status, _, _ = self.run_fork(self.laptop_replies(), route='--delegate-creds', extra=('--metadata', self.metadata),
-                                     fork_local=lambda *a: {'state': 'ready', 'session': NEW},
+                                     fork_local=lambda *a: self.fail('forked before the coordinator check'),
                                      issue=lambda *a: self.fail('issued'))
         self.assertIn('give --coordinator', str(status))
 
