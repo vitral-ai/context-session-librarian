@@ -53,7 +53,7 @@ class FakeSession:
             raise self.error
         return self.replies.pop(0)
 
-    def pending_request(self, body, request_id, timeout):
+    def pending_request(self, body, request_id, timeout, on_interim=None):
         return self.request(body)
 
     def requests(self, bodies):
@@ -494,8 +494,6 @@ class SealingTests(unittest.TestCase):
             self.assertEqual((kind, value.decode(), expires),
                              (expected['kind'], expected['value'], expected['expires_at']), producer)
 
-if __name__ == '__main__':
-    unittest.main()
 
 
 class RuntimeIdentityTests(unittest.TestCase):
@@ -739,7 +737,8 @@ class PendingRequestTests(unittest.TestCase):
         self.assertEqual(result['state'], 'approved')
         self.assertEqual(events[0], ('subscribe', '_INBOX.csl.vi.aa.secrets.rid'))
         self.assertEqual(events[1], ('request', 'login.codex'))
-        self.assertEqual(events[2], ('wait', 300))
+        self.assertEqual(events[2][0], 'wait')
+        self.assertAlmostEqual(events[2][1], 300, delta=1)
         self.assertEqual(events[-1], ('unsubscribe',))
 
     def test_direct_final_reply_needs_no_wait(self):
@@ -752,3 +751,76 @@ class PendingRequestTests(unittest.TestCase):
             self.run_pending({'pending': True}, {'error': 'not_assigned', 'message': 'no grant'})
         with self.assertRaisesRegex(kit.KitError, 'No final reply in time'):
             self.run_pending({'pending': True})
+
+    def test_interim_person_wait_is_reported_and_the_wait_goes_on(self):
+        messages = iter([{'v': 1, 'request_id': 'rid', 'state': 'person_wait', 'page': 'captcha', 'wait_seconds': 600},
+                         {'v': 1, 'request_id': 'rid', 'state': 'approved', 'message': 'approved'}])
+        seen = []
+
+        class Subscription:
+            async def next_msg(self, timeout):
+                return types.SimpleNamespace(data=json.dumps(next(messages)).encode())
+
+            async def unsubscribe(self):
+                pass
+
+        class Connection:
+            async def subscribe(self, subject):
+                return Subscription()
+
+        client = types.SimpleNamespace(connection=Connection(), inbox='_INBOX.csl.vi.aa')
+
+        async def request(operation, body, **_):
+            return {'pending': True, 'request_id': 'rid'}
+        client.request = request
+        session = kit.Session(types.SimpleNamespace())
+
+        def route(operation, bodies):
+            import asyncio
+            return asyncio.run(operation(client))
+        with mock.patch.object(session, 'run', route):
+            result = session.pending_request({'op': 'login.codex'}, 'rid', 900, on_interim=seen.append)
+        self.assertEqual(result['state'], 'approved')
+        self.assertEqual([notice['state'] for notice in seen], ['person_wait'])
+
+
+class PersonNoticeTests(unittest.TestCase):
+    NOTICE = {'v': 1, 'request_id': 'rid', 'state': 'person_wait', 'page': 'captcha', 'account': 'plan@example.test',
+              'wait_seconds': 600, 'hint': 'ssh -L 5900:127.0.0.1:5900 approver-vm'}
+
+    def test_text_names_account_page_wait_and_hint(self):
+        line = kit.person_notice_text(self.NOTICE, 'rid')
+        for part in ('Cloudflare check (captcha)', 'account plan@example.test', 'request rid', 'within 10 min',
+                     'view: ssh -L 5900:127.0.0.1:5900 approver-vm'):
+            self.assertIn(part, line)
+        self.assertNotIn('\n', kit.person_notice_text({**self.NOTICE, 'hint': 'a\nb'}, 'rid'))
+
+    def test_urgent_csl_notice_to_the_coordinator(self):
+        calls = []
+        session = types.SimpleNamespace(args=types.SimpleNamespace())
+        with mock.patch.object(kit, 'resolve_route', lambda args: ('/c', 'cx-one')), \
+                mock.patch.object(kit, 'runtime_entries', lambda path: {}), \
+                mock.patch('subprocess.Popen', lambda argv, **kw: calls.append(argv)):
+            kit.send_person_notice(session, 'comms-orchestrator', 'LINE')
+        argv = calls[0]
+        self.assertEqual(argv[2:], ['send', '--from', 'cx-one', '--to', 'comms-orchestrator', '--nats-config', '/c',
+                                    '--urgent', '--reason', 'approval', '--text', 'LINE'])
+
+    def test_runtime_identity_only_prints(self):
+        calls = []
+        session = types.SimpleNamespace(args=types.SimpleNamespace())
+        with mock.patch.object(kit, 'resolve_route', lambda args: ('/c', 'rt-one')), \
+                mock.patch.object(kit, 'runtime_entries', lambda path: {'rt-one': '/creds'}), \
+                mock.patch('subprocess.Popen', lambda argv, **kw: calls.append(argv)):
+            kit.send_person_notice(session, 'comms-orchestrator', 'LINE')
+        self.assertEqual(calls, [])
+
+    def test_send_failure_says_so(self):
+        session = types.SimpleNamespace(args=types.SimpleNamespace())
+        err = io.StringIO()
+        with mock.patch.object(kit, 'resolve_route', side_effect=OSError('x')), contextlib.redirect_stderr(err):
+            kit.send_person_notice(session, 'comms-orchestrator', 'LINE')
+        self.assertIn('could not notify comms-orchestrator', err.getvalue())
+
+if __name__ == '__main__':
+    unittest.main()

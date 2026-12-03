@@ -26,6 +26,8 @@ CODE = re.compile(r'^[A-Z0-9]{4}-[A-Z0-9]{5}$')
 SUBJECT, QUEUE = 'approve.codex', 'codex-approver'
 REPLY_WITHIN, MAX_STEPS, PAGE_SETTLE = 280, 24, 15
 REREADS, REREAD_SECONDS = 3, 3
+# Cloudflare checks a person may complete in the approver's own browser (viewed over an SSH tunnel); never automated.
+PERSON_KINDS, PERSON_POLL = ('security_wait', 'captcha'), 5
 PROCEDURE = Path(__file__).resolve().parent / 'signin' / 'openai-codex-device.json'
 
 
@@ -104,6 +106,12 @@ class PlanSecrets:
             raise BridgeError('The plan password secret has no account tag')
         return account
 
+    def notice(self, notice):
+        """login.codex.notice on the approver's own ctl.secrets; csl-secrets relays it to the request's target."""
+        import csl_secrets_kit as kit
+
+        return kit.Session(self.args).request({'op': 'login.codex.notice', **notice})
+
     def value(self, step):
         """bytearray value for step (password: get; totp: code); the caller wipes it."""
         import csl_secrets_kit as kit
@@ -118,8 +126,10 @@ class PlanSecrets:
 class Approver:
     """Drives one approval at a time through a Browser (see PlaywrightBrowser) and the L6 procedure."""
 
-    def __init__(self, browser, secrets, procedure, *, log=None, evidence=None, clock=time.monotonic):
+    def __init__(self, browser, secrets, procedure, *, log=None, evidence=None, clock=time.monotonic,
+                 person_wait=0, notify=None):
         self.browser, self.secrets, self.procedure = browser, secrets, procedure
+        self.person_wait, self.notify = person_wait, notify
         self.log = log or (lambda record: print(json.dumps(record, sort_keys=True), file=sys.stderr, flush=True))
         self.evidence, self.clock = evidence, clock
         self.lock = asyncio.Lock()
@@ -141,14 +151,16 @@ class Approver:
                 return self.finish(request_id, target, code, 'failed', 'approver error', type(error).__name__)
         messages = {'approved': 'approved',
                     'person_needed': f'OpenAI asked for a person check ({kind})'}
+        if kind.endswith('_unanswered'):
+            messages['person_needed'] = f'the person check was not completed in time ({kind[:-11]})'
         return self.finish(request_id, target, code, state, messages.get(state, f'stopped at {kind}'), kind)
 
     async def run(self, code, request_id, started):
         page = await self.browser.open(self.procedure['start_url'])
         try:
-            seen, rereads = [], 0
+            seen, rereads, person_asked = [], 0, False
             for _ in range(MAX_STEPS):
-                if self.clock() - started > REPLY_WITHIN:
+                if self.clock() - started > REPLY_WITHIN + (self.person_wait if person_asked else 0):
                     return 'failed', 'timeout'
                 rule = classify(self.procedure, await page.url(), await page.text(), page.present_now)
                 if rule is None and rereads < REREADS:
@@ -165,6 +177,12 @@ class Approver:
                 if rule is None or rule.get('outcome'):
                     if rule is None or rule['outcome'] != 'approved':
                         await self.keep_evidence(page, request_id, kind)
+                    if kind in PERSON_KINDS and self.person_wait and not person_asked:
+                        person_asked = True
+                        if await self.person_check(page, request_id, kind):
+                            seen = [entry for entry in seen if entry not in PERSON_KINDS]
+                            continue
+                        return 'person_needed', f'{kind}_unanswered'
                     return (rule['outcome'] if rule else 'failed'), kind
                 if not allowed(self.procedure, await page.url()):
                     await self.keep_evidence(page, request_id, 'foreign_host')
@@ -173,13 +191,19 @@ class Approver:
                     # Passive only: a check that clears by itself. Never clicked or solved; if it stays, a person decides.
                     if seen.count(kind) > rule.get('max_waits', 6):
                         await self.keep_evidence(page, request_id, kind)
+                        if self.person_wait and not person_asked:
+                            person_asked = True
+                            if await self.person_check(page, request_id, kind):
+                                seen = [entry for entry in seen if entry not in PERSON_KINDS]
+                                continue
+                            return 'person_needed', f'{kind}_unanswered'
                         return 'person_needed', kind
                     await page.pause(rule.get('wait_seconds', 5))
                     continue
                 if seen.count(kind) > 2:
                     await self.keep_evidence(page, request_id, kind)
                     return 'failed', f'{kind}_repeated'
-                if rule.get('step') and not self.secrets.has(rule['step']):
+                if rule.get('step') and not await asyncio.to_thread(self.secrets.has, rule['step']):
                     # No stored secret for this step (e.g. 2FA on an account without a totp row): a person decides.
                     return 'person_needed', f'{kind}_no_secret'
                 await self.act(page, rule, code)
@@ -187,6 +211,38 @@ class Approver:
             return 'failed', 'too_many_steps'
         finally:
             await page.close()
+
+    async def person_check(self, page, request_id, kind):
+        """Keep the page open for a person to complete the check in this browser; True once it has moved on.
+
+        Only reads the page: nothing here clicks, types or solves anything. One notice per request.
+        """
+        self.log({'event': 'codex_person_check', 'request_id': request_id, 'page': kind,
+                  'wait_seconds': self.person_wait})
+        if self.notify:
+            # One notice through csl-secrets, which relays it to the requester's inbox; the outcome is logged.
+            notice = {'request_id': request_id, 'page': kind, 'wait_seconds': self.person_wait}
+            try:
+                notice['account'] = await asyncio.to_thread(self.secrets.account)
+            except Exception:
+                pass  # the notice still goes out without the account
+            try:
+                await asyncio.to_thread(self.notify, notice)
+                self.log({'event': 'codex_person_notice', 'request_id': request_id, 'delivered': True})
+            except Exception as error:
+                self.log({'event': 'codex_person_notice', 'request_id': request_id, 'delivered': False,
+                          'error': getattr(error, 'code', None) or type(error).__name__})
+        deadline = self.clock() + self.person_wait
+        while self.clock() < deadline:
+            await page.pause(PERSON_POLL)
+            try:
+                rule = classify(self.procedure, await page.url(), await page.text(), page.present_now)
+            except Exception:
+                continue  # mid-navigation
+            if rule and rule['kind'] not in PERSON_KINDS:
+                self.log({'event': 'codex_person_check_done', 'request_id': request_id, 'page': rule['kind']})
+                return True
+        return False
 
     async def act(self, page, rule, code):
         selector = next((s for s in rule.get('selector_any', []) if page.present_now(s)), None)
@@ -199,9 +255,9 @@ class Approver:
         if action == 'fill_device_code':
             await page.fill(selector, bytearray(code.encode('ascii')))
         elif action == 'fill_account':
-            await page.fill(selector, bytearray(self.secrets.account().encode('utf-8')))
+            await page.fill(selector, bytearray((await asyncio.to_thread(self.secrets.account)).encode('utf-8')))
         elif action in ('fill_secret', 'fill_code'):
-            value = self.secrets.value(rule['step'])
+            value = await asyncio.to_thread(self.secrets.value, rule['step'])
             try:
                 await page.fill(selector, value)
             finally:
@@ -313,11 +369,17 @@ async def serve(args):
         raise BridgeError(f'{args.nats_config} needs an entry {name}: {{cli: none, credentials}}')
     settings = config(args.nats_config, load_agents=False)
     settings['agents'][name] = {'credentials': private_file(credentials)}
+    if args.person_wait and not args.headed:
+        raise BridgeError('--person-wait needs --headed (a screen the person can view)')
+    if args.headed and not os.environ.get('DISPLAY'):
+        raise BridgeError('--headed needs a display: run under Xvfb with DISPLAY set')
     browser = PlaywrightBrowser(args.profile, args.chromium, headless=not args.headed,
                                 selectors=all_selectors(procedure))
     await browser.start()
-    approver = Approver(browser, PlanSecrets(args.nats_config, name), procedure, evidence=args.evidence)
     client = await Client.connect(settings, name, server=settings['servers'][0])
+    secrets = PlanSecrets(args.nats_config, name)
+    approver = Approver(browser, secrets, procedure, evidence=args.evidence,
+                        person_wait=args.person_wait, notify=secrets.notice)
 
     async def on_request(message):
         try:
@@ -359,5 +421,8 @@ def add_commands(actions):
     approver.add_argument('--evidence', type=Path, help='Where challenge-page screenshots go (0600).')
     approver.add_argument('--chromium', help='Chromium executable; default: Playwright\'s.')
     approver.add_argument('--procedure', type=Path, help='L6 procedure file; default: signin/openai-codex-device.json.')
-    approver.add_argument('--headed', action='store_true')
+    approver.add_argument('--headed', action='store_true', help='Headful Chromium (under Xvfb on the VM).')
+    approver.add_argument('--person-wait', type=int, default=0, metavar='SECONDS',
+                          help='On a Cloudflare check, keep the page open this long for a person to complete it '
+                               'in this browser (one notice via csl-secrets to the requester); 0: answer person_needed.')
     approver.set_defaults(func=execute)

@@ -21,6 +21,7 @@ import time
 import tempfile
 
 PROTOCOL = 1
+INTERIM_STATES = ('person_wait',)
 OPERATION = 'ctl.secrets'
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9-]{0,126}')
 ENV_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
@@ -223,9 +224,13 @@ class Session:
 
         return self.run(operation, bodies)
 
-    def pending_request(self, body, request_id, timeout):
-        """One request whose reply may be {pending}; the final reply then arrives on <inbox>.secrets.<request_id>."""
+    def pending_request(self, body, request_id, timeout, on_interim=None):
+        """One request whose reply may be {pending}; the final reply then arrives on <inbox>.secrets.<request_id>.
+
+        Interim notices ({state: person_wait}) on that subject go to on_interim and the wait goes on.
+        """
         import json as _json
+        import time as _time
 
         async def operation(client):
             from csl_bridge_store import BridgeError
@@ -237,16 +242,22 @@ class Session:
                 reply = await client.request(OPERATION, {'v': PROTOCOL, **body})
                 if not (isinstance(reply, dict) and reply.get('pending') is True):
                     return [reply]
-                try:
-                    message = await subscription.next_msg(timeout=timeout)
-                except Exception as error:
-                    raise BridgeError(f'No final reply in time ({type(error).__name__})') from None
-                result = _json.loads(message.data)
-                if not isinstance(result, dict):
-                    raise BridgeError('Invalid final reply from the secrets service')
-                if 'error' in result:
-                    raise ControlRejected(result['error'], str(result.get('message') or result['error']))
-                return [result]
+                deadline = _time.monotonic() + timeout
+                while True:
+                    try:
+                        message = await subscription.next_msg(timeout=max(0.1, deadline - _time.monotonic()))
+                    except Exception as error:
+                        raise BridgeError(f'No final reply in time ({type(error).__name__})') from None
+                    result = _json.loads(message.data)
+                    if not isinstance(result, dict):
+                        raise BridgeError('Invalid final reply from the secrets service')
+                    if 'error' in result:
+                        raise ControlRejected(result['error'], str(result.get('message') or result['error']))
+                    if result.get('state') in INTERIM_STATES:
+                        if on_interim:
+                            on_interim(result)
+                        continue
+                    return [result]
             finally:
                 await subscription.unsubscribe()
 
@@ -473,7 +484,41 @@ def login_secret(session, target, purpose=None):
 DEVICE_CODE = re.compile(r'\b([A-Z0-9]{4}-[A-Z0-9]{5})\b')
 ANSI = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07')
 CODEX_LOGIN = ['codex', 'login', '--device-auth']
-CODE_WAIT, APPROVAL_WAIT, FINISH_WAIT = 60, 300, 120
+# APPROVAL_WAIT covers a person completing a Cloudflare check in the approver's browser; a little over
+# csl-secrets' approver_timeout (15 min) so its final answer still arrives.
+CODE_WAIT, APPROVAL_WAIT, FINISH_WAIT = 60, 960, 120
+
+
+PERSON_NOTICE_TO = 'comms-orchestrator'
+
+
+def person_notice_text(notice, request_id):
+    """One printable line for a person_wait notice: no code, no credential."""
+    wait = notice.get('wait_seconds') if isinstance(notice.get('wait_seconds'), int) else 0
+    parts = [f"Codex login needs Luis: OpenAI shows a Cloudflare check ({service_message(notice.get('page'), '')})",
+             f"account {service_message(notice.get('account'), '')}" if notice.get('account') else '',
+             f'request {request_id}', f'complete it in the approver browser within {wait // 60} min']
+    hint = service_message(notice.get('hint'), '')
+    if hint:
+        parts.append(f'view: {hint}')
+    return '; '.join(part for part in parts if part)
+
+
+def send_person_notice(session, recipient, line):
+    """Urgent CSL message to the coordinator (csl-secrets cannot send CSL mail); best effort, never blocks."""
+    import subprocess
+
+    try:
+        path, agent = resolve_route(session.args)
+        if agent in runtime_entries(path):
+            return  # runtime identities have no CSL mail; the printed line is the notice
+        script = Path(__file__).resolve().parent / 'codex_sessions.py'
+        subprocess.Popen([sys.executable, str(script), 'send', '--from', agent, '--to', recipient,
+                          '--nats-config', str(path), '--urgent', '--reason', 'approval', '--text', line],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as error:
+        print(f'csl secrets: could not notify {recipient} ({type(error).__name__}); tell them yourself',
+              file=sys.stderr)
 
 
 def login_codex(args, session):
@@ -519,8 +564,13 @@ def login_codex(args, session):
                 raise KitError('codex showed no device code in time')
         request_id = str(uuid.uuid4())
         print(f'csl secrets: asking the approver to approve {code} (request {request_id})', file=sys.stderr)
+        def person_wait(notice):
+            line = person_notice_text(notice, request_id)
+            print(f'csl secrets: {line}; waiting.', file=sys.stderr, flush=True)
+            send_person_notice(session, getattr(args, 'notify', None) or PERSON_NOTICE_TO, line)
+
         reply = session.pending_request({'op': 'login.codex', 'code': code, 'request_id': request_id},
-                                        request_id, APPROVAL_WAIT)
+                                        request_id, APPROVAL_WAIT, on_interim=person_wait)
         state = reply.get('state') if isinstance(reply, dict) else None
         message = service_message(reply.get('message') if isinstance(reply, dict) else '', state or '')
         if state != 'approved':
@@ -836,6 +886,8 @@ def add_commands(sub):
     parser.add_argument('target', choices=sorted([*LOGINS, 'codex']))
     parser.add_argument('--secret', help='The token secret; default: the one granted for this target.')
     parser.add_argument('--purpose', help='Pick the granted token whose name contains this (e.g. review).')
+    parser.add_argument('--notify', metavar='AGENT',
+                        help=f'codex: who gets the urgent person-check notice (default {PERSON_NOTICE_TO}).')
     parser.set_defaults(command=[])
     from csl_secrets_person import add_commands as add_person
     add_person(actions)
