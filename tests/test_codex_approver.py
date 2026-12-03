@@ -36,6 +36,10 @@ class FakePage:
     async def settle(self, seconds):
         pass
 
+    async def pause(self, seconds):
+        self.log.append(('pause', seconds))
+        self.index = min(self.index + 1, len(self.pages) - 1)
+
     async def screenshot(self, path):
         self.log.append(('screenshot', str(path)))
 
@@ -72,6 +76,8 @@ EMAIL = ('https://auth.openai.com/log-in', 'Welcome back', {"input[type='email']
 PASSWORD = ('https://auth.openai.com/log-in/password', 'Enter your password', {"input[type='password']"})
 TOTP = ('https://auth.openai.com/mfa', 'Enter the code from your authenticator app', {"input[inputmode='numeric']"})
 CONSENT = ('https://auth.openai.com/codex/device/consent', 'Allow Codex CLI to access your account?', set())
+CF_WAIT = ('https://auth.openai.com/codex/device', 'Performing security verification\nVerifying you are human. '
+           'This may take a few seconds.', set())
 DONE = ('https://auth.openai.com/codex/device/done', "You're all set. Return to your terminal.", set())
 
 
@@ -126,6 +132,27 @@ class ApproverTests(unittest.TestCase):
         self.assertIn('login_totp_no_secret', result['message'])
         self.assertEqual(asked, ['password'])
         self.assertFalse(any(entry[0] == 'screenshot' for entry in log))
+
+    def test_security_wait_that_clears_is_only_waited_on(self):
+        result, log, _, _ = run([CF_WAIT, CF_WAIT, DEVICE, CONSENT, DONE])
+        self.assertEqual(result['state'], 'approved')
+        self.assertEqual([e for e in log if e[0] == 'pause'], [('pause', 5), ('pause', 5)])
+        self.assertEqual(log[1], ('pause', 5))  # nothing filled or clicked on the check page
+
+    def test_security_wait_that_persists_is_person_needed(self):
+        result, log, asked, _ = run([CF_WAIT] * 10)
+        self.assertEqual(result['state'], 'person_needed')
+        self.assertIn('security_wait', result['message'])
+        self.assertEqual([e[0] for e in log if e[0] in ('fill', 'click')], [])
+        self.assertEqual(len([e for e in log if e[0] == 'pause']), 6)
+        self.assertIn(('screenshot', '/ev/r-1-security_wait.png'), log)
+
+    def test_check_with_checkbox_is_captcha_not_waited(self):
+        page = ('https://auth.openai.com/codex/device', 'Verify you are human by completing the action below', set())
+        result, log, _, _ = run([page])
+        self.assertEqual(result['state'], 'person_needed')
+        self.assertIn('captcha', result['message'])
+        self.assertFalse(any(e[0] == 'pause' for e in log))
 
     def test_unknown_page_fails_with_evidence(self):
         result, log, _, records = run([('https://auth.openai.com/new', 'Something new', set())])

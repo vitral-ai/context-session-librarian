@@ -24,7 +24,7 @@ from csl_bridge_store import BridgeError
 
 CODE = re.compile(r'^[A-Z0-9]{4}-[A-Z0-9]{5}$')
 SUBJECT, QUEUE = 'approve.codex', 'codex-approver'
-REPLY_WITHIN, MAX_STEPS, PAGE_SETTLE = 280, 12, 15
+REPLY_WITHIN, MAX_STEPS, PAGE_SETTLE = 280, 20, 15
 PROCEDURE = Path(__file__).resolve().parent / 'signin' / 'openai-codex-device.json'
 
 
@@ -163,6 +163,13 @@ class Approver:
                 if not allowed(self.procedure, await page.url()):
                     await self.keep_evidence(page, request_id, 'foreign_host')
                     return 'failed', 'foreign_host'
+                if rule.get('action') == 'wait':
+                    # Passive only: a check that clears by itself. Never clicked or solved; if it stays, a person decides.
+                    if seen.count(kind) > rule.get('max_waits', 6):
+                        await self.keep_evidence(page, request_id, kind)
+                        return 'person_needed', kind
+                    await page.pause(rule.get('wait_seconds', 5))
+                    continue
                 if seen.count(kind) > 2:
                     await self.keep_evidence(page, request_id, kind)
                     return 'failed', f'{kind}_repeated'
@@ -243,6 +250,9 @@ class PlaywrightPage:
                 await button.first.click()
                 return
         raise BridgeError('No matching button')
+
+    async def pause(self, seconds):
+        await self.page.wait_for_timeout(seconds * 1000)
 
     async def settle(self, seconds):
         try:

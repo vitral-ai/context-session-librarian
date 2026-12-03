@@ -1,7 +1,7 @@
 {
   "provider": "openai",
   "procedure": "codex-device-approval",
-  "version": 1,
+  "version": 2,
   "start_url": "https://auth.openai.com/codex/device",
   "allowed_hosts": [
     "auth.openai.com"
@@ -10,7 +10,8 @@
     "L6 sign-in behaviour for the Codex approver (spec section 10). The UXV lane takes ownership later.",
     "Pages are matched in order; the first match decides. Challenge pages are never solved: they end the run as person_needed.",
     "Secret steps map to the approver's codex-plan secrets by their step tag: email comes from the password secret's account tag.",
-    "Nothing is filled or clicked unless the page is https on an exact allowed_hosts entry; other hosts stop the run."
+    "Nothing is filled or clicked unless the page is https on an exact allowed_hosts entry; other hosts stop the run.",
+    "security_wait pages (a bot check that clears by itself in a normal browser) are only waited on, a bounded number of times: no click, no input, no stealth. If one persists, or turns into a challenge, the run ends as person_needed."
   ],
   "pages": [
     {
@@ -28,6 +29,18 @@
         "are you a robot",
         "complete the security check",
         "press and hold"
+      ]
+    },
+    {
+      "kind": "security_wait",
+      "action": "wait",
+      "wait_seconds": 5,
+      "max_waits": 6,
+      "text_any": [
+        "performing security verification",
+        "checking your browser",
+        "verifying you are human",
+        "just a moment"
       ]
     },
     {
