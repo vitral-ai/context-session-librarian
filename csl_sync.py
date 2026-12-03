@@ -179,7 +179,10 @@ def command(args, csl):
         action = args.sync_action
         if workspace:
             from csl_sync_mutation import submit
-            print(json.dumps(submit(state, workspace_request), separators=(',', ':')))
+            receipt = submit(state, workspace_request)
+            print(json.dumps(receipt, separators=(',', ':')), flush=True)
+            if 'error' in receipt:
+                raise SystemExit(75 if receipt['retryable'] else 1)
             return
         if action == 'standalone-writer':
             from csl_sync_mutation import read_wire, submit

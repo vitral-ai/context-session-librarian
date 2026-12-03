@@ -46,6 +46,9 @@ class HTTP:
     def request_created(self, request):
         """No-op boundary; workload evidence is explicitly enabled in its worker."""
 
+    def error_metadata(self, failure, detail):
+        """Optional boundary for a subclass to retain validated public metadata."""
+
     def request(self, url, method='GET', *, data=None, headers=None, retry=False):
         for attempt in range(self.attempts if retry else 1):
             try:
@@ -71,7 +74,7 @@ class HTTP:
                     code = detail.get('code') if isinstance(detail, dict) else detail
                     delay = detail.get('retry_after_seconds') if isinstance(detail, dict) else None
                 except (ValueError, UnicodeError, AttributeError):
-                    code, delay = None, None
+                    code, delay, detail = None, None, None
                 finally:
                     error.close()
                 if not isinstance(code, str) or code not in self.error_codes:
@@ -79,6 +82,7 @@ class HTTP:
                 transient = error.code in (408, 429, 500, 502, 503, 504)
                 delay = min(max(float(delay), 0), 30) if type(delay) in (float, int) else None
                 failure = SyncError(code, status=error.code, retryable=transient, retry_after=delay)
+                self.error_metadata(failure, detail)
             except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException):
                 failure = SyncError('registry_unavailable', retryable=True)
             if not retry or not failure.retryable or attempt + 1 >= self.attempts:

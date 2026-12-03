@@ -219,3 +219,78 @@ class WorkspaceWorkerTests(unittest.TestCase):
         post = [headers for method,path,headers in calls if path.endswith('/manifests')][0]
         self.assertEqual(post['Idempotency-Key'], REQUEST)
         self.assertEqual(post['X-Vitral-Workspace-Request-Sha256'],receipt['request_sha256'])
+
+    def test_http_stale_parent_survives_worker_receipt_codec(self):
+        import io
+        import urllib.error
+        from csl_workspace_worker import WorkspaceHTTP
+        from csl_workspace_response import failure, validate
+        for reason in ('b'*64, 'none', '', 'secret fixture text', {'head':'b'*64}):
+            http = WorkspaceHTTP(attempts=1)
+            http.opener = Mock()
+            body = json.dumps({'error':{'code':'workspace_head_moved', 'reason':reason},
+                               'authorization':'never expose'}).encode()
+            http.opener.open.side_effect = urllib.error.HTTPError(
+                'https://fixture.invalid', 409, 'conflict', {}, io.BytesIO(body))
+            with self.assertRaises(SyncError) as raised:
+                http.request('https://fixture.invalid')
+            receipt = failure(request(), raised.exception)
+            wire = json.loads(json.dumps(receipt))
+            self.assertEqual(validate(request(), wire), receipt)
+            if reason in ('b'*64, 'none'):
+                self.assertEqual(wire['head'], reason)
+            else:
+                self.assertEqual(wire['error'], 'unresolved')
+                self.assertNotIn('head', wire)
+            self.assertNotIn('authorization', wire)
+
+    def test_worker_preserves_closed_fetch_errors_and_public_head(self):
+        import io
+        from csl_sync_watch import LOCK_ENV
+        from csl_workspace_response import validate
+        for restoring in (False, True):
+            req = request()
+            if restoring:
+                req.update(action='fetch', manifest_id='b'*64, source_generation=0)
+                commitment = {key:req[key] for key in
+                              ('request_id','provider','native_id','manifest_id','source_generation')}
+                req['request_sha256'] = request_digest(dict(commitment, v=1))
+            envelope = dict(request=req, owner={'pid':req['expected_watch_pid'],
+                                              'birth':req['expected_watch_birth']})
+            error = SyncError('manifest_mismatch' if restoring else 'workspace_head_moved')
+            error.workspace_head = 'c'*64
+            stdin = Mock(buffer=io.BytesIO())
+            output = io.StringIO()
+            with patch.dict(os.environ, {LOCK_ENV:'fixture'}), \
+                 patch.object(broker, 'read_wire', return_value=envelope), \
+                 patch.object(broker, 'valid_envelope', return_value=True), \
+                 patch('csl_sync_watch.pass_lock', return_value=nullcontext()), \
+                 patch('csl_workspace_worker.execute', side_effect=error), \
+                 patch('sys.stdin', stdin), patch('sys.stdout', output):
+                broker.worker(self.home/'worker-profile')
+            answer = json.loads(output.getvalue())
+            self.assertEqual(validate(req, answer), answer)
+            if restoring:
+                self.assertEqual(answer['manifest_id'], 'b'*64)
+                self.assertEqual(answer['request_sha256'], req['request_sha256'])
+            else:
+                self.assertEqual(answer['head'], 'c'*64)
+
+    def test_fetch_cli_terminal_and_retryable_errors_keep_full_identity(self):
+        req = request()
+        req.update(action='fetch', manifest_id='b'*64, source_generation=0)
+        commitment = {key:req[key] for key in
+                      ('request_id','provider','native_id','manifest_id','source_generation')}
+        req['request_sha256'] = request_digest(dict(commitment, v=1))
+        for root, expected_error, expected_exit in ((self.home/'absent', 'not_paired', 1),
+                                                   (self.state.root, 'collector_not_running', 75)):
+            with self.subTest(error=expected_error):
+                result = subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1]/'csl'),
+                    'sync','--home',str(root),'workspace-fetch','--json-stdin'],
+                    input=json.dumps(req).encode(), capture_output=True, timeout=15)
+                answer = json.loads(result.stdout)
+                self.assertEqual(result.returncode, expected_exit, result.stderr)
+                self.assertEqual(answer['error'], expected_error)
+                for key in ('request_id','request_sha256','manifest_id'):
+                    self.assertEqual(answer[key], req[key])
+                self.assertNotIn('digest', answer)

@@ -414,9 +414,13 @@ The Host verifies the workspace format before placing files or launching an agen
 CSL never launches anything. Fetch digest covers `{v:1, request_id, provider,
 native_id, manifest_id, source_generation}` with the same canonical codec.
 
-Success is request-bound JSON: `request_id`, `digest`, `manifest_id` and
+Success is request-bound JSON: `request_id`, `manifest_id`, the request hash
+(`digest` for push, `request_sha256` for fetch) and
 `result: committed|fetched`; push also returns `generation` and `committed_at`.
-Failures return a small `{request_id, digest, error, retryable}` receipt.
+Failures retain the same request identity (`manifest_id` and `request_sha256`
+for fetch; `digest` for push), plus `error` and `retryable`. A push
+`workspace_head_moved` reply includes the validated current `head`; an absent or
+invalid head remains unresolved and retryable.
 `not_paired` means setup is required; `collector_not_running` means the expected
 watcher cannot be verified. `writer_fenced`, `workspace_head_moved`,
 `workspace_objects_missing`, `manifest_mismatch` and `limit` are refusals.

@@ -200,6 +200,7 @@ def worker(root):
     from csl_sync_watch import LOCK_ENV, pass_lock
     if LOCK_ENV not in os.environ: raise SyncError('invalid_pass_lock')
     state = State(root)
+    request = None
     try:
         envelope = read_wire(sys.stdin.buffer)
         with pass_lock(state.root):
@@ -217,7 +218,12 @@ def worker(root):
             result = execute(state, request)
         print(json.dumps(result, separators=(',', ':')), flush=True)
     except SyncError as error:
-        print(json.dumps({'error': error.code, 'retryable': error.retryable}), flush=True)
+        if request is not None and workspace_request(request):
+            from csl_workspace_response import failure
+            answer = failure(request, error)
+        else:
+            answer = {'error': error.code, 'retryable': error.retryable}
+        print(json.dumps(answer), flush=True)
     finally:
         state.close()
 

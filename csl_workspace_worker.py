@@ -2,6 +2,7 @@
 import re
 import tempfile
 
+from csl_sync_http import HTTP, ERROR_CODES
 from csl_sync_state import SyncError, read_private_json
 from csl_workspace_spool import Spool, MAX_MANIFEST
 from csl_workspace_upload import workspace_path
@@ -60,21 +61,29 @@ def local_binding(state, registry, publish, account):
     return binding
 
 
+class WorkspaceHTTP(HTTP):
+    error_codes = ERROR_CODES | {
+        'workspace_head_moved', 'workspace_objects_missing', 'workspace_request_conflict',
+        'workspace_request_unknown', 'workspace_none', 'digest_mismatch',
+        'workspace_request_digest_mismatch',
+    }
+
+    def error_metadata(self, failure, detail):
+        from csl_workspace_spool import sha
+        head = detail.get('reason') if isinstance(detail, dict) else None
+        if (failure.code == 'workspace_head_moved' and failure.status == 409 and
+                (head == 'none' or sha(head))):
+            failure.workspace_head = head
+
+
 def execute(state, request):
     from csl_standalone_writer import installed_host
     from csl_sync_auth import Tokens
-    from csl_sync_http import HTTP, ERROR_CODES, Registry
+    from csl_sync_http import Registry
     from csl_sync_writer import Writer, native_lock
     from csl_workspace import check_spool
     from csl_workspace_publish import advance as push
     from csl_workspace_fetch import Destination, advance as fetch
-
-    class WorkspaceHTTP(HTTP):
-        error_codes = ERROR_CODES | {
-            'workspace_head_moved', 'workspace_objects_missing', 'workspace_request_conflict',
-            'workspace_request_unknown', 'workspace_none', 'digest_mismatch',
-            'workspace_request_digest_mismatch',
-        }
 
     settings = state.get('settings', {})
     if not settings.get('enabled'):

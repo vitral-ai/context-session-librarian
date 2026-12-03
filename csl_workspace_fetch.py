@@ -189,5 +189,5 @@ def advance(registry, destination, binding, journal, load_manifest, *, readback=
 
 
 def fetch_receipt(binding):
-    return dict(request_id=binding['request_id'], digest=binding['request_sha256'],
+    return dict(request_id=binding['request_id'], request_sha256=binding['request_sha256'],
                 manifest_id=binding['manifest_id'], result='fetched')
