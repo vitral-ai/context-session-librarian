@@ -387,6 +387,7 @@ func (s *Service) list(ctx context.Context, caller string, now time.Time) any {
 		entry := ListedSecret{
 			Name: meta.Name, Type: meta.Type, Provider: meta.Provider, Account: meta.Account,
 			Step: meta.Step, Usage: meta.Usage, Collections: visible, Modes: modes,
+			Rotate: meta.Tags["rotate"],
 		}
 		if meta.Channel != "" {
 			channel := meta.Channel
@@ -723,6 +724,9 @@ func (s *Service) ingestOp(ctx context.Context, caller string, request Request, 
 		if !found {
 			return refuse(ReasonUnknownSecret, "no such secret")
 		}
+		if existing.Tags["rotate"] == rotateLocked && !isOwner(caller) {
+			return refuse(ReasonWrongMode, "rotation is locked: this credential is shared with another lane; ask the owner")
+		}
 		if refusal := s.adminOn(ctx, caller, existing.Collections, now); refusal != nil {
 			return refusal
 		}
@@ -752,6 +756,9 @@ func (s *Service) ingestOp(ctx context.Context, caller string, request Request, 
 		}
 		if !slices.Equal(splitCollections(merged["collections"]), existing.Collections) && !isOwner(caller) {
 			return refuse(ReasonWrongMode, "only the owner changes a secret's collections")
+		}
+		if merged["rotate"] != existing.Tags["rotate"] && !isOwner(caller) {
+			return refuse(ReasonWrongMode, "only the owner changes the rotation lock")
 		}
 		if refusal := s.adminOn(ctx, caller, existing.Collections, now); refusal != nil {
 			return refusal
