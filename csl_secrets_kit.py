@@ -880,6 +880,8 @@ def add_commands(sub):
     parser.add_argument('role')
     parser = command('assignments', cmd_assignments, 'Admin: list assignments.', owner=True, delegate=True)
     parser.add_argument('--identity')
+    from csl_codex_approver import add_commands as add_approver
+    add_approver(actions)
     parser = command('login', cmd_login, 'Run claude or gh with its token from the vault in its environment only. '
                      'Use fixed commands: anything that prints its environment would expose the token.')
     parser.add_argument('target', choices=sorted([*LOGINS, 'codex']))

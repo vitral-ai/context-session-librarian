@@ -1,0 +1,150 @@
+"""Codex approver: L6 procedure classification and the approval flow with a scripted fake browser."""
+import asyncio
+import unittest
+
+import csl_codex_approver as approver
+
+PROCEDURE = approver.load_procedure()
+CANARY_PASSWORD = 'CANARY-plan-password-5e1'
+CODE = 'AB12-CD345'
+
+
+class FakePage:
+    """Pages: list of (url, text, selectors present); each fill+click moves to the next page."""
+
+    def __init__(self, pages, log):
+        self.pages, self.index, self.log = pages, 0, log
+
+    async def url(self):
+        return self.pages[self.index][0]
+
+    async def text(self):
+        return self.pages[self.index][1]
+
+    def present_now(self, selector):
+        return selector in self.pages[self.index][2]
+
+    async def fill(self, selector, value):
+        self.log.append(('fill', self.pages[self.index][0], bytes(value).decode()))
+        for index in range(len(value)):
+            value[index] = 0
+
+    async def click_text(self, labels):
+        self.log.append(('click', labels[0]))
+        self.index = min(self.index + 1, len(self.pages) - 1)
+
+    async def settle(self, seconds):
+        pass
+
+    async def screenshot(self, path):
+        self.log.append(('screenshot', str(path)))
+
+    async def close(self):
+        self.log.append(('close',))
+
+
+class FakeBrowser:
+    def __init__(self, pages):
+        self.pages, self.log = pages, []
+
+    async def open(self, url):
+        self.log.append(('open', url))
+        return FakePage(self.pages, self.log)
+
+
+class FakeSecrets:
+    def __init__(self):
+        self.asked = []
+
+    def account(self):
+        return 'plan@example.test'
+
+    def value(self, step):
+        self.asked.append(step)
+        return bytearray((CANARY_PASSWORD if step == 'password' else '123456').encode())
+
+
+DEVICE = ('https://auth.openai.com/codex/device', 'Enter the code shown in your terminal', {"input[name='code']"})
+EMAIL = ('https://auth.openai.com/log-in', 'Welcome back', {"input[type='email']"})
+PASSWORD = ('https://auth.openai.com/log-in/password', 'Enter your password', {"input[type='password']"})
+TOTP = ('https://auth.openai.com/mfa', 'Enter the code from your authenticator app', {"input[inputmode='numeric']"})
+CONSENT = ('https://auth.openai.com/codex/device/consent', 'Allow Codex CLI to access your account?', set())
+DONE = ('https://auth.openai.com/codex/device/done', "You're all set. Return to your terminal.", set())
+
+
+DEFAULT = {'target': 'cx-one', 'code': CODE, 'request_id': 'r-1'}
+
+
+def run(pages, request=DEFAULT, evidence='/ev'):
+    browser, secrets, records = FakeBrowser(pages), FakeSecrets(), []
+    subject = approver.Approver(browser, secrets, PROCEDURE, log=records.append, evidence=evidence)
+    result = asyncio.run(subject.handle(request))
+    return result, browser.log, secrets.asked, records
+
+
+class ApproverTests(unittest.TestCase):
+    def test_full_sign_in_then_approve(self):
+        result, log, asked, records = run([EMAIL, PASSWORD, TOTP, DEVICE, CONSENT, DONE])
+        self.assertEqual(result, {'state': 'approved', 'message': 'approved'})
+        fills = [entry for entry in log if entry[0] == 'fill']
+        self.assertEqual([entry[2] for entry in fills], ['plan@example.test', CANARY_PASSWORD, '123456', CODE])
+        self.assertEqual(asked, ['password', 'totp'])
+        self.assertEqual(log[-1], ('close',))
+        self.assertEqual(records[0]['code_sha8'], approver.code_tag(CODE))
+        self.assertNotIn(CODE, str(records) + str(result))
+        self.assertNotIn(CANARY_PASSWORD, str(records) + str(result))
+
+    def test_signed_in_profile_goes_straight_to_device(self):
+        result, _, asked, _ = run([DEVICE, CONSENT, DONE])
+        self.assertEqual(result['state'], 'approved')
+        self.assertEqual(asked, [])
+
+    def test_challenges_are_person_needed_never_acted_on(self):
+        for page, kind in ((('https://challenges.cloudflare.com/x', 'Verify you are human', set()), 'captcha'),
+                           (('https://auth.openai.com/phone', 'Verify your phone number', {"input[name='code']"}),
+                            'phone_check'),
+                           (('https://auth.openai.com/x', 'We detected unusual activity', set()), 'identity_check'),
+                           (('https://auth.openai.com/email', 'Check your inbox for a code', set()), 'email_code')):
+            result, log, asked, _ = run([EMAIL, page])
+            self.assertEqual(result['state'], 'person_needed', kind)
+            self.assertIn(kind, result['message'])
+            self.assertEqual([e[0] for e in log if e[0] == 'fill'], ['fill'])  # only the email before it
+            self.assertIn(('screenshot', f'/ev/r-1-{kind}.png'), log)
+            self.assertEqual(asked, [])
+
+    def test_unknown_page_fails_with_evidence(self):
+        result, log, _, records = run([('https://auth.openai.com/new', 'Something new', set())])
+        self.assertEqual(result, {'state': 'failed', 'message': 'stopped at unknown_page'})
+        self.assertEqual(records[0]['page'], 'unknown_page')
+        self.assertTrue(any(entry[0] == 'screenshot' for entry in log))
+
+    def test_repeated_page_stops(self):
+        result, _, _, _ = run([PASSWORD, PASSWORD, PASSWORD, PASSWORD])
+        self.assertEqual(result['state'], 'failed')
+        self.assertIn('login_password_repeated', result['message'])
+
+    def test_bad_request_never_opens_browser(self):
+        for request in ({'target': 'cx', 'code': 'abc', 'request_id': 'r'}, {'code': CODE}, None):
+            result, log, _, _ = run([DEVICE], request)
+            self.assertEqual(result, {'state': 'failed', 'message': 'bad request'})
+            self.assertEqual(log, [])
+
+    def test_exception_message_never_reaches_target(self):
+        class Boom(FakeSecrets):
+            def value(self, step):
+                raise RuntimeError('page text ' + CANARY_PASSWORD)
+        subject = approver.Approver(FakeBrowser([PASSWORD]), Boom(), PROCEDURE, log=lambda record: None)
+        result = asyncio.run(subject.handle({'target': 'cx', 'code': CODE, 'request_id': 'r'}))
+        self.assertEqual(result, {'state': 'failed', 'message': 'approver error'})
+
+    def test_procedure_file_is_valid(self):
+        kinds = [page['kind'] for page in PROCEDURE['pages']]
+        self.assertEqual(len(kinds), len(set(kinds)))
+        for page in PROCEDURE['pages']:
+            self.assertTrue(page.get('outcome') or page.get('action'), page['kind'])
+            if page.get('action', '').startswith('fill'):
+                self.assertTrue(page.get('selector_any'), page['kind'])
+
+
+if __name__ == '__main__':
+    unittest.main()

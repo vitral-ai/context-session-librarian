@@ -1,0 +1,320 @@
+"""Codex approver (phase C, U4): approves Codex device codes in the plan account's browser profile.
+
+Runs on the approver VM as the codex-approver identity (sec-enroll PR 295):
+- subscribes to csl.<tenant>.approve.codex (queue group codex-approver); csl-secrets forwards
+  {target, code, request_id} after checking the requester's grant (sec-service PR 298);
+- signs in to the plan account when needed with the codex-plan secrets, read through the kit
+  as its own identity, and approves the code following the L6 procedure in signin/;
+- replies once {state: approved|person_needed|failed, message}.
+
+Never: print or log a device code or credential (logs carry request_id and an 8-hex sha256
+prefix of the code); solve or evade a bot, device, phone or identity check (any such page ends
+the run as person_needed); add stealth tooling to the browser.
+"""
+import asyncio
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+
+from csl_bridge_store import BridgeError
+
+CODE = re.compile(r'^[A-Z0-9]{4}-[A-Z0-9]{5}$')
+SUBJECT, QUEUE = 'approve.codex', 'codex-approver'
+REPLY_WITHIN, MAX_STEPS, PAGE_SETTLE = 280, 12, 15
+PROCEDURE = Path(__file__).resolve().parent / 'signin' / 'openai-codex-device.json'
+
+
+def code_tag(code):
+    return sha256(code.encode('ascii')).hexdigest()[:8]
+
+
+def load_procedure(path=PROCEDURE):
+    procedure = json.loads(Path(path).read_text(encoding='utf-8'))
+    if procedure.get('procedure') != 'codex-device-approval' or not isinstance(procedure.get('pages'), list):
+        raise BridgeError('Invalid sign-in procedure file')
+    return procedure
+
+
+def classify(procedure, url, text, present):
+    """The first matching page rule, or None. text is the page's visible text; present(selector) -> bool."""
+    url, text = (url or '').lower(), (text or '').lower()
+    for page in procedure['pages']:
+        checks = []
+        if page.get('url_any'):
+            checks.append(any(part.lower() in url for part in page['url_any']))
+        if page.get('text_any'):
+            checks.append(any(part.lower() in text for part in page['text_any']))
+        if page.get('text_all'):
+            checks.append(all(part.lower() in text for part in page['text_all']))
+        if page.get('selector_any'):
+            checks.append(any(present(selector) for selector in page['selector_any']))
+        if not checks:
+            continue
+        # Challenge and done pages match on any signal; action pages need all their signals.
+        if (any(checks) if page.get('outcome') else all(checks)):
+            return page
+    return None
+
+
+class PlanSecrets:
+    """The approver's codex-plan secrets, fetched through the kit as its own identity, one at a time."""
+
+    def __init__(self, nats_config, name):
+        import types
+
+        self.args = types.SimpleNamespace(nats_config=nats_config, source=name, owner_creds=None, delegate_creds=None)
+
+    def rows(self):
+        import csl_secrets_kit as kit
+
+        reply = kit.Session(self.args).request({'op': 'list'})
+        rows = reply.get('secrets') if isinstance(reply, dict) else None
+        return [row for row in rows or [] if isinstance(row, dict) and row.get('provider') == 'openai']
+
+    def by_step(self, step):
+        matches = [row for row in self.rows() if row.get('step') == step]
+        if len(matches) != 1:
+            raise BridgeError(f'Expected one openai {step} secret for the approver, found {len(matches)}')
+        return matches[0]
+
+    def account(self):
+        account = self.by_step('password').get('account')
+        if not isinstance(account, str) or '@' not in account:
+            raise BridgeError('The plan password secret has no account tag')
+        return account
+
+    def value(self, step):
+        """bytearray value for step (password: get; totp: code); the caller wipes it."""
+        import csl_secrets_kit as kit
+
+        row = self.by_step(step)
+        opened, _ = kit.fetch(kit.Session(self.args), 'code' if step == 'totp' else 'get', row['name'])
+        if opened is None:
+            raise BridgeError(f'Unexpected pending reply for the {step} secret')
+        return opened[1]
+
+
+class Approver:
+    """Drives one approval at a time through a Browser (see PlaywrightBrowser) and the L6 procedure."""
+
+    def __init__(self, browser, secrets, procedure, *, log=None, evidence=None, clock=time.monotonic):
+        self.browser, self.secrets, self.procedure = browser, secrets, procedure
+        self.log = log or (lambda record: print(json.dumps(record, sort_keys=True), file=sys.stderr, flush=True))
+        self.evidence, self.clock = evidence, clock
+        self.lock = asyncio.Lock()
+
+    async def handle(self, request):
+        started = self.clock()
+        target, code, request_id = (request.get(key) if isinstance(request, dict) else None
+                                    for key in ('target', 'code', 'request_id'))
+        if not (isinstance(code, str) and CODE.fullmatch(code) and isinstance(request_id, str)
+                and isinstance(target, str)):
+            return self.finish(request_id, target, None, 'failed', 'bad request', 'validate')
+        async with self.lock:
+            if self.clock() - started > REPLY_WITHIN - 60:
+                return self.finish(request_id, target, code, 'failed', 'approver busy, try again', 'queue')
+            try:
+                state, kind = await self.run(code, request_id, started)
+            except Exception as error:
+                # Never let an exception text (which could hold page content) reach the target.
+                return self.finish(request_id, target, code, 'failed', 'approver error', type(error).__name__)
+        messages = {'approved': 'approved',
+                    'person_needed': f'OpenAI asked for a person check ({kind})'}
+        return self.finish(request_id, target, code, state, messages.get(state, f'stopped at {kind}'), kind)
+
+    async def run(self, code, request_id, started):
+        page = await self.browser.open(self.procedure['start_url'])
+        try:
+            seen = []
+            for _ in range(MAX_STEPS):
+                if self.clock() - started > REPLY_WITHIN:
+                    return 'failed', 'timeout'
+                rule = classify(self.procedure, await page.url(), await page.text(), page.present_now)
+                kind = rule['kind'] if rule else 'unknown_page'
+                seen.append(kind)
+                if rule is None or rule.get('outcome'):
+                    if rule is None or rule['outcome'] != 'approved':
+                        await self.keep_evidence(page, request_id, kind)
+                    return (rule['outcome'] if rule else 'failed'), kind
+                if seen.count(kind) > 2:
+                    await self.keep_evidence(page, request_id, kind)
+                    return 'failed', f'{kind}_repeated'
+                await self.act(page, rule, code)
+                await page.settle(PAGE_SETTLE)
+            return 'failed', 'too_many_steps'
+        finally:
+            await page.close()
+
+    async def act(self, page, rule, code):
+        selector = next((s for s in rule.get('selector_any', []) if page.present_now(s)), None)
+        action = rule['action']
+        if action == 'click':
+            await page.click_text(rule['submit_text'])
+            return
+        if selector is None:
+            raise BridgeError(f'No input on {rule["kind"]}')
+        if action == 'fill_device_code':
+            await page.fill(selector, bytearray(code.encode('ascii')))
+        elif action == 'fill_account':
+            await page.fill(selector, bytearray(self.secrets.account().encode('utf-8')))
+        elif action in ('fill_secret', 'fill_code'):
+            value = self.secrets.value(rule['step'])
+            try:
+                await page.fill(selector, value)
+            finally:
+                for index in range(len(value)):
+                    value[index] = 0
+        await page.click_text(rule['submit_text'])
+
+    async def keep_evidence(self, page, request_id, kind):
+        if self.evidence:
+            try:
+                await page.screenshot(Path(self.evidence) / f'{request_id}-{kind}.png')
+            except Exception:
+                pass
+
+    def finish(self, request_id, target, code, state, message, kind):
+        self.log({'event': 'codex_approval', 'request_id': request_id, 'target': target,
+                  'code_sha8': code_tag(code) if code else None, 'state': state, 'page': kind,
+                  'procedure': self.procedure.get('version')})
+        return {'state': state, 'message': message}
+
+
+class PlaywrightPage:
+    """One page; selector presence is refreshed with each text read so classify() stays synchronous."""
+
+    def __init__(self, page, selectors):
+        self.page, self.selectors, self.present_cache = page, selectors, {}
+
+    async def url(self):
+        return self.page.url
+
+    async def text(self):
+        body = await self.page.locator('body').inner_text(timeout=5000)
+        self.present_cache = {selector: await self.page.locator(selector).first.is_visible()
+                              for selector in self.selectors}
+        return body
+
+    def present_now(self, selector):
+        return self.present_cache.get(selector, False)
+
+    async def fill(self, selector, value):
+        try:
+            await self.page.locator(selector).first.fill(bytes(value).decode('utf-8'))
+        finally:
+            for index in range(len(value)):
+                value[index] = 0
+
+    async def click_text(self, labels):
+        for label in labels:
+            button = self.page.get_by_role('button', name=re.compile(rf'^\s*{re.escape(label)}\s*$', re.I))
+            if await button.count():
+                await button.first.click()
+                return
+        raise BridgeError('No matching button')
+
+    async def settle(self, seconds):
+        try:
+            await self.page.wait_for_load_state('networkidle', timeout=seconds * 1000)
+        except Exception:
+            pass
+
+    async def screenshot(self, path):
+        await self.page.screenshot(path=str(path))
+        os.chmod(path, 0o600)
+
+    async def close(self):
+        await self.page.close()
+
+
+class PlaywrightBrowser:
+    """The plan account's persistent Chromium profile; plain Chromium, no stealth tooling."""
+
+    def __init__(self, profile, executable=None, headless=True, selectors=()):
+        self.profile, self.executable, self.headless, self.selectors = profile, executable, headless, selectors
+        self.playwright = self.context = None
+
+    async def start(self):
+        from playwright.async_api import async_playwright
+
+        self.playwright = await async_playwright().start()
+        self.context = await self.playwright.chromium.launch_persistent_context(
+            str(self.profile), headless=self.headless, executable_path=self.executable)
+
+    async def open(self, url):
+        page = PlaywrightPage(await self.context.new_page(), self.selectors)
+        await page.page.goto(url, wait_until='domcontentloaded', timeout=30000)
+        return page
+
+    async def stop(self):
+        await self.context.close()
+        await self.playwright.stop()
+
+
+def all_selectors(procedure):
+    return sorted({selector for page in procedure['pages'] for selector in page.get('selector_any', [])})
+
+
+async def serve(args):
+    from csl_nats import Client, agent_name, close_best_effort, config, private_file
+    from csl_secrets_kit import runtime_entries
+
+    procedure = load_procedure(args.procedure or PROCEDURE)
+    name = agent_name(args.name, registration=True)
+    credentials = runtime_entries(args.nats_config).get(name)
+    if credentials is None:
+        raise BridgeError(f'{args.nats_config} needs an entry {name}: {{cli: none, credentials}}')
+    settings = config(args.nats_config, load_agents=False)
+    settings['agents'][name] = {'credentials': private_file(credentials)}
+    browser = PlaywrightBrowser(args.profile, args.chromium, headless=not args.headed,
+                                selectors=all_selectors(procedure))
+    await browser.start()
+    approver = Approver(browser, PlanSecrets(args.nats_config, name), procedure, evidence=args.evidence)
+    client = await Client.connect(settings, name, server=settings['servers'][0])
+
+    async def on_request(message):
+        try:
+            request = json.loads(message.data)
+        except ValueError:
+            request = None
+        result = await approver.handle(request)
+        await message.respond(json.dumps(result).encode('utf-8'))
+
+    subject = f"csl.{settings['tenant']}.{SUBJECT}"
+    await client.connection.subscribe(subject, queue=QUEUE, cb=on_request)
+    print(json.dumps({'event': 'codex_approver_ready', 'subject': subject,
+                      'procedure': procedure['version']}), file=sys.stderr, flush=True)
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await close_best_effort(client.connection)
+        await browser.stop()
+
+
+def execute(args):
+    try:
+        asyncio.run(serve(args))
+    except KeyboardInterrupt:
+        return 0
+    except (BridgeError, OSError, ValueError) as error:
+        print(f'codex approver: {error}', file=sys.stderr)
+        raise SystemExit(1)
+    except Exception as error:
+        print(f'codex approver: failed ({type(error).__name__})', file=sys.stderr)
+        raise SystemExit(1)
+
+
+def add_commands(actions):
+    approver = actions.add_parser('approver', help='Run the Codex device-code approver (approver VM only).')
+    approver.add_argument('name', metavar='IDENTITY', help='The approver identity, e.g. codex-approver.')
+    approver.add_argument('--nats-config', type=Path, required=True)
+    approver.add_argument('--profile', type=Path, required=True, help='The plan account browser profile dir (0700).')
+    approver.add_argument('--evidence', type=Path, help='Where challenge-page screenshots go (0600).')
+    approver.add_argument('--chromium', help='Chromium executable; default: Playwright\'s.')
+    approver.add_argument('--procedure', type=Path, help='L6 procedure file; default: signin/openai-codex-device.json.')
+    approver.add_argument('--headed', action='store_true')
+    approver.set_defaults(func=execute)
