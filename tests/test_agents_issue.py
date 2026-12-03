@@ -69,6 +69,27 @@ class IssueTests(unittest.TestCase):
         self.assertEqual(installs[0][2:], ('lap1', 'claude', SESSION, FAKE_JWT, FAKE_SEED))
         self.assertNotIn('CANARY', out)
 
+    def test_fork_marks_issue_request(self):
+        sent = []
+        replies = iter([{'jwt': FAKE_JWT, 'seed': FAKE_SEED, 'test_id': 't-1'}, {'id': 't-1', 'state': 'acked'}])
+
+        async def session(path, creds, operation):
+            async def request(op, body, **_):
+                sent.append(body)
+                return next(replies)
+            return await operation(SimpleNamespace(request=request))
+
+        args = SimpleNamespace(owner_creds=None, nats_config='/c', delegate_creds='/d', metadata=self.metadata,
+                               role=None, delivery=None)
+        with mock.patch('csl_agents_ops.delegate_session', session), \
+                mock.patch('csl_nats_machine.install_issued', lambda *a: {'state': 'ready', 'step': 'onboarded'},
+                           create=True), mock.patch.object(enrollment, 'ISSUE_POLL_SECONDS', 0):
+            result = enrollment.issue_onboard(args, {'name': 'new1', 'cli': 'claude', 'machine': 'laptop',
+                                                     'thread': SESSION, 'coordinator': 'lead', 'pairs': [],
+                                                     'forked_from': 'src1'})
+        self.assertEqual(result['state'], 'onboarded')
+        self.assertEqual(sent[0]['forked_from'], 'src1')
+
     def test_abandoned_reports_cleanup(self):
         status, out, _, _ = self.run_issue(['abandoned'])
         self.assertIn('test_ack', str(status))

@@ -236,6 +236,9 @@ def issue_onboard(args, request):
     body['session' if request['cli'] == 'claude' else 'thread'] = request['thread']
     if getattr(args, 'delivery', None):
         body['delivery'] = args.delivery
+    if request.get('forked_from'):
+        # A laptop fork: control records the source, and csl-secrets gives the fork no roles.
+        body['forked_from'] = request['forked_from']
 
     async def issue(client):
         return await client.request('delegated', body, timeout=OWNER_TIMEOUT)
