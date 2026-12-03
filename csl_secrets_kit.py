@@ -462,6 +462,55 @@ def cmd_use(args, session):
         wipe(value)
 
 
+LOGINS = {
+    # target: (provider tag, environment variable, default command)
+    'claude': ('claude', 'CLAUDE_CODE_OAUTH_TOKEN', ['claude']),
+    'github': ('github', 'GH_TOKEN', None),
+}
+
+
+def login_secret(session, target, purpose=None):
+    """The one granted stored api-token for this target (and purpose); refuse if none or ambiguous."""
+    provider = LOGINS[target][0]
+    result = session.request({'op': 'list'})
+    rows = result.get('secrets') if isinstance(result, dict) else None
+    if not isinstance(rows, list):
+        raise KitError('Invalid list reply', 'bad_reply')
+    names = sorted(row['name'] for row in rows
+                   if isinstance(row, dict) and isinstance(row.get('name'), str)
+                   and row.get('provider') == provider and row.get('type') == 'stored'
+                   and row.get('step') == 'api-token' and 'use' in (row.get('modes') or [])
+                   and (not purpose or purpose in row['name']))
+    if not names:
+        detail = f' for purpose {purpose!r}' if purpose else ''
+        raise KitError(f'No {target} token is granted to you{detail}', 'not_assigned')
+    if len(names) > 1:
+        raise KitError(f"Several {target} tokens are granted ({', '.join(names)}); choose with --secret or --purpose")
+    return names[0]
+
+
+def cmd_login(args, session):
+    """Run a CLI with its token in the child's environment only (U4 Claude, U5 GitHub)."""
+    _, env_var, default = LOGINS[args.target]
+    command = args.command or []
+    if command and command[0] == '--':
+        command = command[1:]
+    command = command or default
+    if not command:
+        raise KitError(f'Give the command after -- (e.g. -- gh pr view 1); the token is never printed', 'terminal')
+    secret = secret_name(args.secret) if args.secret else login_secret(session, args.target, args.purpose)
+    opened, _ = fetch(session, 'get', secret)
+    if opened is None:
+        raise KitError(f'Unexpected pending reply for {secret}', 'bad_reply')
+    kind, value, _ = opened
+    try:
+        if kind != 'stored':
+            raise KitError(f'{secret} is not a stored token', 'wrong_type')
+        return run_child(command, value, env_var=env_var, use_stdin=False, use_file=False, secret=secret)
+    finally:
+        wipe(value)
+
+
 def cmd_code(args, session):
     secret = secret_name(args.secret)
     opened, reply = fetch(session, 'code', secret)
@@ -725,5 +774,10 @@ def add_commands(sub):
     parser.add_argument('role')
     parser = command('assignments', cmd_assignments, 'Admin: list assignments.', owner=True, delegate=True)
     parser.add_argument('--identity')
+    parser = command('login', cmd_login, 'Run claude or gh with its token from the vault in its environment only.')
+    parser.add_argument('target', choices=sorted(LOGINS))
+    parser.add_argument('--secret', help='The token secret; default: the one granted for this target.')
+    parser.add_argument('--purpose', help='Pick the granted token whose name contains this (e.g. review).')
+    parser.set_defaults(command=[])
     from csl_secrets_person import add_commands as add_person
     add_person(actions)

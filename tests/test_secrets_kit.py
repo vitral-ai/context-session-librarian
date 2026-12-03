@@ -585,3 +585,60 @@ class RuntimeIdentityTests(unittest.TestCase):
         self.assertEqual(sent[0][:2], ('connect', 'rt-one'))
         self.assertEqual(sent[1], ('ctl.secrets', {'v': 1, 'op': 'list'}))
         self.assertNotIn('ctl.hello', [entry[0] for entry in sent])
+
+
+class LoginTests(unittest.TestCase):
+    """`login claude|github`: the token goes to the child's environment only (U4, U5)."""
+
+    @staticmethod
+    def row(name, provider, step='api-token', type_='stored', modes=('use',)):
+        return {'name': name, 'provider': provider, 'step': step, 'type': type_, 'modes': list(modes)}
+
+    def session(self, rows):
+        return FakeSession([{'v': 1, 'secrets': rows}, {'v': 1, 'secret': 'x', 'sealed': 'x'}])
+
+    def run_login(self, argv, rows, kind='stored'):
+        session = self.session(rows)
+        calls = []
+
+        def child(command, value, **kwargs):
+            calls.append((command, bytes(value).decode(), kwargs['env_var']))
+            return 0
+        with mock.patch.object(kit, 'Ephemeral', lambda: FakeKey(kind)), mock.patch.object(kit, 'run_child', child):
+            status, err = run(parse('login', *argv), session)
+        return status, err, calls, session.sent
+
+    def test_claude_default_command_and_env(self):
+        rows = [self.row('claude-plan-token', 'claude'), self.row('dev-google-a-password', 'google', step='password')]
+        status, err, calls, sent = self.run_login(['claude'], rows)
+        self.assertEqual(status, 0, err)
+        self.assertEqual(calls, [(['claude'], CANARY, 'CLAUDE_CODE_OAUTH_TOKEN')])
+        self.assertEqual([body['op'] for body in sent], ['list', 'get'])
+        self.assertEqual(sent[1]['secret'], 'claude-plan-token')
+        self.assertNotIn(CANARY, err)
+
+    def test_github_by_purpose_needs_command(self):
+        rows = [self.row('github-review', 'github'), self.row('github-releases', 'github')]
+        status, err, calls, _ = self.run_login(['github', '--purpose', 'review', '--', 'gh', 'pr', 'view', '1'], rows)
+        self.assertEqual(status, 0, err)
+        self.assertEqual(calls, [(['gh', 'pr', 'view', '1'], CANARY, 'GH_TOKEN')])
+        status, err, calls, sent = self.run_login(['github', '--purpose', 'review'], rows)
+        self.assertEqual((status, calls, sent), (2, [], []))
+        self.assertIn('never printed', err)
+
+    def test_ambiguous_or_missing_token_refused_before_get(self):
+        rows = [self.row('github-review', 'github'), self.row('github-releases', 'github')]
+        status, err, calls, sent = self.run_login(['github', '--', 'gh', 'auth', 'status'], rows)
+        self.assertEqual(status, 1)
+        self.assertIn('Several github tokens', err)
+        self.assertEqual([body['op'] for body in sent], ['list'])
+        status, err, _, sent = self.run_login(['claude'], [self.row('claude-x', 'claude', modes=('code',))])
+        self.assertIn('No claude token is granted', err)
+        self.assertEqual([body['op'] for body in sent], ['list'])
+
+    def test_explicit_secret_skips_list_and_type_is_checked(self):
+        status, err, calls, sent = self.run_login(['claude', '--secret', 'claude-plan-b'], [], kind='totp')
+        self.assertEqual(status, 1)
+        self.assertIn('not a stored token', err)
+        self.assertEqual(calls, [])
+        self.assertEqual(sent[0]['op'], 'get')
