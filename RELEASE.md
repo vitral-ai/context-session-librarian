@@ -8,6 +8,22 @@ The version records below refer to their original published tags, which are unch
 
 ## Version records
 
+### v0.5.19 — workspace retention checks and move pins release candidate
+
+The watcher checks current retention of an explicit workspace manifest at its
+committed generation without downloading objects or touching a fetch journal or
+destination. Exact current-head move-pin requests use the Registry pin operation,
+so they do not settle previous pins. The release also includes the optional agent
+onboarding role, Codex approver profile and secrets login changes listed in
+CHANGELOG. Workspace use requires the paired Host and
+Registry; the CSL watcher must remain running through retention and writer release.
+Publish after independent release review, exact hosted/native checks and paired
+workspace validation. Notify the coordinator before publication. For retained
+installs, fetch tags, switch to `v0.5.19` and re-run `./install.sh` with the same
+prefix (`./install.sh PREFIX` for a custom prefix). Verify `csl --version` reports
+0.5.19 and `csl sync workspace-push --help`, `csl sync workspace-fetch --help`
+and `csl-resume-action --help` work. Preserve profiles and authentication.
+
 ### v0.5.18 — bounded writer retries and workspace refusals release candidate
 
 Writer release/acquire retries retain the same request and local fence while
