@@ -662,7 +662,7 @@ func TestServiceLoginCodex(t *testing.T) {
 		var request approverRequest
 		_ = json.Unmarshal(msg.Data, &request)
 		forwarded <- request
-		_ = msg.Respond([]byte(`{"state":"approved","message":"device approved\nfor runner"}`))
+		_ = msg.Respond([]byte(`{"state":"approved","message":"device approved\nfor runner","attempt_id":"` + request.Attempt + `"}`))
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -780,10 +780,11 @@ func TestServiceLoginCodexPersonNotice(t *testing.T) {
 			caller string
 			fields map[string]any
 		}{
-			{"runner", map[string]any{"request_id": id, "page": "cloudflare", "wait_seconds": 60}},
-			{"codex-approver", map[string]any{"request_id": "req-unknown", "page": "cloudflare", "wait_seconds": 60}},
-			{"codex-approver", map[string]any{"request_id": id, "page": "Bad Page!", "wait_seconds": 60}},
-			{"codex-approver", map[string]any{"request_id": id, "page": "cloudflare", "account": "dev7@example.test", "wait_seconds": 600}},
+			{"runner", map[string]any{"request_id": id, "attempt_id": request.Attempt, "page": "cloudflare", "wait_seconds": 60}},
+			{"codex-approver", map[string]any{"request_id": "req-unknown", "attempt_id": request.Attempt, "page": "cloudflare", "wait_seconds": 60}},
+			{"codex-approver", map[string]any{"request_id": id, "attempt_id": request.Attempt, "page": "Bad Page!", "wait_seconds": 60}},
+			{"codex-approver", map[string]any{"request_id": id, "page": "cloudflare", "wait_seconds": 60}},
+			{"codex-approver", map[string]any{"request_id": id, "attempt_id": request.Attempt, "page": "cloudflare", "account": "dev7@example.test", "wait_seconds": 600}},
 		} {
 			reply := notice(try.caller, try.fields)
 			code, _ := reply["error"].(string)
@@ -791,7 +792,7 @@ func TestServiceLoginCodexPersonNotice(t *testing.T) {
 		}
 		replies <- got
 		<-release
-		_ = msg.Respond([]byte(`{"state":"approved","message":"approved"}`))
+		_ = msg.Respond([]byte(`{"state":"approved","message":"approved","attempt_id":"` + request.Attempt + `"}`))
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -805,7 +806,7 @@ func TestServiceLoginCodexPersonNotice(t *testing.T) {
 	}
 	_ = h.conn.Flush()
 	h.expect("runner", map[string]any{"op": "login.codex", "code": "ABCD-12345", "request_id": "req-p001"}, "")
-	if got := <-replies; !slices.Equal(got, []string{ReasonWrongMode, ReasonBadRequest, ReasonBadRequest, ""}) {
+	if got := <-replies; !slices.Equal(got, []string{ReasonWrongMode, ReasonBadRequest, ReasonBadRequest, ReasonBadRequest, ""}) {
 		t.Fatalf("notice replies: %v", got)
 	}
 	msg, err := sub.NextMsg(5 * time.Second)
@@ -834,7 +835,7 @@ func TestServiceLoginCodexPersonNotice(t *testing.T) {
 	}
 	// After the login ends, a late notice is refused.
 	time.Sleep(50 * time.Millisecond)
-	if reply := notice("codex-approver", map[string]any{"request_id": "req-p001", "page": "cloudflare", "wait_seconds": 60}); reply["error"] != ReasonBadRequest {
+	if reply := notice("codex-approver", map[string]any{"request_id": "req-p001", "attempt_id": strings.Repeat("a", 32), "page": "cloudflare", "wait_seconds": 60}); reply["error"] != ReasonBadRequest {
 		t.Fatalf("late notice: %v", reply)
 	}
 	h.assertAuditClean()
@@ -847,14 +848,17 @@ func TestServiceLoginCodexRequestIDIsolation(t *testing.T) {
 	if _, err := h.service.Subscribe(h.conn); err != nil {
 		t.Fatal(err)
 	}
-	release := make(chan struct{})
-	forwarded := make(chan string, 4)
+	type forward struct {
+		request approverRequest
+		answer  chan string
+	}
+	forwards := make(chan forward, 4)
 	approver, err := h.conn.Subscribe("csl.vi.approve.codex", func(msg *nats.Msg) {
 		var request approverRequest
 		_ = json.Unmarshal(msg.Data, &request)
-		forwarded <- request.Target
-		<-release
-		_ = msg.Respond([]byte(`{"state":"failed","message":"stopped"}`))
+		f := forward{request, make(chan string, 1)}
+		forwards <- f
+		_ = msg.Respond([]byte(<-f.answer))
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -864,19 +868,24 @@ func TestServiceLoginCodexRequestIDIsolation(t *testing.T) {
 	for _, identity := range []string{"runner", "other"} {
 		h.expect("owner", map[string]any{"op": "admin.assign.add", "identity": identity, "role": "codex-approve"}, "")
 	}
+	notice := func(id, attempt string) any {
+		return h.call("codex-approver", map[string]any{"op": "login.codex.notice", "request_id": id, "attempt_id": attempt, "page": "cloudflare", "wait_seconds": 60})["error"]
+	}
 	runnerInbox, _ := h.conn.SubscribeSync("_INBOX.csl.vi.runner.secrets.req-same1")
 	otherInbox, _ := h.conn.SubscribeSync("_INBOX.csl.vi.other.secrets.req-same1")
 	_ = h.conn.Flush()
+
+	// First attempt.
 	h.expect("runner", map[string]any{"op": "login.codex", "code": "ABCD-12345", "request_id": "req-same1"}, "")
-	if target := <-forwarded; target != "runner" {
-		t.Fatalf("forwarded for %s", target)
+	first := <-forwards
+	if first.request.Target != "runner" || !attemptID.MatchString(first.request.Attempt) {
+		t.Fatalf("forward: %+v", first.request)
 	}
-	// The same id from another caller (or the same caller) is refused while pending.
+	// The same caller id is refused while pending, from anyone.
 	h.expect("other", map[string]any{"op": "login.codex", "code": "ABCD-12345", "request_id": "req-same1"}, ReasonBadRequest)
 	h.expect("runner", map[string]any{"op": "login.codex", "code": "ABCD-12345", "request_id": "req-same1"}, ReasonBadRequest)
-	// The refused attempt did not disturb the route: the notice reaches runner only.
-	if reply := h.call("codex-approver", map[string]any{"op": "login.codex.notice", "request_id": "req-same1", "page": "cloudflare", "wait_seconds": 60}); reply["error"] != nil {
-		t.Fatalf("notice: %v", reply)
+	if got := notice("req-same1", first.request.Attempt); got != nil {
+		t.Fatalf("notice: %v", got)
 	}
 	if _, err := runnerInbox.NextMsg(5 * time.Second); err != nil {
 		t.Fatalf("runner missed its notice: %v", err)
@@ -884,21 +893,44 @@ func TestServiceLoginCodexRequestIDIsolation(t *testing.T) {
 	if msg, err := otherInbox.NextMsg(300 * time.Millisecond); err == nil {
 		t.Fatalf("notice crossed to other: %s", msg.Data)
 	}
-	close(release)
-	if _, err := runnerInbox.NextMsg(5 * time.Second); err != nil {
-		t.Fatalf("runner missed its result: %v", err)
+	// A reply for another attempt is not accepted.
+	first.answer <- `{"state":"approved","message":"approved","attempt_id":"` + strings.Repeat("b", 32) + `"}`
+	msg, err := runnerInbox.NextMsg(5 * time.Second)
+	if err != nil {
+		t.Fatal(err)
 	}
-	// Once finished, the id is free again.
+	var result LoginResult
+	if json.Unmarshal(msg.Data, &result); result.State != "failed" {
+		t.Fatalf("mismatched reply accepted: %s", msg.Data)
+	}
 	time.Sleep(50 * time.Millisecond)
-	if reply := h.call("codex-approver", map[string]any{"op": "login.codex.notice", "request_id": "req-same1", "page": "cloudflare", "wait_seconds": 60}); reply["error"] != ReasonBadRequest {
-		t.Fatalf("finished id still routed: %v", reply)
+
+	// A delayed notice after cleanup is dropped.
+	if got := notice("req-same1", first.request.Attempt); got != ReasonBadRequest {
+		t.Fatalf("delayed notice after cleanup: %v", got)
 	}
-	// releasePending never drops another caller's entry.
-	h.service.pending["req-held1"] = "runner"
-	h.service.releasePending("req-held1", "other")
-	if h.service.pending["req-held1"] != "runner" {
-		t.Fatal("cleanup dropped another caller's pending login")
+	// A new attempt reusing the caller id gets a new attempt id; the old
+	// attempt's late notice never reaches it.
+	h.expect("other", map[string]any{"op": "login.codex", "code": "ABCD-12345", "request_id": "req-same1"}, "")
+	second := <-forwards
+	if second.request.Attempt == first.request.Attempt || second.request.Target != "other" {
+		t.Fatalf("second forward: %+v", second.request)
 	}
-	delete(h.service.pending, "req-held1")
+	if got := notice("req-same1", first.request.Attempt); got != ReasonBadRequest {
+		t.Fatalf("stale notice routed to the new attempt: %v", got)
+	}
+	if msg, err := otherInbox.NextMsg(300 * time.Millisecond); err == nil {
+		t.Fatalf("stale notice reached the new caller: %s", msg.Data)
+	}
+	if got := notice("req-same1", second.request.Attempt); got != nil {
+		t.Fatalf("notice for the open attempt: %v", got)
+	}
+	if _, err := otherInbox.NextMsg(5 * time.Second); err != nil {
+		t.Fatalf("other missed its notice: %v", err)
+	}
+	second.answer <- `{"state":"failed","message":"stopped","attempt_id":"` + second.request.Attempt + `"}`
+	if _, err := otherInbox.NextMsg(5 * time.Second); err != nil {
+		t.Fatalf("other missed its result: %v", err)
+	}
 	h.assertAuditClean()
 }

@@ -56,7 +56,7 @@ The user-assigned managed identity needs Key Vault Secrets Officer on the vault
 
 The target sends its device code; the service needs mode `use` on collection
 `codex_login_collection` (default `codex-login`), answers `pending`, forwards
-`{target, code, request_id}` to the approver on `csl.<tenant>.approve.codex`,
+`{target, code, request_id, attempt_id}` to the approver on `csl.<tenant>.approve.codex`,
 and publishes `{state: approved|person_needed|failed, message}` to
 `_INBOX.csl.<tenant>.<target>.secrets.<request_id>`. No answer within
 `approver_timeout` (default 5m) means `failed`. At most 4 logins pend at once.
@@ -70,6 +70,11 @@ hint}` to the target's inbox for that request; `hint` is `codex_person_hint`
 from the config (e.g. the tunnel command, never a secret). The final result
 follows as usual. Set `approver_timeout` to cover the person wait (e.g. 15m).
 Notices reach the replica that holds the pending login (one active replica).
+`attempt_id` is minted by the service for each forward (32 hex). The approver
+must echo it on its reply and on every notice; a reply for another attempt
+gives `failed`, and a notice that does not match a still-open attempt is
+refused, so a late notice never reaches a later login that reuses a caller
+request id.
 
 ## Identity kinds
 
