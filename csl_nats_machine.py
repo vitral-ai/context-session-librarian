@@ -59,21 +59,21 @@ def claude_settings(path):
 
 
 def owned_directory(path):
-    """A Claude profile directory: owned by you and writable by no one else.
-
-    Claude creates ~/.claude 0755, so it need not be 0700 like a CSL home."""
+    """A user config directory (a Claude profile, ~/.config/csl): owned by you
+    and writable by no one else. ~/.claude and ~/.config/csl are usually 0755,
+    so they need not be 0700 like a CSL home."""
     path = Path(path).expanduser().absolute()
     path.mkdir(parents=True, mode=0o700, exist_ok=True)
     info = path.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
-        raise BridgeError('Claude profile directory must be owned by you and not writable by others')
+        raise BridgeError('Config directory must be owned by you and not writable by others')
     return path
 
 
-def write_private(path, text, *, profile=False):
+def write_private(path, text, *, config_dir=False):
     """Atomically write a 0600 file; its directory must be a private CSL home,
-    or with profile=True a Claude profile directory (see owned_directory)."""
-    owned_directory(path.parent) if profile else private_directory(path.parent, create=True)
+    or with config_dir=True a user config directory (see owned_directory)."""
+    owned_directory(path.parent) if config_dir else private_directory(path.parent, create=True)
     if path.exists() or path.is_symlink():
         private_file(path)
     temporary = None
@@ -512,13 +512,14 @@ class Machine:
                 hooks[event] = [group for group in existing if group != {'hooks': [handler]}]
         updated = encode(settings)
         if updated != original:
-            write_private(path, updated, profile=True)
+            write_private(path, updated, config_dir=True)
 
     def sender(self, name, enabled):
         try:
             routes = read_private(self.routes)
         except FileNotFoundError:
             routes = {'senders': {}, 'nats_recipients': []}
+        original = encode(routes)
         if enabled:
             routes['senders'][name] = str(self.receivers.path)
             if name not in routes['nats_recipients']:
@@ -526,7 +527,9 @@ class Machine:
         elif routes['senders'].get(name) == str(self.receivers.path):
             routes['senders'].pop(name)
             routes['nats_recipients'] = [recipient for recipient in routes['nats_recipients'] if recipient != name]
-        write_private(self.routes, encode(routes))
+        if encode(routes) != original:
+            # The sender routes live in ~/.config/csl, a user config directory.
+            write_private(self.routes, encode(routes), config_dir=True)
 
     @staticmethod
     def check_binding(db, name, session):

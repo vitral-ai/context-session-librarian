@@ -610,6 +610,29 @@ class MachineTests(unittest.TestCase):
             refused = install_issued(self.metadata, self.config, 'laptop-other', 'claude', str(uuid.uuid4()), 'j', 's')
         self.assertEqual(refused['state'], 'failed')
 
+    def test_install_issued_accepts_a_default_config_csl_directory(self):
+        from csl_nats_machine import install_issued
+
+        self.store.close()
+        config_csl = self.root / 'config-csl'
+        config_csl.mkdir(mode=0o755)
+        config_csl.chmod(0o755)  # ~/.config/csl as usually created
+        laptop = read_private(self.metadata)
+        laptop['sender_routes'] = str(config_csl / 'sender-routes.json')
+        write_private(self.metadata, encode(laptop))
+        with patch('csl_bridge_claude_notify.endpoint', return_value='1:100'):
+            result = install_issued(self.metadata, self.config, 'laptop-worker', 'claude', str(uuid.uuid4()), 'j', 's')
+        self.assertEqual(result, {'state': 'ready', 'step': 'onboarded'})
+        routes = config_csl / 'sender-routes.json'
+        self.assertEqual(read_private(routes)['senders']['laptop-worker'], str(self.config))
+        self.assertEqual(routes.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(config_csl.stat().st_mode & 0o777, 0o755)
+        config_csl.chmod(0o775)  # others may write: refused, and the rollback still completes
+        with patch('csl_bridge_claude_notify.endpoint', return_value='1:100'):
+            refused = install_issued(self.metadata, self.config, 'laptop-other', 'claude', str(uuid.uuid4()), 'j', 's')
+        self.assertEqual((refused['state'], refused['step'], refused['rolled_back']), ('failed', 'sender_routes', True))
+        self.assertFalse((self.root / 'creds' / 'laptop-other.creds').exists())
+
     def test_failed_issued_install_leaves_nothing_behind(self):
         from csl_nats_machine import install_issued
 
