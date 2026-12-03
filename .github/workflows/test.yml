@@ -71,8 +71,8 @@ jobs:
       - name: Require execution language-pair fixture
         run: go version
       - run: echo 'CSL_REQUIRE_EXECUTION_PROCESS_TESTS=1' >> "$GITHUB_ENV"
-      - name: Install PyNaCl for the secrets kit sealing tests
-        run: python -m pip install 'PyNaCl==1.6.2'
+      - name: Install PyNaCl and nkeys for the secrets kit sealing and person-key tests
+        run: python -m pip install 'PyNaCl==1.6.2' 'nkeys==0.2.1'
       - name: Install pinned Helm for packaging tests
         run: |
           mkdir -p "$RUNNER_TEMP/csl-helm"
