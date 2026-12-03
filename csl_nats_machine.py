@@ -550,6 +550,8 @@ class Machine:
         if not enabled and endpoint and endpoint.get('cli') == 'claude':
             self.step = 'mailbox_removal'
             self.remove_mailbox(name, Path(endpoint['mailbox_home']).expanduser())
+            self.step = 'fork_session_stop'
+            self.stop_started_fork(name, identifier(endpoint['session']))
         if not enabled and endpoint:
             self.step = 'credential_removal'
             self.remove_credentials(name, Path(endpoint['credentials']).expanduser())
@@ -669,18 +671,26 @@ class Machine:
         subprocess.run([tmux, '-L', name, 'new-session', '-d', '-s', name, '-c', cwd, '--'] + command,
                        check=True, timeout=10, capture_output=True)
 
+    def stop_started_fork(self, name, session):
+        """Stop the tmux server a fork started (tmux -L <name> running claude --resume <session>).
+
+        Any other server of that name, or a session a person opened, is left alone."""
+        import shutil
+
+        tmux = shutil.which('tmux')
+        if not tmux:
+            return
+        panes = subprocess.run([tmux, '-L', name, 'list-panes', '-a', '-F', '#{pane_start_command}'],
+                               timeout=10, capture_output=True, text=True)
+        if panes.returncode == 0 and f'--resume {session}' in panes.stdout:
+            subprocess.run([tmux, '-L', name, 'kill-server'], timeout=10, capture_output=True)
+
     def discard_fork(self, name, session):
         """Undo a fork whose enrollment failed: stop its session, remove its transcript."""
         import shutil
 
         session = identifier(session)
-        tmux = shutil.which('tmux')
-        if tmux:
-            # Only stop the server this fork started: its pane runs claude --resume <session>.
-            panes = subprocess.run([tmux, '-L', name, 'list-panes', '-a', '-F', '#{pane_start_command}'],
-                                   timeout=10, capture_output=True, text=True)
-            if panes.returncode == 0 and session in panes.stdout:
-                subprocess.run([tmux, '-L', name, 'kill-server'], timeout=10, capture_output=True)
+        self.stop_started_fork(name, session)
         rows = self.connector.store.rows('SELECT profile FROM nats_forked_profiles WHERE session=?', (session,))
         if rows and Path(rows[0]['profile']) in self.claude_configs:
             for transcript in (Path(rows[0]['profile']) / 'projects').glob(f'*/{session}.jsonl'):
