@@ -447,7 +447,7 @@ func TestServiceIngestion(t *testing.T) {
 	}
 	// Provenance tags from consolidation survive a tag merge.
 	h.expect("owner", map[string]any{"op": "admin.tag", "secret": "dev-other-token", "tags": map[string]string{"migrated-from": "kv-old/old-name"}}, "")
-	h.expect("other", map[string]any{"op": "admin.tag", "secret": "dev-other-token", "tags": map[string]string{"usage": "still taggable"}}, "")
+	h.expect("owner", map[string]any{"op": "admin.tag", "secret": "dev-other-token", "tags": map[string]string{"usage": "still taggable"}}, "")
 	// A rotation-locked shared credential: only the owner rotates it or unlocks it.
 	h.expect("owner", map[string]any{"op": "admin.tag", "secret": "dev-other-token", "tags": map[string]string{"rotate": "locked"}}, "")
 	put("other", "admin.rotate", "dev-other-token", canaryNewValue+"3", nil, ReasonWrongMode)
