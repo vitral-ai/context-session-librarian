@@ -1864,6 +1864,72 @@ func TestOperatorMode(t *testing.T) {
 				t.Fatal("inspect of an unknown agent did not answer")
 			}
 			assertResponseCode(t, missingReply.Data, "not_found")
+			// fork: the source machine forks the session, then the fork is
+			// onboarded as a new agent; its session cannot be bound twice.
+			forkName := name + "-fork"
+			forkSession := randomID()
+			forked := sendOwner(map[string]any{"action": "fork", "source": name, "name": forkName})
+			forkMsg, err := requests.NextMsg(5 * time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var forkAsk map[string]string
+			if json.Unmarshal(forkMsg.Data, &forkAsk) != nil || forkAsk["action"] != "fork" || forkAsk["name"] != name ||
+				forkAsk["as"] != forkName || len(forkAsk) != 3 {
+				t.Fatalf("bad machine fork request: %s", forkMsg.Data)
+			}
+			if err := forkMsg.Respond([]byte(`{"state":"ready","step":"forked","session":"` + forkSession + `"}`)); err != nil {
+				t.Fatal(err)
+			}
+			installMsg, err := requests.NextMsg(5 * time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var forkInstall provisionRequest
+			if json.Unmarshal(installMsg.Data, &forkInstall) != nil || forkInstall.Action != "onboard" ||
+				forkInstall.Name != forkName || forkInstall.Thread != forkSession || forkInstall.CLI != cli {
+				t.Fatalf("fork was not onboarded on its new session: %s", installMsg.Data)
+			}
+			if err := installMsg.Respond([]byte(`{"state":"ready"}`)); err != nil {
+				t.Fatal(err)
+			}
+			forkClaims, err := jwt.DecodeUserClaims(forkInstall.JWT)
+			if err != nil {
+				t.Fatal(err)
+			}
+			forkTest := enrollmentTestID(forkName, forkSession, forkClaims.Subject)
+			if !awaitEnrollment(ctx, func() (bool, error) {
+				record, _, err := readState[messageRecord](ctx, service.state, "message."+forkTest)
+				if errors.Is(err, jetstream.ErrKeyNotFound) {
+					return false, nil
+				}
+				return record.Sequence != 0, err
+			}) {
+				t.Fatal("fork test failed to reach the inbox")
+			}
+			forkConn := fixtureConnect(t, url, forkName, credentials{JWT: forkInstall.JWT, Seed: forkInstall.Seed})
+			call(forkConn, "ctl.receipt."+forkName, testReceipt(forkInstall, forkTest), "")
+			var forkResult enrollmentResult
+			if got := <-forked; got == nil || json.Unmarshal(got.Data, &forkResult) != nil ||
+				forkResult.State != "forked" || forkResult.ID != forkSession {
+				t.Fatalf("fork did not complete: %+v", forkResult)
+			}
+			if record, _, err := readState[Agent](ctx, service.state, "agent."+forkName); err != nil ||
+				!slices.Contains(record.Coordinators, "sender") || record.Machine != "fixture" {
+				t.Fatalf("fork did not inherit the source coordinator and machine: %+v", record)
+			}
+			var duplicate enrollmentResult
+			twice := input
+			twice.Name, twice.Thread = name+"-twice", forkSession
+			if got := <-sendOwner(twice); got == nil || json.Unmarshal(got.Data, &duplicate) != nil ||
+				duplicate.Step != "session_owned" || duplicate.Detail != forkName {
+				t.Fatalf("second binding of a session was not refused with its owner: %+v", duplicate)
+			}
+			var again enrollmentResult
+			if got := <-sendOwner(map[string]any{"action": "fork", "source": name, "name": forkName}); got == nil ||
+				json.Unmarshal(got.Data, &again) != nil || again.State != "failed" || again.Step != "validate" {
+				t.Fatalf("fork onto an existing name was not refused: %+v", again)
+			}
 			retry := sendOwner(input)
 			payload = expectProvision(requests, "onboard")
 			retryID := witnessID(payload)

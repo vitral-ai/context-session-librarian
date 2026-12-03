@@ -600,11 +600,9 @@ class Machine:
             records = list(read_records(stream))
         lines = []
         for record in records:
-            cwd = record.get('cwd')
-            copied = rewrite(record, forked, cwd, session) if cwd is not None else rewrite(record, forked, '', session)
+            # rewrite() only sets cwd on records that carry one; keep each record's own.
+            copied = rewrite(record, forked, record.get('cwd', ''), session)
             if copied is not None:
-                if cwd is None:
-                    copied.pop('cwd', None)
                 lines.append(encode(copied) + '\n')
         descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:

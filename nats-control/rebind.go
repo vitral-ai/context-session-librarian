@@ -80,6 +80,9 @@ func (s *Service) requestMove(ctx context.Context, caller string, agent Agent, b
 }
 
 func (s *Service) runEnrollment(ctx context.Context, action string, body []byte, actor string) (enrollmentResult, error) {
+	if action == "fork" {
+		return s.forkAgent(ctx, body, actor)
+	}
 	if action != "rebind" {
 		return s.enrollmentAs(ctx, body, actor)
 	}
