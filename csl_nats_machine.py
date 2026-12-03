@@ -570,9 +570,18 @@ class Machine:
         return failed
 
     def apply(self, body):
+        import fcntl
+
         self.step = 'validate'
         try:
-            return self.apply_request(decode(body))
+            # The connector and an offline install_issued may both write the
+            # adapter config and sender routes; serialize them across processes.
+            lock = os.open(str(self.receivers.path) + '.lock', os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                return self.apply_request(decode(body))
+            finally:
+                os.close(lock)
         except APPLY_ERRORS:
             return {'state': 'failed', 'step': self.step}
 
@@ -772,6 +781,53 @@ class Machine:
         if not ready.wait(PROVISION_WAIT):
             return {'state': 'failed', 'step': 'receiver_ready'}
         return {'state': 'ready', 'step': 'onboarded'}
+
+
+class _OfflineReceivers:
+    """Receiver stand-in for an install outside the connector process.
+
+    The running connector's watchdog starts the receiver from the new
+    mapping, so nothing is started or awaited here."""
+
+    def __init__(self, connector, path):
+        self.connector = connector
+        self.path = path
+
+    def stop(self, name):
+        return None
+
+    def start(self, settings, name, endpoint):
+        started = Event()
+        started.set()
+        return started
+
+
+def install_issued(metadata_path, config_path, name, cli, session, jwt, seed):
+    """Install a credential issued by the owner delegate on a machine without provisioning.
+
+    Same steps as a machine onboard: 0600 credential, mapping, sender route,
+    Claude mailbox, hook wrapper and hook entries. Returns {state, step};
+    the credential is never printed or returned."""
+    from types import SimpleNamespace
+
+    if cli != 'claude':
+        return {'state': 'failed', 'step': 'unsupported_cli'}
+    config_path = Path(config_path).expanduser().absolute()
+    try:
+        settings = config(config_path, load_agents=False)
+        store = Store(settings['connector_home'])
+    except (BridgeError, OSError, sqlite3.Error):
+        return {'state': 'failed', 'step': 'adapter_config'}
+    try:
+        connector = SimpleNamespace(store=store, agents={}, locks={}, waiters={}, nats_turn_routes={})
+        try:
+            machine = Machine(_OfflineReceivers(connector, config_path), metadata_path)
+        except (BridgeError, OSError, KeyError, TypeError, ValueError, sqlite3.Error):
+            return {'state': 'failed', 'step': 'machine_config'}
+        return machine.apply(encode({'action': 'onboard', 'name': name, 'cli': cli, 'thread': session,
+                                     'jwt': jwt, 'seed': seed}).encode())
+    finally:
+        store.close()
 
 
 async def provision_loop(machine_adapter, settings):
