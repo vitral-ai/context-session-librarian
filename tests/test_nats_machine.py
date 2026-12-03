@@ -17,6 +17,30 @@ from csl_nats import ClaudeInbox, Client, Ledger, delivery_fingerprint, drained,
 from csl_nats_machine import Machine, ReceiverDrain, ReceiverRun, Receivers, provision_loop, read_private, write_private
 
 
+class FakeTmux:
+    """tmux -L <name> as a set of servers: {name: [server_pid, [(session_name, start_command), ...]]}."""
+
+    def __init__(self, servers=None):
+        self.servers, self.killed = servers or {}, []
+
+    def __call__(self, argv, **_):
+        name, verb = argv[2], argv[3]
+        if verb == 'list-panes':
+            if name not in self.servers:
+                return subprocess.CompletedProcess(argv, 1, stdout='', stderr='no server running')
+            pid, panes = self.servers[name]
+            return subprocess.CompletedProcess(argv, 0, stdout=''.join(f'{pid}\t{s}\t{c}\n' for s, c in panes))
+        if verb == 'kill-server':
+            self.killed.append(name)
+            self.servers.pop(name, None)
+            return subprocess.CompletedProcess(argv, 0)
+        if verb == 'new-session':
+            command = ' '.join(argv[argv.index('--') + 1:])
+            self.servers[name] = ['4242', [(argv[argv.index('-s') + 1], command)]]
+            return subprocess.CompletedProcess(argv, 0)
+        raise AssertionError(argv)
+
+
 class MachineTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -549,11 +573,11 @@ class MachineTests(unittest.TestCase):
         outside.mkdir()
         self.machine.remove_mailbox('worker', outside)
         self.assertTrue(outside.is_dir(), 'a mailbox outside the CSL mailbox directory is untouched')
-        # A session the fork flow started (tmux -L worker running claude --resume <session>) is stopped.
-        started = subprocess.CompletedProcess([], 0, stdout=f'/usr/bin/claude --resume {self.thread}\n')
-        with patch('shutil.which', return_value='/usr/bin/tmux'), patch('subprocess.run', return_value=started) as run:
+        # A tmux server the fork flow did not record is never stopped, even one running this session.
+        tmux = FakeTmux({'worker': ['77', [('worker', f'/usr/bin/claude --resume {self.thread}')]]})
+        with patch('shutil.which', return_value='/usr/bin/tmux'), patch('subprocess.run', tmux):
             self.assertEqual(self.apply('offboard', 'claude')['state'], 'ready')
-        self.assertTrue(any(call.args[0][-1] == 'kill-server' and 'worker' in call.args[0] for call in run.call_args_list))
+        self.assertEqual(tmux.killed, [])
         for event, groups in read_private(settings)['hooks'].items():
             self.assertEqual(groups, unrelated['hooks'].get(event, []))
         self.assertFalse(mailbox.exists(), 'offboard removes the CSL mailbox')
@@ -655,10 +679,15 @@ class MachineTests(unittest.TestCase):
         with patch('csl_bridge_claude_notify.endpoint', return_value='1:100'):
             self.assertEqual(install_issued(self.metadata, self.config, 'laptop-fork', 'claude', session, 'j', 's')['state'],
                              'ready')
-        started = subprocess.CompletedProcess([], 0, stdout=f'/usr/bin/claude --resume {session}\n')
-        with patch('shutil.which', return_value='/usr/bin/tmux'), patch('subprocess.run', return_value=started) as run:
+        command = f'/usr/bin/claude --resume {session}'
+        store = Store(self.root / 'bridge')
+        with store.transaction() as db:
+            db.execute('INSERT INTO nats_started_forks VALUES (?,?,?,?)', ('laptop-fork', session, '4242', command))
+        store.close()
+        tmux = FakeTmux({'laptop-fork': ['4242', [('laptop-fork', command)]]})
+        with patch('shutil.which', return_value='/usr/bin/tmux'), patch('subprocess.run', tmux):
             self.assertEqual(discard_issued(self.metadata, self.config, 'laptop-fork'), [])
-        self.assertTrue(any(call.args[0][-1] == 'kill-server' and 'laptop-fork' in call.args[0] for call in run.call_args_list))
+        self.assertEqual(tmux.killed, ['laptop-fork'])
         self.assertNotIn('laptop-fork', read_private(self.config)['agents'])
 
     def test_failed_issued_install_leaves_nothing_behind(self):
@@ -776,13 +805,58 @@ class MachineTests(unittest.TestCase):
             self.machine.discard_fork('lead-fork', str(uuid.uuid4()))
         self.assertFalse(any(call.args[0][-1] == 'kill-server' for call in run.call_args_list),
                          'a tmux server not running this fork is left alone')
-        ours = subprocess.CompletedProcess([], 0, stdout=f'claude --resume {reply["session"]}\n')
-        with patch('subprocess.run', return_value=ours) as run:
+        command = f'claude --resume {reply["session"]}'
+        with self.store.transaction() as db:
+            db.execute('INSERT INTO nats_started_forks VALUES (?,?,?,?)', ('lead-fork', reply['session'], '4242', command))
+        tmux = FakeTmux({'lead-fork': ['4242', [('lead-fork', command)]]})
+        with patch('shutil.which', return_value='/usr/bin/tmux'), patch('subprocess.run', tmux):
             self.assertEqual(self.machine.apply(encode({'action': 'fork_discard', 'name': 'lead-fork',
                                                         'session': reply['session']}).encode())['state'], 'ready')
         self.assertFalse(copy.exists())
-        self.assertTrue(any(call.args[0][-1] == 'kill-server' and 'lead-fork' in call.args[0] for call in run.call_args_list))
+        self.assertEqual(tmux.killed, ['lead-fork'])
         self.assertTrue(source.exists())
+
+    def test_fork_stop_kills_only_the_exact_server_it_started(self):
+        claude = str(self.launcher)  # any existing file stands in for the claude binary
+        which = lambda tool: '/usr/bin/tmux' if tool == 'tmux' else claude
+
+        def start(name, session, servers=None):
+            tmux = FakeTmux(servers)
+            with patch('shutil.which', which), patch('subprocess.run', tmux):
+                self.machine.start_claude(name, self.root / '.claude', session, str(self.root))
+            return tmux
+
+        def stop(tmux, name, session):
+            with patch('shutil.which', which), patch('subprocess.run', tmux):
+                self.machine.stop_started_fork(name, session)
+            return tmux.killed
+
+        owned = str(uuid.uuid4())
+        tmux = start('fork-a', owned)
+        self.assertEqual(stop(tmux, 'fork-a', owned), ['fork-a'], 'the exact started server is stopped')
+        self.assertEqual(stop(FakeTmux({'fork-a': ['4242', [('fork-a', f'{claude} --resume {owned}')]]}), 'fork-a', owned),
+                         [], 'its record is gone after the stop')
+
+        def tampered(change):
+            session = str(uuid.uuid4())
+            tmux = start('fork-b', session)
+            change(tmux.servers['fork-b'], session)
+            return stop(tmux, 'fork-b', session)
+
+        self.assertEqual(tampered(lambda server, _: server[1].append(('fork-b', 'bash'))), [], 'another pane')
+        self.assertEqual(tampered(lambda server, _: server[1].append(('notes', 'vim'))), [], 'another session')
+        self.assertEqual(tampered(lambda server, _: server.__setitem__(0, '9999')), [], 'a restarted server')
+        self.assertEqual(tampered(lambda server, session: server.__setitem__(
+            1, [('fork-b', f'{claude} --resume {session} --extra')])), [], 'a longer argument list')
+        self.assertEqual(tampered(lambda server, session: server.__setitem__(
+            1, [('fork-b', f'/usr/bin/vim --resume {session}')])), [], 'another program')
+        untracked = str(uuid.uuid4())
+        other = FakeTmux({'fork-c': ['55', [('fork-c', f'{claude} --resume {untracked}')]]})
+        self.assertEqual(stop(other, 'fork-c', untracked), [], 'an untracked server, even one running the session')
+        busy = FakeTmux({'fork-d': ['66', [('fork-d', 'bash')]]})
+        with patch('shutil.which', which), patch('subprocess.run', busy), self.assertRaisesRegex(BridgeError, 'already exists'):
+            self.machine.start_claude('fork-d', self.root / '.claude', str(uuid.uuid4()), str(self.root))
+        self.assertEqual(busy.servers['fork-d'], ['66', [('fork-d', 'bash')]], 'nothing is added to an existing server')
 
     def test_fork_local_then_install_issued_onboards_a_laptop_fork(self):
         from csl_nats_machine import fork_local, install_issued

@@ -474,6 +474,17 @@ def machine_without_provisioning(path):
     return 'credentials' not in metadata
 
 
+def tmux_panes(tmux, name):
+    """[[server_pid, session_name, pane_start_command], ...] of the tmux server
+    named exactly name, or None when no such server runs."""
+    listed = subprocess.run([tmux, '-L', name, 'list-panes', '-a', '-F',
+                             '#{pid}\t#{session_name}\t#{pane_start_command}'],
+                            timeout=10, capture_output=True, text=True)
+    if listed.returncode != 0:
+        return None
+    return [line.split('\t', 2) for line in listed.stdout.splitlines() if line]
+
+
 class Machine:
     def __init__(self, receivers, path):
         self.receivers = receivers
@@ -499,6 +510,11 @@ class Machine:
             # process (fork_local, then install_issued); keep its profile durably.
             db.execute('''CREATE TABLE IF NOT EXISTS nats_forked_profiles
                 (session TEXT PRIMARY KEY, profile TEXT NOT NULL)''')
+            # The exact tmux server a fork start created: only that server, with
+            # that pid and its single original pane, is ever stopped.
+            db.execute('''CREATE TABLE IF NOT EXISTS nats_started_forks
+                (name TEXT PRIMARY KEY, session TEXT NOT NULL, server_pid TEXT NOT NULL,
+                 command TEXT NOT NULL)''')
 
     def claude_profile(self, session):
         from csl_bridge_claude_notify import endpoint
@@ -774,22 +790,40 @@ class Machine:
         command = [claude, '--resume', session]
         if Path(profile).absolute() != (Path.home() / '.claude').absolute():
             command = ['env', f'CLAUDE_CONFIG_DIR={profile}'] + command
+        if tmux_panes(tmux, name) is not None:
+            # Never add a session to a server someone else runs under this name.
+            raise BridgeError(f'A tmux server named {name} already exists; not starting the fork in it')
         subprocess.run([tmux, '-L', name, 'new-session', '-d', '-s', name, '-c', cwd, '--'] + command,
                        check=True, timeout=10, capture_output=True)
+        panes = tmux_panes(tmux, name)
+        if not panes or len(panes) != 1 or panes[0][1] != name:
+            raise BridgeError(f'The fork tmux server {name} could not be read back; it is not tracked')
+        with self.connector.store.transaction() as db:
+            db.execute('''INSERT INTO nats_started_forks VALUES (?,?,?,?) ON CONFLICT(name) DO UPDATE SET
+                session=excluded.session,server_pid=excluded.server_pid,command=excluded.command''',
+                       (name, session, panes[0][0], panes[0][2]))
 
     def stop_started_fork(self, name, session):
-        """Stop the tmux server a fork started (tmux -L <name> running claude --resume <session>).
+        """Stop the tmux server this machine's fork start created for name and session.
 
-        Any other server of that name, or a session a person opened, is left alone."""
+        Only a recorded server is stopped, and only while it is still exactly what
+        was started: same server pid, one pane, in the session named name, with the
+        identical start command. Anything else (an untracked server, another pane or
+        session, a different program) is left running."""
         import shutil
 
-        tmux = shutil.which('tmux')
-        if not tmux:
+        rows = self.connector.store.rows('SELECT server_pid,command FROM nats_started_forks WHERE name=? AND session=?',
+                                         (name, session))
+        if not rows:
             return
-        panes = subprocess.run([tmux, '-L', name, 'list-panes', '-a', '-F', '#{pane_start_command}'],
-                               timeout=10, capture_output=True, text=True)
-        if panes.returncode == 0 and f'--resume {session}' in panes.stdout:
+        tmux = shutil.which('tmux')
+        panes = tmux_panes(tmux, name) if tmux else None
+        if panes == [[rows[0]['server_pid'], name, rows[0]['command']]]:
             subprocess.run([tmux, '-L', name, 'kill-server'], timeout=10, capture_output=True)
+        elif panes is not None:
+            LOG.warning('Fork tmux server %s changed since it was started; left running', name)
+        with self.connector.store.transaction() as db:
+            db.execute('DELETE FROM nats_started_forks WHERE name=? AND session=?', (name, session))
 
     def discard_fork(self, name, session):
         """Undo a fork whose enrollment failed: stop its session, remove its transcript."""
