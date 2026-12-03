@@ -62,12 +62,16 @@ func run() (string, error) {
 	telemetryPlacement := flag.String("machine-telemetry-placement", "", "comma-separated verified agent=machine overrides")
 	outageLatch := flag.Bool("machine-outage-latch", false, "publish persisted outage state and transitions with the matched telemetry helper")
 	serviceProfile := flag.String("issue-service-user", "", "issue one fixed service user profile (csl-secrets or owner-delegate) locally and exit")
-	serviceOut := flag.String("out", "", "with -issue-service-user and no -public-key: credentials file to create (0600, never overwritten)")
+	serviceOut := flag.String("out", "", "with -issue-service-user and no -public-key: credentials file to create (0600); with -gen-auth-signing-key: seed file (0640); never overwritten")
+	genAuthKey := flag.Bool("gen-auth-signing-key", false, "with -out: create a new AUTH account signing seed file (0640, never overwritten) and print only its public key")
 	calloutCreds := flag.String("auth-callout-credentials", "", "callout service user credentials in the AUTH account; enables the runtime OIDC exchange")
 	calloutIssuerFile := flag.String("auth-callout-issuer-file", "", "AUTH account (signing) seed that signs authorization responses")
 	calloutIssuerAccount := flag.String("auth-callout-issuer-account", "", "AUTH account public key, when the issuer seed is a signing key")
 	servicePublic := flag.String("public-key", "", "with -issue-service-user: user public key; prints only the signed JWT")
 	flag.Parse()
+	if *genAuthKey {
+		return *tenant, generateAuthSigningKey(*serviceOut)
+	}
 	if *serviceProfile != "" {
 		return *tenant, issueServiceUser(*serviceProfile, *tenant, *account, *signerFile, *ownerDelegate, *servicePublic, *serviceOut, *domains)
 	}
@@ -417,4 +421,41 @@ func openCallout(broker, ca, creds, issuerFile, issuerAccount string) (control.C
 	config := control.CalloutConfig{Conn: conn, Issuer: issuer, IssuerAccount: issuerAccount,
 		Verifier: control.NewGitHubOIDCVerifier()}
 	return config, func() { conn.Close(); issuer.Wipe() }, nil
+}
+
+// generateAuthSigningKey creates an AUTH account signing key on this host.
+// The seed goes only to a new file (0640, so the service group can read it);
+// stdout carries the public key for the operator to add to the AUTH account.
+func generateAuthSigningKey(out string) error {
+	if out == "" {
+		return errors.New("-gen-auth-signing-key requires -out")
+	}
+	key, err := nkeys.CreateAccount()
+	if err != nil {
+		return err
+	}
+	defer key.Wipe()
+	seed, err := key.Seed()
+	if err != nil {
+		return err
+	}
+	defer clear(seed)
+	public, err := key.PublicKey()
+	if err != nil {
+		return err
+	}
+	file, err := os.OpenFile(out, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o640)
+	if err != nil {
+		return fmt.Errorf("unable to create %s (it must not exist): %w", out, err)
+	}
+	if _, err := file.Write(append(seed, '\n')); err != nil {
+		file.Close()
+		_ = os.Remove(out)
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	fmt.Println(public)
+	return nil
 }

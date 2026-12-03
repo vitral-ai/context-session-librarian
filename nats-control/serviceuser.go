@@ -13,6 +13,8 @@ import (
 const (
 	ProfileSecrets       = "csl-secrets"
 	ProfileOwnerDelegate = "owner-delegate"
+	// ProfileAuthCallout is csl-control's callout responder in the AUTH account.
+	ProfileAuthCallout = "auth-callout"
 )
 
 // ServiceUserClaims builds the user claims for one fixed profile. delegate
@@ -56,8 +58,13 @@ func ServiceUserClaims(profile, tenant, delegate, publicKey string, domains []st
 		claims.Name = delegate + "-delegate"
 		claims.Pub.Allow = jwt.StringList{root + ".delegated." + delegate, root + ".ctl.secrets.delegated." + delegate}
 		claims.Sub.Allow = jwt.StringList{"_INBOX." + root + ".delegated." + delegate + ".>"}
+	case ProfileAuthCallout:
+		// Receives authorization requests and answers each once; nothing else.
+		claims.Name = "csl-control-callout"
+		claims.Sub.Allow = jwt.StringList{AuthCalloutSubject}
+		claims.Resp = &jwt.ResponsePermission{MaxMsgs: 1}
 	default:
-		return nil, fmt.Errorf("unknown service user profile %q (allowed: %s, %s)", profile, ProfileSecrets, ProfileOwnerDelegate)
+		return nil, fmt.Errorf("unknown service user profile %q (allowed: %s, %s, %s)", profile, ProfileSecrets, ProfileOwnerDelegate, ProfileAuthCallout)
 	}
 	claims.Tags = jwt.TagList{"service:" + profile}
 	return claims, nil

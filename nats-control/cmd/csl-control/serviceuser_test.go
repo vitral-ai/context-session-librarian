@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -53,5 +54,45 @@ func TestIssueServiceUserWritesOnlyANewPrivateFile(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "x.creds")); !os.IsNotExist(err) {
 		t.Fatal("refused issuance left a file")
+	}
+}
+
+func TestGenerateAuthSigningKeyWritesOnlyANewSeedFile(t *testing.T) {
+	dir := t.TempDir()
+	out := filepath.Join(dir, "auth-signing.nk")
+	if err := generateAuthSigningKey(""); err == nil {
+		t.Fatal("generated without -out")
+	}
+	stdout := os.Stdout
+	read, write, _ := os.Pipe()
+	os.Stdout = write
+	err := generateAuthSigningKey(out)
+	write.Close()
+	os.Stdout = stdout
+	if err != nil {
+		t.Fatal(err)
+	}
+	printed, _ := io.ReadAll(read)
+	public := strings.TrimSpace(string(printed))
+	info, err := os.Stat(out)
+	if err != nil || info.Mode().Perm() != 0o640 {
+		t.Fatalf("seed file mode: %v %v", info, err)
+	}
+	seed, _ := os.ReadFile(out)
+	key, err := nkeys.FromSeed(trim(seed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := key.PublicKey(); got != public || !nkeys.IsValidPublicAccountKey(public) {
+		t.Fatalf("stdout is not the account public key of the written seed")
+	}
+	if strings.Contains(string(printed), string(trim(seed))) {
+		t.Fatal("seed printed")
+	}
+	if err := generateAuthSigningKey(out); err == nil || !strings.Contains(err.Error(), "must not exist") {
+		t.Fatalf("existing seed overwritten: %v", err)
+	}
+	if again, _ := os.ReadFile(out); string(again) != string(seed) {
+		t.Fatal("seed file changed")
 	}
 }
