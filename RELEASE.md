@@ -8,6 +8,24 @@ The version records below refer to their original published tags, which are unch
 
 ## Version records
 
+### v0.5.21 — collector Host environment association release candidate
+
+An enrolled Host can compare-and-set a separate owner/device-bound environment
+link on its existing signed-in local collector. The running watcher serializes
+updates; registration keeps the device ID and reports publication only after the
+Registry returns the intended device, kind and environment. Same-identity
+re-consent preserves the overlay. Host enrollment/revocation validation belongs
+to the paired Host; this metadata operation does not grant machine access.
+User settings, selection, checkpoints and writer fences remain intact. The release
+also includes the secrets, approver and NATS delivery changes listed in CHANGELOG,
+including isolated conversation scans that leave delivery RPCs responsive.
+Publish after independent review and exact hosted/native checks. Notify the
+coordinator before publication. For retained installs, fetch tags, switch to
+`v0.5.21` and re-run `./install.sh` with the same prefix (`./install.sh PREFIX`
+for a custom prefix). Verify `csl --version` reports 0.5.21 and
+`csl sync bind-host-environment --help` and `csl-resume-action --help` work.
+Preserve profiles and authentication.
+
 ### v0.5.20 — safe pre-request collector refresh recovery release candidate
 
 A transport-proven connection failure before any request bytes preserves the

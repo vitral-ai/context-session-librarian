@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.5.21
+
+- Add owner-attested Host environment binding for existing local collector profiles,
+  serialized through the running watcher or installation lock. Preserve the same
+  device, user settings, selection, checkpoints and writer fences; report local
+  persistence separately from exact Registry publication.
+- Preserve ordinary credential refresh and revocation handling while checking
+  the authenticated identity for a bound profile during registration.
+- Include secrets role-assigner administration using the caller's own credential,
+  legacy tag preservation, and approver handling for missing TOTP secrets and
+  bounded passive waits on self-clearing verification pages.
+- Allow delivery admission and release to wait for the shared control lock while
+  keeping saved handoff identity and confirmed-response requirements.
+- Keep conversation history and unread scans off the delivery RPC path, with
+  bounded read concurrency and identity revalidation before replying.
+- Re-read unmatched approver pages with their titles before refusing them, and
+  improve laptop onboarding rollback and enrollment-witness timeout handling
+  when the existing CSL configuration directory has normal 0755 permissions.
+
 ## 0.5.20
 
 - Preserve the current collector refresh credential when connection setup proves
