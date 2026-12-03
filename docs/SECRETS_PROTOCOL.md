@@ -67,7 +67,8 @@ Three kinds of caller, decided by comms-orchestrator for phase A (PR #255):
 The registry's agent kind narrows what any role grants:
 
 - **Runtime and machine identities**: every `admin.*` op is refused with `wrong_mode`.
-- **Forks** (an agent with `forked_from`): hold no roles; `get` and `code` answer `not_assigned`.
+- **Forks** (an agent with `forked_from`): hold no roles. `list` is empty and `get`/`code` answer
+  `not_assigned`, even if an assignment is stored; `admin.assign.add` for a fork is refused with `bad_request`.
 - **The person identity**: every op is refused with `wrong_mode` for now.
 
 `pub` is the kit's ephemeral X25519 public key, 32 bytes, standard base64
