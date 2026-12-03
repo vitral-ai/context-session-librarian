@@ -2785,6 +2785,23 @@ func TestOperatorMode(t *testing.T) {
 			// A failed laptop install aborts its never-ACKed issue: no registration,
 			// pair, session claim or usable key is left, and the name can be issued again.
 			check(map[string]any{"action": "issue-abort", "name": laptopAgent, "session": thread, "id": issued.TestID}, "forbidden")
+			// Replied after the ACK: still live, still reported acked, still not abortable.
+			testRecord, _, err := readState[messageRecord](ctx, service.state, "message."+issued.TestID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if receipt, err := service.recordMessageProgress(ctx, testRecord, "replied", time.Now().UTC()); err != nil || receipt.State != "replied" {
+				t.Fatalf("could not mark the test replied: %+v %v", receipt, err)
+			}
+			var replied sendResult
+			if json.Unmarshal(check(map[string]any{"action": "issue-check", "name": laptopAgent, "id": issued.TestID}, ""), &replied) != nil ||
+				replied.State != "acked" {
+				t.Fatalf("replied test not reported acked: %+v", replied)
+			}
+			check(map[string]any{"action": "issue-abort", "name": laptopAgent, "session": thread, "id": issued.TestID}, "forbidden")
+			if _, _, err := readState[Agent](ctx, service.state, "agent."+laptopAgent); err != nil {
+				t.Fatalf("refused abort removed the live agent: %v", err)
+			}
 			const abortedAgent = "laptop-aborted-worker"
 			abortThread := randomID()
 			abortIssue := map[string]any{"action": "issue", "name": abortedAgent, "cli": "claude", "machine": "laptop",

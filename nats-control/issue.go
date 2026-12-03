@@ -150,7 +150,7 @@ func (s *Service) issueCheck(ctx context.Context, request issueRequest) (any, er
 		return nil, err
 	}
 	result := "pending"
-	if state.State == "acked" {
+	if state.ackedOrLater() {
 		result = "acked"
 	} else if record.OnboardAbandoned || state.State == "dropped" {
 		result = "abandoned"
@@ -224,7 +224,7 @@ func (s *Service) abortableIssue(ctx context.Context, name, session, id string) 
 	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
 		return enrollmentRequest{}, "", err
 	}
-	if state.State == "acked" {
+	if state.ackedOrLater() {
 		return enrollmentRequest{}, "", forbidden("agent " + name + " ACKed its delivery test; use offboard")
 	}
 	keys, err := stateKeys(ctx, s.state, "pair."+name+".*")

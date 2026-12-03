@@ -27,6 +27,12 @@ func progressRank(stage string) int {
 	return 0
 }
 
+// ackedOrLater reports whether the message was ACKed, even if it has since
+// progressed (replied) or was dropped after an ACK.
+func (state messageState) ackedOrLater() bool {
+	return progressRank(state.State) >= progressRank("acked") || !state.Times["acked"].IsZero()
+}
+
 func (state messageState) timestamps(acceptedAt time.Time) map[string]time.Time {
 	times := make(map[string]time.Time, len(state.Times)+2)
 	for stage, at := range state.Times {
