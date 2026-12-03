@@ -52,7 +52,11 @@ def retry_after_seconds(value):
 
 
 class WriterRetryBudget:
-    """One Registry call, including HTTP retries and credential refresh."""
+    """Registry retry admission, not a deadline for credential rotation.
+
+    Token lookup/refresh keeps its own bounded recovery policy. Its elapsed time
+    consumes this window; no Registry submission is admitted after it closes.
+    """
     def __init__(self):
         self.deadline = time.monotonic() + 45
         self.attempts = 0
@@ -224,6 +228,11 @@ class Registry:
                     self.tokens.revoke_locally()
                     raise
                 if error.status != 401 or auth_attempt:
+                    raise
+                # Do not consume a rotating credential when no Registry retry
+                # can follow. Credential rotation has its own timeout; its time
+                # still consumes this admission window.
+                if budget and budget.exhausted():
                     raise
                 self.tokens.access_token(force_refresh=True)
 

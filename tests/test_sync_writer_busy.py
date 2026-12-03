@@ -14,6 +14,7 @@ from csl_sync_state import SyncError
 class WriterBusyTests(unittest.TestCase):
     def setUp(self):
         self.clock = 0.0
+        self.refreshes = 0
         self.waits, self.requests = [], []
         self.time = patch('csl_sync_http.time.monotonic', side_effect=lambda: self.clock)
         self.time.start(); self.addCleanup(self.time.stop)
@@ -110,6 +111,7 @@ class WriterBusyTests(unittest.TestCase):
 
     def token(self, options, refresh_seconds):
         if options.get('force_refresh'):
+            self.refreshes += 1
             self.clock += refresh_seconds
         return 'synthetic'
 
@@ -136,6 +138,23 @@ class WriterBusyTests(unittest.TestCase):
             self.registry.call('POST', '/sessions/ss_fixture/writer/acquire', body={}, key='same')
         self.assertEqual(len(self.requests), 3)
         self.assertLessEqual(self.clock, 45)
+
+    def test_credential_rotation_can_finish_after_admission_window_without_retry(self):
+        self.sequence([(429, 'account_busy', 44), (401, 'unauthenticated', 0),
+                       (200, '', 0)], refresh_seconds=5)
+        with self.assertRaisesRegex(SyncError, 'unauthenticated'):
+            self.registry.call('POST', '/sessions/ss_fixture/writer/acquire', body={}, key='same')
+        self.assertEqual(self.clock, 49.25)
+        self.assertEqual(self.refreshes, 1)
+        self.assertEqual(len(self.requests), 2)  # no late third submission
+
+    def test_last_submission_401_never_refreshes(self):
+        self.sequence([(429, 'account_busy', 1)]*7 + [(401, 'unauthenticated', 0)],
+                      refresh_seconds=5)
+        with self.assertRaisesRegex(SyncError, 'unauthenticated'):
+            self.registry.call('POST', '/sessions/ss_fixture/writer/acquire', body={}, key='same')
+        self.assertEqual(len(self.requests), 8)
+        self.assertEqual(self.refreshes, 0)
 
     def test_explicit_writer_preflight_read_uses_busy_policy(self):
         self.serve(4, after='1')
