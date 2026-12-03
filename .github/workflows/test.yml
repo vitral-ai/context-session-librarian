@@ -31,6 +31,9 @@ jobs:
           python -m unittest discover -s tests -p test_sync_cli.py -v
       - name: Verify native watcher mutation serialization
         run: python -m unittest discover -s tests -p test_sync_mutation.py -v
+      - name: Preserve synced checkpoints while the Host holds the native lock
+        working-directory: tests
+        run: python -m unittest test_sync.SyncTests.test_native_contention_preserves_synced_checkpoint_on_both_pass_paths test_sync.SyncTests.test_contention_checkpoint_still_requires_exact_native_bytes_for_resume test_sync.SyncTests.test_post_acquisition_busy_and_unsynced_contention_keep_normal_error_handling -v
       - name: Verify native workspace broker and private spools
         run: python -m unittest discover -s tests -p "test_workspace*.py" -v
   windows-cli:
@@ -47,6 +50,9 @@ jobs:
         run: python -m unittest test_sync_cli.CLITests.test_powershell_retry_quotes_spaced_paths_and_apostrophes test_sync_cli.CLITests.test_powershell_retry_executes_with_spaced_script_path -v
       - name: Verify native watcher mutation serialization
         run: python -m unittest discover -s tests -p test_sync_mutation.py -v
+      - name: Preserve synced checkpoints while the Host holds the native lock
+        working-directory: tests
+        run: python -m unittest test_sync.SyncTests.test_native_contention_preserves_synced_checkpoint_on_both_pass_paths test_sync.SyncTests.test_contention_checkpoint_still_requires_exact_native_bytes_for_resume test_sync.SyncTests.test_post_acquisition_busy_and_unsynced_contention_keep_normal_error_handling -v
       - name: Verify native workspace broker and private spools
         run: python -m unittest discover -s tests -p "test_workspace*.py" -v
   transfer:

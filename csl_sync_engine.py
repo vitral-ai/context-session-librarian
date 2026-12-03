@@ -1,6 +1,6 @@
 """Opt-in, bounded snapshot publisher. Provider parsing remains provider-owned."""
 from datetime import datetime, timedelta, timezone
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -46,6 +46,23 @@ def prefix(path, length):
 def safe_id(value):
     value = str(value)
     return value if len(value) <= 128 and not any(c in value for c in '/\\\r\n\t') else 'id-' + hashlib.sha256(value.encode()).hexdigest()[:16]
+
+
+class NativeLockBusy(SyncError):
+    """Native lock was unavailable before any work inside the lock started."""
+
+
+@contextmanager
+def sync_native_lock(provider, native_id):
+    from csl_sync_writer import native_lock
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(native_lock(provider, native_id))
+        except SyncError as error:
+            if error.code == 'collector_busy':
+                raise NativeLockBusy('collector_busy') from None
+            raise
+        yield
 
 
 class Providers:
@@ -239,8 +256,8 @@ class Collector:
                 try:
                     if getattr(self.providers, 'unchanged', lambda *a: False)(provider, native_id, self.state.session(provider, native_id)):
                         if provider in ('codex', 'claude'):
-                            from csl_sync_writer import native_lock, write_headers
-                            with native_lock(provider, native_id):
+                            from csl_sync_writer import write_headers
+                            with sync_native_lock(provider, native_id):
                                 write_headers(self.state, provider, native_id, self.registry)
                         results.append({'provider': provider, 'native_id': safe_id(native_id), 'status': 'synced', 'unchanged': True})
                         continue
@@ -259,8 +276,11 @@ class Collector:
                 except Exception as error:
                     code = getattr(error, 'code', 'sync_failed')
                     local = self.state.session(provider, native_id)
-                    local.update(status='error', last_error=safe_id(code))
-                    self.state.save_session(provider, native_id, local)
+                    # Lock contention did not start a sync or invalidate its last checkpoint.
+                    # Resume still independently checks current native bytes against it.
+                    if not (isinstance(error, NativeLockBusy) and local.get('status') == 'synced'):
+                        local.update(status='error', last_error=safe_id(code))
+                        self.state.save_session(provider, native_id, local)
                     results.append({'provider': provider, 'native_id': safe_id(native_id), 'status': 'error', 'error': safe_id(code)})
                     if code in ('credential_revoked', 'session_revoked', 'sign_in_required', 'refresh_outcome_unknown'):
                         raise SyncError(code) from None
@@ -409,9 +429,8 @@ class Collector:
         return pages, sequence
 
     def sync_session(self, provider, native_id, metadata):
-        from csl_sync_writer import native_lock
         if provider in ('codex', 'claude'):
-            with native_lock(provider, native_id):
+            with sync_native_lock(provider, native_id):
                 return self._sync_session(provider, native_id, metadata)
         return self._sync_session(provider, native_id, metadata)
 

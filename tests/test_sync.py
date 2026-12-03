@@ -40,6 +40,92 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(self.data(),b'one\ntwo\nthree\n');self.assertEqual(len(self.peer.views[('sessions/codex/fake-session',gen)]),3)
         status=json.dumps(self.state.status());self.assertNotIn(str(self.source),status);self.assertNotIn('one',status)
 
+    def test_native_contention_preserves_synced_checkpoint_on_both_pass_paths(self):
+        from csl_sync_writer import native_lock
+        with patch('csl_sync_providers.provider_home', return_value=self.root/'native'):
+            self.source.write_bytes(b'one\ntwo\n')
+            self.run_pass()
+            checkpoint = self.state.db.execute('SELECT data FROM sessions').fetchone()[0]
+            writes = list(self.peer.writes)
+            for unchanged in (False, True):
+                with self.subTest(unchanged=unchanged), patch.object(
+                        self.provider, 'unchanged', return_value=unchanged, create=True):
+                    with native_lock('codex', 'fake-session'):
+                        result = self.run_pass()
+                    self.assertEqual(result['sessions'][0]['error'], 'collector_busy')
+                    self.assertEqual(result['synced'], 0)
+                    self.assertEqual(self.state.db.execute('SELECT data FROM sessions').fetchone()[0], checkpoint)
+                    self.assertEqual(self.peer.writes, writes)
+            self.assertEqual(self.run_pass()['synced'], 1)
+
+    def test_contention_checkpoint_still_requires_exact_native_bytes_for_resume(self):
+        from csl_sync_writer import native_lock
+        from csl_standalone_writer import source_manifest, manifest_digest
+        from unittest.mock import Mock
+        with patch('csl_sync_providers.provider_home', return_value=self.root/'native'):
+            self.source.write_bytes(b'one\ntwo\n')
+            self.run_pass()
+            snapshot = self.state.session('codex', 'fake-session')['snapshot_id']
+            f = self.provider.raw_files('codex', 'fake-session')[0]
+            manifest = dict(version=3, sessions=[dict(provider='codex', id='fake-session', files=[
+                {k:f[k] for k in ('file_key', 'relative_path', 'role', 'sha256')} | dict(bytes=f['size'])])])
+            q = dict(provider='codex', native_id='fake-session', snapshot_id=snapshot,
+                     registry_session_id='ss_fixture', source_generation=0, manifest_sha256=manifest_digest(manifest))
+            registry = Mock()
+            registry.call.return_value = dict(id='ss_fixture', snapshot_id=snapshot,
+                                              manifest_json=json.dumps(manifest), server_time='fixture')
+            with native_lock('codex', 'fake-session'):
+                self.run_pass()
+            with patch('csl_sync_providers.raw_files', side_effect=self.provider.raw_files):
+                self.assertEqual(source_manifest(self.state, registry, q), manifest)
+                self.source.write_bytes(b'one\nchanged\n')
+                with native_lock('codex', 'fake-session'):
+                    self.run_pass()
+                with self.assertRaisesRegex(SyncError, 'writer_snapshot_changed'):
+                    source_manifest(self.state, registry, q)
+                # Restore the exact stopped bytes; the same checkpoint can now
+                # pass the real adoption checks and acquire once after lock release.
+                from test_sync_mutation import request
+                from csl_standalone_writer import execute
+                q = request() | q
+                self.state.set('device_id', q['expected_device_id'])
+                self.state.set('settings', dict(enabled=True, endpoint=self.peer.url))
+                row = dict(id=q['registry_session_id'], provider='codex', native_id='fake-session',
+                           snapshot_id=snapshot, sync=dict(complete=True),
+                           writer=dict(device_id=q['source_device_id'], generation=0, state='legacy'))
+                manifest_reply = registry.call.return_value
+                def call(method, path, **kwargs):
+                    if '/package-manifest?' in path: return manifest_reply
+                    if method == 'POST':
+                        self.assertTrue(path.endswith('/writer/acquire'))
+                        row['writer'] = dict(device_id=q['expected_device_id'], generation=1, state='active')
+                        return row['writer']
+                    return row
+                registry.call.side_effect = call
+                with patch('csl_sync_http.Registry', return_value=registry), patch(
+                        'csl_sync_writer.Writer.attest', return_value=q['account_id']), patch(
+                        'csl_standalone_writer.probe') as stopped_probe:
+                    # Actual drift still refuses before any acquisition or intent.
+                    with self.assertRaisesRegex(SyncError, 'writer_snapshot_changed'):
+                        execute(self.state, q)
+                    self.assertFalse(any(c.args[0] == 'POST' for c in registry.call.call_args_list))
+                    self.source.write_bytes(b'one\ntwo\n')
+                    self.assertEqual(execute(self.state, q)['state'], 'adopted')
+                    self.assertEqual(stopped_probe.call_count, 2)
+                self.assertEqual(sum(c.args[0] == 'POST' for c in registry.call.call_args_list), 1)
+
+    def test_post_acquisition_busy_and_unsynced_contention_keep_normal_error_handling(self):
+        from csl_sync_writer import native_lock
+        with patch('csl_sync_providers.provider_home', return_value=self.root/'native'):
+            with native_lock('codex', 'fake-session'):
+                self.run_pass()
+            self.assertEqual(self.state.session('codex', 'fake-session')['status'], 'error')
+            self.run_pass()
+            with patch('csl_sync_writer.write_headers', side_effect=SyncError('collector_busy')):
+                self.run_pass()
+            local = self.state.session('codex', 'fake-session')
+            self.assertEqual((local['status'], local['last_error']), ('error', 'collector_busy'))
+
     def test_lost_upload_response_is_idempotent(self):
         self.peer.drop_once=True;self.run_pass()
         self.assertEqual(self.data(),b'one\ntwo\n');self.assertEqual(len(self.peer.writes),2)
