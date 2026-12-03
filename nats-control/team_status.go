@@ -179,6 +179,10 @@ func (s *Service) teamStatus(ctx context.Context, entries []messageEntry, groups
 		}
 	}
 
+	notActing, err := s.teamNotActing(ctx, entries, member)
+	if err != nil {
+		return nil, err
+	}
 	var recipients []string
 	for name, team := range teams {
 		interval, err := deliveryInterval(agents[name].Delivery)
@@ -213,7 +217,7 @@ func (s *Service) teamStatus(ctx context.Context, entries []messageEntry, groups
 		if !active {
 			continue
 		}
-		section := renderTeamStatus(name, team, lastSent, latestOutgoing, replied, report, slot, now)
+		section := renderTeamStatus(name, team, lastSent, latestOutgoing, replied, report, slot, now, notActing[name])
 		for _, recipient := range slices.Sorted(maps.Keys(helds[name])) {
 			section.body += fmt.Sprintf("\n  held  %s  since %s", recipient, teamTime(helds[name][recipient]))
 			section.noteworthy = true
@@ -232,6 +236,9 @@ func (s *Service) teamStatus(ctx context.Context, entries []messageEntry, groups
 			ready = slot.Add(-time.Nanosecond)
 		}
 		record := messageRecord{Envelope: env, AcceptedAt: slot.Add(-time.Nanosecond), ReadyAt: ready, TeamSlot: slot, TeamOffline: section.offline, TeamStillOnly: stillOnly}
+		for _, item := range notActing[name] {
+			record.TeamNotActing = append(record.TeamNotActing, item.id)
+		}
 		revision, err := s.writeExpiring(ctx, "message."+env.ID, record, 0, messageAge)
 		if err != nil {
 			return nil, err
@@ -318,7 +325,7 @@ func teamQuote(body, id string) string {
 	return strconv.Quote(teamPreview(body)) + " (" + id[:8] + ")"
 }
 
-func renderTeamStatus(coordinator string, workers []teamWorker, lastSent map[[2]string]messageRecord, latestOutgoing map[string]messageRecord, replied map[[3]string]bool, report teamReport, slot, now time.Time) teamSection {
+func renderTeamStatus(coordinator string, workers []teamWorker, lastSent map[[2]string]messageRecord, latestOutgoing map[string]messageRecord, replied map[[3]string]bool, report teamReport, slot, now time.Time, notActing []teamNotActing) teamSection {
 	sort.Slice(workers, func(i, j int) bool { return workers[i].name < workers[j].name })
 	var waiting, idle, offline, free, still []string
 	working := 0
@@ -356,7 +363,11 @@ func renderTeamStatus(coordinator string, workers []teamWorker, lastSent map[[2]
 		}
 	}
 	lines := []string{fmt.Sprintf("Team status (%s, %s) — %d working:", coordinator, teamTime(slot), working)}
-	for _, group := range [][]string{waiting, idle, offline, free} {
+	lines = append(lines, waiting...)
+	for _, item := range notActing {
+		lines = append(lines, item.line)
+	}
+	for _, group := range [][]string{idle, offline, free} {
 		lines = append(lines, group...)
 	}
 	noteworthy := len(lines) > 1

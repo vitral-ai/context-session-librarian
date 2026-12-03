@@ -3489,6 +3489,114 @@ func TestOperatorMode(t *testing.T) {
 		}
 	})
 
+	t.Run("TeamNotActing", func(t *testing.T) {
+		orch := register("turn-orch", "orchestrator")
+		worker := register("turn-worker", "worker")
+		admin(map[string]any{"action": "set-coordinators", "name": "turn-worker", "coordinators": []string{"turn-orch"}})
+		admin(map[string]any{"action": "pairs", "pair_action": "allow", "a": "turn-orch", "b": "turn-worker"})
+		admin(map[string]any{"action": "settings", "name": "turn-orch", "delivery": "immediate"})
+		if hello := call(worker, "ctl.hello.turn-worker", map[string]string{"client_version": "1.3.0+abc"}, ""); !strings.Contains(string(hello), `"turn_completion_v1":true`) {
+			t.Fatalf("completion capability missing: %s", hello)
+		}
+		service.mu.Lock()
+		oldClock := service.clock
+		now := later(oldClock(), service.lastAccepted).Truncate(15 * time.Minute).Add(15*time.Minute + time.Second)
+		service.clock = func() time.Time { return now }
+		service.mu.Unlock()
+		t.Cleanup(func() {
+			service.mu.Lock()
+			service.clock = oldClock
+			service.mu.Unlock()
+		})
+		advance := func(by time.Duration) {
+			service.mu.Lock()
+			now = now.Add(by)
+			service.mu.Unlock()
+		}
+		send := func(conn *nats.Conn, from, to, urgency string) string {
+			id := randomID()
+			call(conn, "send."+from, Envelope{V: 1, ID: id, To: to, Kind: "message", CreatedAt: now,
+				Urgency: urgency, Body: "Digest turn witness.", ClientVersion: "1.3.0+abc"}, "")
+			return id
+		}
+		progress := func(id, state string) {
+			call(worker, "ctl.receipt.turn-worker", sendResult{id, state}, "")
+		}
+		finish := func(id string, ids []string, duration int, tools any, final string) {
+			advance(time.Second)
+			call(worker, "ctl.turn.turn-worker", map[string]any{
+				"id": randomID(), "state": "idle", "at": now,
+				"completion": map[string]any{
+					"provider": "codex", "turn_id": randomID(), "handoff_id": id, "incoming_ids": ids,
+					"started_at": now.Add(-time.Second), "duration_ms": duration, "tool_activity": tools,
+					"final_text": final,
+				},
+			}, "")
+		}
+		quick := send(orch, "turn-orch", "turn-worker", "now")
+		progress(quick, "delivered")
+		finish(quick, []string{quick}, 1000, false, "I saw this.")
+		entries, err := service.messages(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ready, err := service.teamNotActing(ctx, entries, map[[2]string]bool{{"turn-worker", "turn-orch"}: true})
+		if err != nil || len(ready["turn-orch"]) != 0 {
+			t.Fatalf("completion became visible before ACK: %+v, %v", ready, err)
+		}
+		progress(quick, "acked")
+		finish(quick, []string{quick}, 1000, false, "Forged second completion")
+		refused := send(orch, "turn-orch", "turn-worker", "normal")
+		progress(refused, "delivered")
+		progress(refused, "acked")
+		finish(refused, []string{refused}, 25000, true, "Blocked: delegation does not permit it.")
+		normal := send(orch, "turn-orch", "turn-worker", "now")
+		progress(normal, "delivered")
+		progress(normal, "acked")
+		send(worker, "turn-worker", "turn-orch", "now")
+		finish(normal, []string{normal}, 1000, false, "I acted.")
+		unknown := send(orch, "turn-orch", "turn-worker", "now")
+		progress(unknown, "delivered")
+		progress(unknown, "acked")
+		finish(unknown, []string{unknown}, 1000, nil, "Unknown tools.")
+		worked := send(orch, "turn-orch", "turn-worker", "now")
+		progress(worked, "delivered")
+		progress(worked, "acked")
+		finish(worked, []string{worked}, 1000, true, "Worked with a tool.")
+		foreign := send(orch, "turn-orch", "turn-worker", "now")
+		progress(foreign, "delivered")
+		progress(foreign, "acked")
+		finish(quick, []string{foreign}, 1000, false, "Blocked unrelated handoff.")
+		ambiguous := send(orch, "turn-orch", "turn-worker", "now")
+		progress(ambiguous, "delivered")
+		progress(ambiguous, "acked")
+		finish(ambiguous, []string{ambiguous, unknown}, 1000, false, "Blocked ambiguous")
+		if err := service.Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+		readSection := func() (messageRecord, error) {
+			id := stableID("team-status.turn-orch." + now.Truncate(15*time.Minute).Format(time.RFC3339))
+			record, _, err := readState[messageRecord](ctx, service.state, "message."+id)
+			return record, err
+		}
+		section, err := readSection()
+		body := section.Envelope.Body
+		if err != nil || section.Sequence == 0 || !slices.Equal(section.TeamNotActing, []string{quick, refused}) ||
+			!strings.Contains(body, teamQuote("I saw this.", quick)) ||
+			!strings.Contains(body, teamQuote("Blocked: delegation does not permit it.", refused)) ||
+			strings.Count(body, "  not acting  turn-worker") != 2 {
+			t.Fatalf("wrong Team Status evidence: %+v, %v", section, err)
+		}
+		advance(15 * time.Minute)
+		if err := service.Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+		section, err = readSection()
+		if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) || len(section.TeamNotActing) != 0 {
+			t.Fatalf("completion appeared in more than one report: %+v, %v", section, err)
+		}
+	})
+
 	t.Run("MessageSnapshot", func(t *testing.T) {
 		const count = 512
 		want := make(map[string]uint64, count)

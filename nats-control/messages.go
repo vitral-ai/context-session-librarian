@@ -70,6 +70,8 @@ type messageRecord struct {
 	TeamOffline   map[string]time.Time `json:"team_offline,omitempty"`
 	TeamStillOnly bool                 `json:"team_still_only,omitempty"`
 	TeamWait      bool                 `json:"team_wait,omitempty"`
+	TeamTurn      *teamTurnEvidence    `json:"team_turn,omitempty"`
+	TeamNotActing []string             `json:"team_not_acting,omitempty"`
 }
 
 type messageState struct {

@@ -2,14 +2,16 @@ package control
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 )
 
 func (s *Service) recordTurn(ctx context.Context, caller string, body []byte, agent Agent, revision uint64) (any, error) {
 	var event struct {
-		State string    `json:"state"`
-		ID    string    `json:"id"`
-		At    time.Time `json:"at"`
+		State      string          `json:"state"`
+		ID         string          `json:"id"`
+		At         time.Time       `json:"at"`
+		Completion json.RawMessage `json:"completion"`
 	}
 	if err := decode(body, &event); err != nil {
 		return nil, err
@@ -24,6 +26,11 @@ func (s *Service) recordTurn(ctx context.Context, caller string, body []byte, ag
 	// FIFO. Replays keep their timestamp and cannot replace a newer event.
 	if event.ID == agent.TurnID || !event.At.After(agent.TurnAt) {
 		return result, nil
+	}
+	if event.State == "idle" {
+		if err := s.recordTeamTurn(ctx, caller, agent, event.Completion, event.At, now); err != nil {
+			return nil, err
+		}
 	}
 	agent.TurnID, agent.TurnAt = event.ID, event.At.UTC()
 	if agent.TurnState != event.State {
