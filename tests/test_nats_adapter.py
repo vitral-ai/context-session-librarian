@@ -142,6 +142,7 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(self.id, pending.messages)
         await pending.settle(self.client, self.ledger, self.deliver, None,
                              lambda: 'agent_not_loaded', (OSError,), lambda: False)
+        self.client.request.assert_awaited_with('ctl.delivery_status', {'ids': [self.id]}, timeout=2)
         self.connection.request.assert_awaited_once_with(self.message.reply, b'+ACK', timeout=3)
         self.deliver.assert_not_called()
         self.assertEqual(self.calls, [])
@@ -159,7 +160,7 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
                                           check_expiry=True, woken_ids=lambda _: [expired_id, live_id, self.id]))
         self.client.request.assert_awaited_once_with('ctl.delivery_status', {
             'ids': [expired_id, live_id], 'action': 'admit', 'handoff': ANY,
-        }, timeout=2)
+        }, timeout=12)
         self.deliver.assert_called_once_with(dict(digest, items=[live]), delivery_fingerprint(digest))
         self.assertEqual(self.ledger.receipt_ids(self.id), [live_id, self.id])
         self.assertTrue(all(call.args[0] != expired_id for call in self.client.receipt.await_args_list))
@@ -184,20 +185,49 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.calls, ['delivered', 'broker ACK', 'acked'])
         self.assertIsNone(self.ledger.handoff(message_id, fingerprint))
 
+    async def test_delayed_admission_gates_native_delivery_and_ack(self):
+        requested = asyncio.Event()
+        respond = asyncio.Event()
+
+        async def delayed_reply(subject, payload, *, headers, timeout):
+            self.assertEqual(subject, 'csl.vi.ctl.delivery_status.alice')
+            self.assertEqual(json.loads(payload)['action'], 'admit')
+            requested.set()
+            if timeout < 4:
+                raise TimeoutError('control was queued for four seconds')
+            await respond.wait()
+            return SimpleNamespace(data=b'{"expired":[],"busy":[]}')
+
+        self.connection.request.side_effect = delayed_reply
+        delivery = asyncio.create_task(receive_one(
+            self.client, self.ledger, self.message, self.deliver, check_expiry=True,
+        ))
+        try:
+            await asyncio.wait_for(requested.wait(), timeout=1)
+            self.deliver.assert_not_called()
+            self.message.ack_sync.assert_not_awaited()
+        finally:
+            respond.set()
+        self.assertTrue(await delivery)
+        self.deliver.assert_called_once()
+        self.message.ack_sync.assert_awaited_once()
+
     async def test_admission_reuses_token_through_lost_replies_and_rotates_after_release(self):
         self.client.request = AsyncMock(side_effect=[
-            OSError('lost admission'), {'expired': [], 'busy': []}, OSError('lost release'),
+            TimeoutError('lost admission'), {'expired': [], 'busy': []}, TimeoutError('lost release'),
             {'expired': [], 'busy': []}, {'expired': [], 'busy': []},
         ])
         self.deliver.side_effect = [None, self.turn]
         original = self.ledger
         run = partial(receive_one, self.client, original, self.message, self.deliver,
                       check_expiry=True, uninvoked=lambda _: True, hold=AsyncMock())
-        with self.assertRaises(OSError):
+        with self.assertRaises(TimeoutError):
             await run()
         self.deliver.assert_not_called()
-        with self.assertRaises(OSError):
+        self.message.ack_sync.assert_not_awaited()
+        with self.assertRaises(TimeoutError):
             await run()
+        self.message.ack_sync.assert_not_awaited()
         with self.subTest('resume from durable release intent'):
             reopened = Store(self.home)
             self.addCleanup(reopened.close)
@@ -209,6 +239,7 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         bodies = [args.args[1] for args in self.client.request.await_args_list]
         self.assertEqual([body['action'] for body in bodies],
                          ['admit', 'admit', 'release', 'release', 'admit'])
+        self.assertEqual([call.kwargs['timeout'] for call in self.client.request.await_args_list], [12] * 5)
         self.assertEqual(len({body['handoff'] for body in bodies[:4]}), 1)
         self.assertNotEqual(bodies[0]['handoff'], bodies[-1]['handoff'])
 
@@ -251,7 +282,7 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
                                            staged=True, hold=pending.hold))
         self.client.request.assert_awaited_once_with('ctl.delivery_status', {
             'ids': [expired_id], 'action': 'admit', 'handoff': ANY,
-        }, timeout=2)
+        }, timeout=12)
         output = Mock()
         inbox.surface(str, output, 10)
         self.assertIn('still staged', output.call_args.args[0])

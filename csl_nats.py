@@ -1035,7 +1035,8 @@ async def expired_delivery_ids(client, ids, *, action=None, token=None):
         if action:
             body.update(action=action, handoff=token)
         try:
-            result = await client.request('ctl.delivery_status', body, timeout=2)
+            # Admission and release can wait for control's shared mutation lock.
+            result = await client.request('ctl.delivery_status', body, timeout=12 if action else 2)
         except ControlRejected as error:
             if action is None and error.code == 'not_found' and str(error) == 'unknown control operation':
                 return expired
