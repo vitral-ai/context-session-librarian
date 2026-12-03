@@ -428,10 +428,13 @@ class Machine:
         if not self.launcher.is_file():
             raise BridgeError('Machine provisioning requires a CSL launcher')
         self.step = 'validate'
-        self.forked_profiles = {}
         with self.connector.store.transaction() as db:
             db.execute('''CREATE TABLE IF NOT EXISTS nats_provisioning
                 (name TEXT PRIMARY KEY, action TEXT NOT NULL, endpoint TEXT NOT NULL)''')
+            # A Claude fork is onboarded before anyone opens it, possibly from another
+            # process (fork_local, then install_issued); keep its profile durably.
+            db.execute('''CREATE TABLE IF NOT EXISTS nats_forked_profiles
+                (session TEXT PRIMARY KEY, profile TEXT NOT NULL)''')
 
     def claude_profile(self, session):
         from csl_bridge_claude_notify import endpoint
@@ -637,8 +640,19 @@ class Machine:
         descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:
             stream.write(''.join(lines))
-        self.forked_profiles[forked] = profile
+        with self.connector.store.transaction() as db:
+            db.execute('INSERT INTO nats_forked_profiles (session, profile) VALUES (?, ?)', (forked, str(profile)))
         return forked
+
+    def forked_profile(self, session):
+        rows = self.connector.store.rows('SELECT profile FROM nats_forked_profiles WHERE session=?', (session,))
+        if not rows:
+            return None
+        profile = Path(rows[0]['profile'])
+        # Only a configured profile that still holds the fork's transcript.
+        if profile not in self.claude_configs or not list((profile / 'projects').glob(f'*/{session}.jsonl')):
+            return None
+        return profile
 
     def adapter_state(self, name):
         receivers = self.receivers
@@ -816,7 +830,7 @@ class Machine:
         self.step = 'native_binding'
         if cli == 'claude':
             profile = (Path(previous['claude_config']).expanduser() if previous
-                       else self.forked_profiles.get(session) or self.claude_profile(session))
+                       else self.forked_profile(session) or self.claude_profile(session))
             mailbox = Path(previous['mailbox_home']).expanduser() if previous else self.mailbox_dir / name
             endpoint.update(claude_config=str(profile), mailbox_home=str(mailbox))
         else:
@@ -887,6 +901,38 @@ def install_issued(metadata_path, config_path, name, cli, session, jwt, seed):
             return {'state': 'failed', 'step': 'machine_config'}
         return machine.apply(encode({'action': 'onboard', 'name': name, 'cli': cli, 'thread': session,
                                      'jwt': jwt, 'seed': seed}).encode())
+    finally:
+        store.close()
+
+
+def fork_local(metadata_path, config_path, source, new_name):
+    """Fork a local agent's Claude session on a machine without provisioning.
+
+    Returns {state, step, session}; the new session is ready for the
+    delegated issue path and install_issued, before anyone opens it."""
+    from types import SimpleNamespace
+
+    config_path = Path(config_path).expanduser().absolute()
+    try:
+        settings = config(config_path, load_agents=False)
+        store = Store(settings['connector_home'])
+    except (BridgeError, OSError, sqlite3.Error):
+        return {'state': 'failed', 'step': 'adapter_config', 'session': None}
+    try:
+        connector = SimpleNamespace(store=store, agents={}, locks={}, waiters={}, nats_turn_routes={})
+        try:
+            machine = Machine(_OfflineReceivers(connector, config_path), metadata_path)
+        except (BridgeError, OSError, KeyError, TypeError, ValueError, sqlite3.Error):
+            return {'state': 'failed', 'step': 'machine_config', 'session': None}
+        source_endpoint = read_private(config_path)['agents'].get(source) or {}
+        if source_endpoint.get('cli') != 'claude':
+            return {'state': 'failed', 'step': 'unsupported_cli', 'session': None}
+        machine.step = 'validate'
+        try:
+            session = machine.fork(source, new_name)
+        except APPLY_ERRORS:
+            return {'state': 'failed', 'step': machine.step, 'session': None}
+        return {'state': 'ready', 'step': 'forked', 'session': session}
     finally:
         store.close()
 

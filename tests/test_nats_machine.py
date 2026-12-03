@@ -658,6 +658,32 @@ class MachineTests(unittest.TestCase):
             self.assertEqual(self.apply('onboard', 'claude', name='lead-fork', thread=reply['session'])['state'], 'ready')
         self.assertEqual(read_private(self.config)['agents']['lead-fork']['claude_config'], str(self.profile))
 
+    def test_fork_local_then_install_issued_onboards_a_laptop_fork(self):
+        from csl_nats_machine import fork_local, install_issued
+
+        session = str(uuid.uuid4())
+        project = self.profile / 'projects' / '-work'
+        project.mkdir(parents=True)
+        self.profile.chmod(0o700)
+        (project / (session + '.jsonl')).write_text(json.dumps(
+            {'type': 'user', 'uuid': 'u1', 'parentUuid': None, 'sessionId': session, 'cwd': '/work',
+             'message': {'role': 'user', 'content': 'hello'}}) + '\n')
+        with patch('csl_bridge_claude_notify.endpoint', return_value='1:100'):
+            self.assertEqual(self.apply('onboard', 'claude', name='lead', thread=session)['state'], 'ready')
+        self.assertEqual(self.apply('onboard', 'codex')['state'], 'ready')
+        self.store.close()
+        forked = fork_local(self.metadata, self.config, 'lead', 'lead-fork')
+        self.assertEqual((forked['state'], forked['step']), ('ready', 'forked'))
+        self.assertTrue((project / (forked['session'] + '.jsonl')).is_file())
+        # A separate process installs the issued credential; the fork is not live yet.
+        with patch('csl_bridge_claude_notify.endpoint', side_effect=BridgeError('not live')):
+            self.assertEqual(install_issued(self.metadata, self.config, 'lead-fork', 'claude', forked['session'], 'j', 's'),
+                             {'state': 'ready', 'step': 'onboarded'})
+        self.assertEqual(read_private(self.config)['agents']['lead-fork']['claude_config'], str(self.profile))
+        self.assertEqual(fork_local(self.metadata, self.config, 'worker', 'x'),
+                         {'state': 'failed', 'step': 'unsupported_cli', 'session': None})
+        self.assertEqual(fork_local(self.metadata, self.config, 'nobody', 'x')['state'], 'failed')
+
     def test_interrupted_change_recovers_on_connector_restart(self):
         with patch.object(self.machine, 'sender', side_effect=OSError):
             self.assertEqual(self.apply('onboard', 'codex'), {'state': 'failed', 'step': 'sender_routes'})
