@@ -129,9 +129,9 @@ class Approver:
     """Drives one approval at a time through a Browser (see PlaywrightBrowser) and the L6 procedure."""
 
     def __init__(self, browser, secrets, procedure, *, log=None, evidence=None, clock=time.monotonic,
-                 person_wait=0, notify=None):
+                 person_wait=0, notify=None, person_flag=None):
         self.browser, self.secrets, self.procedure = browser, secrets, procedure
-        self.person_wait, self.notify = person_wait, notify
+        self.person_wait, self.notify, self.person_flag = person_wait, notify, person_flag
         self.log = log or (lambda record: print(json.dumps(record, sort_keys=True), file=sys.stderr, flush=True))
         self.evidence, self.clock = evidence, clock
         self.lock, self.attempt_id = asyncio.Lock(), None
@@ -226,7 +226,27 @@ class Approver:
         """Keep the page open for a person to complete the check in this browser; True once it has moved on.
 
         Only reads the page: nothing here clicks, types or solves anything. One notice per request.
+        While it waits, the person flag file exists (a systemd path unit opens the view tunnel on it).
         """
+        self.flag(True)
+        try:
+            return await self.wait_for_person(page, request_id, kind)
+        finally:
+            self.flag(False)
+
+    def flag(self, waiting):
+        """Create or remove the person flag file; a failure is logged, never fatal."""
+        if not self.person_flag:
+            return
+        try:
+            if waiting:
+                Path(self.person_flag).write_text(f'{self.attempt_id}\n', encoding='ascii')
+            else:
+                Path(self.person_flag).unlink(missing_ok=True)
+        except OSError as error:
+            self.log({'event': 'codex_person_flag', 'waiting': waiting, 'error': type(error).__name__})
+
+    async def wait_for_person(self, page, request_id, kind):
         self.log({'event': 'codex_person_check', 'request_id': request_id, 'page': kind,
                   'wait_seconds': self.person_wait})
         if self.notify:
@@ -393,7 +413,8 @@ async def serve(args):
     client = await Client.connect(settings, name, server=settings['servers'][0])
     secrets = PlanSecrets(args.nats_config, name)
     approver = Approver(browser, secrets, procedure, evidence=args.evidence,
-                        person_wait=args.person_wait, notify=secrets.notice)
+                        person_wait=args.person_wait, notify=secrets.notice, person_flag=args.person_flag)
+    approver.flag(False)  # a flag left by a crash must not hold the view tunnel open
 
     async def on_request(message):
         try:
@@ -439,4 +460,7 @@ def add_commands(actions):
     approver.add_argument('--person-wait', type=int, default=0, metavar='SECONDS',
                           help='On a Cloudflare check, keep the page open this long for a person to complete it '
                                'in this browser (one notice via csl-secrets to the requester); 0: answer person_needed.')
+    approver.add_argument('--person-flag', type=Path, metavar='PATH',
+                          help='File that exists only while a person check waits (e.g. /run/csl-codex-approver/'
+                               'person-wait, for a systemd path unit).')
     approver.set_defaults(func=execute)
