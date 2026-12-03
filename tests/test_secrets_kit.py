@@ -270,6 +270,19 @@ class RefusalAndHygieneTests(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn('refused (not_assigned): no current role assignment', err)
 
+    def test_service_message_shown_for_known_code(self):
+        self.assertEqual(kit.refusal_text('wrong_mode', 'runtime identities cannot use admin ops'),
+                         'refused (wrong_mode): ' + kit.REASONS['wrong_mode']
+                         + ' (service: runtime identities cannot use admin ops)')
+        self.assertEqual(kit.refusal_text('wrong_mode', 'wrong_mode'), 'refused (wrong_mode): ' + kit.REASONS['wrong_mode'])
+        self.assertEqual(kit.refusal_text('wrong_mode'), 'refused (wrong_mode): ' + kit.REASONS['wrong_mode'])
+
+    def test_service_message_is_one_bounded_printable_line(self):
+        text = kit.refusal_text('wrong_mode', 'a\x1b[31m\nb' + 'x' * 500)
+        self.assertNotIn('\x1b', text)
+        self.assertNotIn('\n', text)
+        self.assertLess(len(text), 300)
+
     def test_unknown_reason_is_passed_through(self):
         self.assertEqual(kit.refusal_text('new_code', 'detail'), 'refused (new_code): detail')
 
