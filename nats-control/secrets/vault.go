@@ -37,7 +37,12 @@ var ErrVaultNotFound = errors.New("secret not found in vault")
 var allowedTags = map[string]bool{
 	"type": true, "provider": true, "account": true, "step": true, "usage": true,
 	"channel": true, "collections": true, "digits": true, "period": true, "algorithm": true,
+	"rotate": true,
 }
+
+// rotateLocked is the "rotate" tag value of a credential shared with another
+// lane: only the owner may rotate it or change the lock.
+const rotateLocked = "locked"
 
 var secretName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,126}$`)
 
@@ -112,6 +117,9 @@ func validateTags(tags map[string]string) *Refusal {
 	}
 	if len(splitCollections(tags["collections"])) == 0 {
 		return refuse(ReasonBadRequest, "tag collections must name at least one collection")
+	}
+	if rotate, ok := tags["rotate"]; ok && rotate != rotateLocked {
+		return refuse(ReasonBadRequest, "tag rotate may only be %q", rotateLocked)
 	}
 	return nil
 }

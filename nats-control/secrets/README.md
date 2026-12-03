@@ -64,6 +64,6 @@ Keys: `role.<name>`, `assign.<identity>`, `audit.*`.
 ## Vault tags
 
 `type` (`stored|totp|received|person`), `provider`, `account`, `step`, `usage`,
-`channel`, `collections` (comma list, required), and for TOTP optional
+`channel`, `collections` (comma list, required), `rotate` (`locked`: shared credential, only the owner rotates it or changes the lock), and for TOTP optional
 `digits`, `period`, `algorithm` (default 6, 30, SHA1). A TOTP value is a base32
 seed or an `otpauth://totp/` URI; URI parameters win over tags.

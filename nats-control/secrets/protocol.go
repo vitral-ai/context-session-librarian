@@ -106,6 +106,7 @@ type ListedSecret struct {
 	Channel     *string  `json:"channel"`
 	Collections []string `json:"collections"`
 	Modes       []string `json:"modes"`
+	Rotate      string   `json:"rotate,omitempty"`
 }
 
 // ListReply answers list.
