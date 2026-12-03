@@ -2070,6 +2070,38 @@ func TestOperatorMode(t *testing.T) {
 		check(map[string]any{"action": "create-tenant", "tenant": "forbidden"}, "forbidden")
 		check(map[string]any{"action": "revoke", "name": "delegated-worker-a"}, "forbidden")
 		check(map[string]any{"action": "pairs", "pair_action": "list"}, "forbidden")
+		t.Run("DeliverySettings", func(t *testing.T) {
+			const name = "delivery-scope-worker"
+			worker := register(name, "worker")
+			coordinator := register("delivery-scope-orch", "orchestrator")
+			admin(map[string]any{"action": "set-coordinators", "name": name, "coordinators": []string{"delivery-scope-orch"}})
+			expect := func(raw []byte, want deliverySetting) {
+				t.Helper()
+				var got deliverySetting
+				if err := json.Unmarshal(raw, &got); err != nil || got != want {
+					t.Fatalf("delivery response = %s, want %#v", raw, want)
+				}
+			}
+			expect(call(worker, "ctl.settings."+name, map[string]string{"delivery": "immediate"}, ""),
+				deliverySetting{Delivery: "immediate"})
+			call(ordinary, "ctl.settings.comms-orchestrator", map[string]string{"name": name}, "not_found")
+			call(ordinary, "ctl.settings.comms-orchestrator", map[string]string{"name": name, "delivery": "grouped:3"}, "not_found")
+			expect(call(coordinator, "ctl.settings.delivery-scope-orch", map[string]string{"name": name, "delivery": "grouped:3"}, ""),
+				deliverySetting{Name: name, Delivery: "grouped:3"})
+			expect(call(worker, "ctl.settings."+name, map[string]string{"name": name}, ""),
+				deliverySetting{Name: name, Delivery: "grouped:3"})
+			check(map[string]any{"action": "delivery", "name": name, "delivery": "grouped:0"}, "invalid")
+			check(map[string]any{"action": "delivery", "name": name, "role": "orchestrator"}, "invalid")
+			expect(check(map[string]any{"action": "delivery", "name": name}, ""),
+				deliverySetting{Name: name, Delivery: "grouped:3"})
+			expect(check(map[string]any{"action": "delivery", "name": name, "delivery": "immediate"}, ""),
+				deliverySetting{Name: name, Delivery: "immediate"})
+			record, _, err := readState[Agent](ctx, service.state, "agent."+name)
+			if err != nil || record.Role != "worker" || record.Delivery != "immediate" ||
+				!slices.Equal(record.Coordinators, []string{"delivery-scope-orch"}) {
+				t.Fatalf("unexpected persisted delivery setting: %#v, %v", record, err)
+			}
+		})
 		delegatedChecks := check(map[string]any{"action": "check", "machine": "fixture"}, "")
 		if !bytes.Contains(delegatedChecks, []byte(`"name":"delegated-worker-a"`)) {
 			t.Fatalf("delegated check discovery omitted a worker: %s", delegatedChecks)

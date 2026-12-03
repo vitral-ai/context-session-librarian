@@ -310,20 +310,7 @@ func (s *Service) control(ctx context.Context, caller, verb string, body []byte)
 	case "set-reviewer":
 		return s.setReviewer(ctx, caller, agent, body)
 	case "settings":
-		var request struct {
-			Delivery string `json:"delivery"`
-		}
-		if err := decode(body, &request); err != nil {
-			return nil, err
-		}
-		if _, err := deliveryInterval(request.Delivery); err != nil {
-			return nil, invalid(err.Error())
-		}
-		agent.Delivery = request.Delivery
-		if err := writeState(ctx, s.state, "agent."+caller, agent, revision); err != nil {
-			return nil, err
-		}
-		return request, nil
+		return s.deliverySettings(ctx, caller, body)
 	case "close":
 		var request struct {
 			With string `json:"with"`
