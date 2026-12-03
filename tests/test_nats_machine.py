@@ -553,6 +553,30 @@ class MachineTests(unittest.TestCase):
         self.assertFalse(mailbox.exists(), 'offboard removes the CSL mailbox')
         self.assertEqual(self.apply('offboard', 'claude')['state'], 'ready')
 
+    def test_install_issued_sets_up_a_laptop_claude_agent_without_the_connector(self):
+        from csl_nats_machine import install_issued
+
+        self.store.close()
+        session = str(uuid.uuid4())
+        with patch('csl_bridge_claude_notify.endpoint', return_value='1:100'):
+            result = install_issued(self.metadata, self.config, 'laptop-worker', 'claude', session, 'fixture-jwt', 'fixture-seed')
+        self.assertEqual(result, {'state': 'ready', 'step': 'onboarded'})
+        endpoint = read_private(self.config)['agents']['laptop-worker']
+        self.assertEqual((endpoint['session'], endpoint['claude_config']), (session, str(self.profile)))
+        creds = Path(endpoint['credentials'])
+        self.assertEqual(creds.stat().st_mode & 0o777, 0o600)
+        self.assertTrue((self.root / 'mailboxes' / 'laptop-worker').is_dir())
+        hooks = read_private(self.profile / 'settings.json')['hooks']
+        self.assertTrue(all(any('laptop-worker' in handler['command'] for group in hooks[event] for handler in group['hooks'])
+                            for event in ('SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop')))
+        self.assertEqual(read_private(self.routes)['senders']['laptop-worker'], str(self.config))
+        self.assertEqual(install_issued(self.metadata, self.config, 'laptop-codex', 'codex', session, 'j', 's'),
+                         {'state': 'failed', 'step': 'unsupported_cli'})
+        with patch('csl_bridge_claude_notify.endpoint', return_value=None):
+            failed = install_issued(self.metadata, self.config, 'laptop-other', 'claude', str(uuid.uuid4()), 'j', 's')
+        self.assertEqual(failed['state'], 'failed')
+        self.assertNotIn('laptop-other', read_private(self.config)['agents'])
+
     def test_interrupted_change_recovers_on_connector_restart(self):
         with patch.object(self.machine, 'sender', side_effect=OSError):
             self.assertEqual(self.apply('onboard', 'codex'), {'state': 'failed', 'step': 'sender_routes'})
