@@ -25,6 +25,9 @@ Stop it with `systemctl stop csl-secrets`.
 }
 ```
 
+`person_identity` names Luis's laptop identity (kind `machine`): it is refused every
+op until person requests exist (phase D) and can't hold roles.
+
 `dev_credential_fallback: true` with no client ID uses DefaultAzureCredential
 (DEV workstation only). Optional: `state_bucket`, `secrets_bucket`, `max_in_flight`.
 
@@ -47,6 +50,13 @@ The user-assigned managed identity needs Key Vault Secrets Officer on the vault
     `$JS.API.CONSUMER.CREATE.KV_CSL_SECRETS.>`, `$JS.API.CONSUMER.DELETE.KV_CSL_SECRETS.>`
     (key listing for `admin.role.list` / `admin.assign.list`)
 - `csl-secrets` is a reserved name: nats-control refuses to enroll an agent with it.
+
+## Identity kinds
+
+Read from `agent.<name>` (`kind`, `forked_from`) on every request:
+- `runtime` and `machine` identities hold use/code roles but are refused every `admin.*` op.
+- Forks (`forked_from` set) hold no secret roles: assignment is refused and stored ones are ignored.
+- Assignments go only to enrolled, unrevoked identities.
 
 ## Delegate route
 

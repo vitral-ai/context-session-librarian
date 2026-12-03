@@ -38,6 +38,7 @@ const (
 type Options struct {
 	Tenant          string
 	OwnerDelegate   string
+	PersonIdentity  string
 	Logger          *slog.Logger
 	Clock           func() time.Time
 	Random          io.Reader
@@ -73,6 +74,9 @@ func New(state, store jetstream.KeyValue, vault Vault, opts Options) (*Service, 
 	}
 	if opts.OwnerDelegate != "" && !control.AgentNameValid(opts.OwnerDelegate) {
 		return nil, errors.New("invalid owner delegate")
+	}
+	if opts.PersonIdentity != "" && (!control.AgentNameValid(opts.PersonIdentity) || opts.PersonIdentity == opts.OwnerDelegate) {
+		return nil, errors.New("invalid person identity")
 	}
 	if state == nil || store == nil || vault == nil {
 		return nil, errors.New("state, store and vault are required")
@@ -280,6 +284,11 @@ func (s *Service) handle(ctx context.Context, caller string, body []byte, reques
 	}
 	if scope, ok := ctx.Value(auditScopeKey{}).(*auditScope); ok {
 		scope.registeredAt = agent.RegisteredAt
+		scope.noGrants = agent.ForkedFrom != "" || s.isPerson(caller)
+	}
+	if refusal := s.identityLimits(caller, agent, request.Op); refusal != nil {
+		out.mode = ModeAdmin
+		return refusal
 	}
 	now := s.opts.Clock().UTC()
 	if s.delegated(ctx) {
@@ -350,9 +359,38 @@ func (s *Service) isManager(ctx context.Context, caller string) bool {
 	return isOwner(caller) || s.delegated(ctx)
 }
 
+// Identity kinds (spec section 6). Empty means a conversation agent.
+const (
+	kindRuntime = "runtime"
+	kindMachine = "machine"
+)
+
+func (s *Service) isPerson(name string) bool {
+	return s.opts.PersonIdentity != "" && name == s.opts.PersonIdentity
+}
+
+// identityLimits applies the per-kind rules before any op runs:
+//   - the person identity only answers person requests (phase D), so it is
+//     refused everything today;
+//   - runtime and machine identities hold use/code roles but never manage
+//     anything: no admin op of any kind.
+func (s *Service) identityLimits(caller string, agent control.Agent, op string) *Refusal {
+	if s.isPerson(caller) {
+		return refuse(ReasonWrongMode, "the person identity only answers person requests")
+	}
+	if (agent.Kind == kindRuntime || agent.Kind == kindMachine) && strings.HasPrefix(op, "admin.") {
+		return refuse(ReasonWrongMode, "%s identities do not manage secrets or assignments", agent.Kind)
+	}
+	return nil
+}
+
 func (s *Service) access(ctx context.Context, caller string, now time.Time) (Access, *Refusal) {
 	var registeredAt time.Time
 	if scope, ok := ctx.Value(auditScopeKey{}).(*auditScope); ok {
+		if scope.noGrants {
+			// Forks and the person identity hold no secret roles, whatever is stored.
+			return Access{}, nil
+		}
 		registeredAt = scope.registeredAt
 	}
 	access, err := s.grants.access(ctx, caller, now, registeredAt)
@@ -590,6 +628,19 @@ func (s *Service) adminAssign(ctx context.Context, caller string, _ control.Agen
 	}
 	var until *time.Time
 	if request.Op == "admin.assign.add" {
+		if s.isPerson(request.Identity) {
+			return refuse(ReasonBadRequest, "the person identity holds no secret roles")
+		}
+		target, err := control.ActiveIdentity(ctx, s.state, request.Identity)
+		switch {
+		case errors.Is(err, control.ErrUnknownIdentity), errors.Is(err, control.ErrRevokedIdentity):
+			// An assignment made before enrollment would be void anyway (created_at < registered_at).
+			return refuse(ReasonBadRequest, "identity is not enrolled or is revoked")
+		case err != nil:
+			return s.unavailable("state", err)
+		case target.ForkedFrom != "":
+			return refuse(ReasonBadRequest, "forks get no secret roles")
+		}
 		if _, _, err := s.grants.role(ctx, request.Role); errors.Is(err, jetstream.ErrKeyNotFound) {
 			return refuse(ReasonBadRequest, "no such role")
 		} else if err != nil {
@@ -894,6 +945,7 @@ type auditScope struct {
 	caller       string
 	out          *outcome
 	registeredAt time.Time
+	noGrants     bool
 	delegated    bool
 }
 
