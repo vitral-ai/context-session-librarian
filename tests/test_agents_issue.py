@@ -1,0 +1,123 @@
+"""Laptop onboarding through delegated `issue` (slice 5 items 6/7). Fake credentials only."""
+from contextlib import redirect_stdout
+import io
+import json
+import os
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+import uuid
+
+from codex_sessions import main
+import csl_nats_enrollment as enrollment
+
+FAKE_SEED = 'SUAFAKEFAKEFAKESEEDCANARY7F3E'
+FAKE_JWT = 'eyFAKE.jwt.CANARY'
+SESSION = str(uuid.uuid4())
+
+
+class IssueTests(unittest.TestCase):
+    def setUp(self):
+        handle = tempfile.NamedTemporaryFile('w', suffix='.json', delete=False)
+        handle.write('{}')
+        handle.close()
+        self.metadata = handle.name
+        self.addCleanup(os.unlink, handle.name)
+
+    def run_issue(self, checks, install=None, cli=('--cli', 'claude', '--session', SESSION)):
+        sent, installs = [], []
+        replies = iter([{'jwt': FAKE_JWT, 'seed': FAKE_SEED, 'test_id': 't-1', 'expires_at': 'x', 'issued_at': 'y'},
+                        *({'id': 't-1', 'state': state} for state in checks)])
+
+        async def session(path, creds, operation):
+            client = SimpleNamespace()
+
+            async def request(op, body, **_):
+                sent.append((op, body))
+                return next(replies)
+            client.request = request
+            return await operation(client)
+
+        def install_issued(*arguments):
+            installs.append(arguments)
+            return install or {'state': 'ready', 'step': 'onboarded'}
+
+        out = io.StringIO()
+        argv = ['agents', 'onboard', 'lap1', '--machine', 'laptop', *cli,
+                '--coordinator', 'lead', '--role', 'worker', '--delivery', 'immediate',
+                '--delegate-creds', '/d', '--nats-config', '/c', '--metadata', self.metadata]
+        with mock.patch('csl_agents_ops.delegate_session', session), \
+                mock.patch('csl_nats_machine.install_issued', install_issued, create=True), \
+                mock.patch.object(enrollment, 'ISSUE_POLL_SECONDS', 0), redirect_stdout(out):
+            try:
+                main(argv)
+                status = 0
+            except SystemExit as exit_:
+                status = exit_.code
+        return status, out.getvalue(), sent, installs
+
+    def test_issue_install_ack(self):
+        status, out, sent, installs = self.run_issue(['pending', 'acked'])
+        self.assertEqual(status, 0)
+        self.assertEqual(json.loads(out), {'state': 'onboarded', 'name': 'lap1', 'test_id': 't-1'})
+        self.assertEqual(sent[0], ('delegated', {'action': 'issue', 'name': 'lap1', 'cli': 'claude', 'machine': 'laptop',
+                                                 'role': 'worker', 'coordinator': 'lead', 'pairs': [],
+                                                 'session': SESSION, 'delivery': 'immediate'}))
+        self.assertEqual([body['action'] for _, body in sent[1:]], ['issue-check', 'issue-check'])
+        self.assertEqual(installs[0][2:], ('lap1', 'claude', SESSION, FAKE_JWT, FAKE_SEED))
+        self.assertNotIn('CANARY', out)
+
+    def test_abandoned_reports_cleanup(self):
+        status, out, _, _ = self.run_issue(['abandoned'])
+        self.assertIn('test_ack', str(status))
+        result = json.loads(out)
+        self.assertIn('owner cleanup needed: csl agents offboard lap1', result['detail'])
+        self.assertNotIn('CANARY', out)
+
+    def test_install_failure_reports_step_and_cleanup(self):
+        status, out, sent, _ = self.run_issue([], install={'state': 'failed', 'step': 'hook_entries'})
+        self.assertIn('hook_entries', str(status))
+        self.assertEqual(len(sent), 1)
+        self.assertNotIn('CANARY', out)
+
+    def test_missing_metadata_refused_before_issue(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('CSL_NATS_MACHINE_CONFIG', None)
+            argv = ['agents', 'onboard', 'lap1', '--machine', 'laptop', '--cli', 'claude', '--session', SESSION,
+                    '--coordinator', 'lead', '--delegate-creds', '/d', '--nats-config', '/c']
+            with mock.patch('csl_agents_ops.delegate_session') as session, redirect_stdout(io.StringIO()), \
+                    mock.patch('csl_nats_machine.install_issued', lambda *a: {}, create=True):
+                with self.assertRaisesRegex(SystemExit, 'CSL_NATS_MACHINE_CONFIG'):
+                    main(argv)
+            session.assert_not_called()
+
+    def test_missing_installer_refused_before_issue(self):
+        import types
+
+        import csl_nats_drain  # noqa: F401  (parser imports stay cached; only the installer import sees the stub)
+
+        argv = ['agents', 'onboard', 'lap1', '--machine', 'laptop', '--cli', 'claude', '--session', SESSION,
+                '--coordinator', 'lead', '--delegate-creds', '/d', '--nats-config', '/c', '--metadata', self.metadata]
+        with mock.patch.dict(sys.modules, {'csl_nats_machine': types.ModuleType('csl_nats_machine')}), \
+                mock.patch('csl_agents_ops.delegate_session') as session, redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(SystemExit, 'cannot install issued credentials'):
+                main(argv)
+        session.assert_not_called()
+
+    def test_codex_refused_before_issue(self):
+        status, _, sent, installs = self.run_issue(['acked'], cli=('--cli', 'codex', '--thread', SESSION))
+        self.assertIn('claude only', str(status))
+        self.assertEqual((sent, installs), ([], []))
+
+    def test_real_installer_signature(self):
+        import inspect
+
+        import csl_nats_machine
+
+        self.assertEqual(list(inspect.signature(csl_nats_machine.install_issued).parameters),
+                         ['metadata_path', 'config_path', 'name', 'cli', 'session', 'jwt', 'seed'])
+
+if __name__ == '__main__':
+    unittest.main()

@@ -33,6 +33,13 @@ def add_commands(sub):
             command.add_argument('--cli', choices=('codex', 'claude'))
             command.add_argument('--coordinator')
             command.add_argument('--pairs', type=lambda value: value.split(','), default=[])
+            command.add_argument('--session', help='Claude session id (same as --thread).')
+            command.add_argument('--role', choices=('worker', 'orchestrator'))
+            command.add_argument('--delivery', metavar='immediate|grouped:N')
+            command.add_argument('--delegate-creds', type=Path,
+                                 help="Use comms-orchestrator's delegated route; on a machine without provisioning "
+                                      'this issues the credential and installs it here.')
+            command.add_argument('--metadata', type=Path, help='Machine metadata for the local install (issue path).')
         if action == 'rebind':
             command.add_argument('--from-machine', required=True)
             command.add_argument('--id', required=True, help='Operation UUID. Reuse it on an interrupted move.')
@@ -47,6 +54,10 @@ def machine(value):
 def request_for(args):
     action = args.hub_action
     if action == 'onboard':
+        if getattr(args, 'session', None):
+            if args.thread and args.thread != args.session:
+                raise BridgeError('Give either --thread or --session')
+            args.thread = args.session
         missing = [flag for flag, value in (('NAME', args.name), ('--machine', args.machine), ('--thread', args.thread),
                                             ('--cli', args.cli), ('--coordinator', args.coordinator)) if not value]
         if missing:
@@ -188,10 +199,91 @@ def execute_many(args, requests, mesh):
     return 0
 
 
+ISSUE_POLL_SECONDS = 2
+ISSUE_POLL_LIMIT = 120
+
+
+def issue_onboard(args, request):
+    """Laptop onboarding with no agent in the path: issue, install locally, wait for the test ACK.
+
+    The credential exists only in the delegated reply and in memory until install_issued writes it 0600;
+    it is never printed or returned.
+    """
+    import os
+    import time
+
+    from csl_agents_ops import delegate_session
+
+    try:
+        # Before issuing: a credential issued here but impossible to install would need owner cleanup.
+        from csl_nats_machine import install_issued
+    except ImportError:
+        raise BridgeError('This CSL build cannot install issued credentials; update CSL first') from None
+    if args.owner_creds or not args.nats_config:
+        raise BridgeError('Issue onboarding needs --nats-config and --delegate-creds, without --owner-creds')
+    if request['cli'] != 'claude':
+        # install_issued supports Claude only; refusing here avoids issuing an agent that cannot be installed.
+        raise BridgeError('Issue onboarding supports --cli claude only for now')
+    metadata = args.metadata or (Path(os.environ['CSL_NATS_MACHINE_CONFIG'])
+                                 if os.environ.get('CSL_NATS_MACHINE_CONFIG') else None)
+    if metadata is None or not Path(metadata).expanduser().is_file():
+        # Checked before issuing: an issued agent that cannot be installed needs owner cleanup.
+        raise BridgeError('Set CSL_NATS_MACHINE_CONFIG or --metadata to this machine\'s metadata file')
+    cleanup = f"owner cleanup needed: csl agents offboard {request['name']} --owner-creds <owner.creds>"
+    body = {'action': 'issue', 'name': request['name'], 'cli': request['cli'], 'machine': request['machine'],
+            'role': getattr(args, 'role', None) or 'worker', 'coordinator': request['coordinator'],
+            'pairs': request['pairs']}
+    body['session' if request['cli'] == 'claude' else 'thread'] = request['thread']
+    if getattr(args, 'delivery', None):
+        body['delivery'] = args.delivery
+
+    async def issue(client):
+        return await client.request('delegated', body, timeout=OWNER_TIMEOUT)
+
+    issued = run_cli(delegate_session(args.nats_config, args.delegate_creds, issue))
+    try:
+        if not isinstance(issued, dict) or not issued.get('jwt') or not issued.get('seed') or not issued.get('test_id'):
+            return {'state': 'failed', 'step': 'issue', 'name': request['name']}
+        test_id = issued['test_id']
+        installed = install_issued(metadata, args.nats_config, request['name'], request['cli'],
+                                   request['thread'], issued['jwt'], issued['seed'])
+    finally:
+        if isinstance(issued, dict):
+            issued.pop('jwt', None)
+            issued.pop('seed', None)
+    if not isinstance(installed, dict) or installed.get('state') == 'failed':
+        step = installed.get('step', 'install') if isinstance(installed, dict) else 'install'
+        return {'state': 'failed', 'step': step, 'name': request['name'], 'detail': cleanup}
+
+    async def check(client):
+        return await client.request('delegated', {'action': 'issue-check', 'name': request['name'], 'id': test_id},
+                                    timeout=OWNER_TIMEOUT)
+
+    deadline = time.monotonic() + ISSUE_POLL_LIMIT
+    while True:
+        state = run_cli(delegate_session(args.nats_config, args.delegate_creds, check))
+        state = state.get('state') if isinstance(state, dict) else None
+        if state == 'acked':
+            return {'state': 'onboarded', 'name': request['name'], 'test_id': test_id}
+        if state == 'abandoned':
+            return {'state': 'failed', 'step': 'test_ack', 'name': request['name'], 'test_id': test_id,
+                    'detail': 'abandoned; ' + cleanup}
+        if time.monotonic() >= deadline:
+            return {'state': 'failed', 'step': 'test_ack', 'name': request['name'], 'test_id': test_id,
+                    'detail': f"still pending after {ISSUE_POLL_LIMIT}s; recheck later or do the {cleanup}"}
+        time.sleep(ISSUE_POLL_SECONDS)
+
+
 def execute_one(args, request):
     from csl_agents import local_enrollment, nats_source, sender_routes
     from csl_nats_tools import call
 
+    if request['action'] == 'onboard' and getattr(args, 'delegate_creds', None):
+        result = issue_onboard(args, request)
+        print(encode(result))
+        if result.get('state') == 'failed':
+            raise BridgeError('Enrollment failed at ' + str(result.get('step', 'unknown')))
+        return 0
     if args.owner_creds:
         if args.source or not args.nats_config:
             raise BridgeError('Owner operations require --nats-config and --owner-creds, without --from')
