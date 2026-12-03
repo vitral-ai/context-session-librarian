@@ -543,6 +543,8 @@ class MachineTests(unittest.TestCase):
         self.assertEqual((process.stdout, process.stderr), ('', ''))
         mailbox = self.root / 'mailboxes' / 'worker'
         self.assertTrue(mailbox.is_dir())
+        creds = Path(read_private(self.config)['agents']['worker']['credentials'])
+        self.assertTrue(creds.is_file())
         outside = self.root / 'outside-mailbox'
         outside.mkdir()
         self.machine.remove_mailbox('worker', outside)
@@ -551,6 +553,7 @@ class MachineTests(unittest.TestCase):
         for event, groups in read_private(settings)['hooks'].items():
             self.assertEqual(groups, unrelated['hooks'].get(event, []))
         self.assertFalse(mailbox.exists(), 'offboard removes the CSL mailbox')
+        self.assertFalse(creds.exists(), 'offboard removes the revoked CSL credential')
         self.assertEqual(self.apply('offboard', 'claude')['state'], 'ready')
 
     def test_install_issued_sets_up_a_laptop_claude_agent_without_the_connector(self):
