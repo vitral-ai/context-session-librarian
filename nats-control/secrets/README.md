@@ -41,6 +41,8 @@ The user-assigned managed identity needs Key Vault Secrets Officer on the vault
 - subscribe `csl.<tenant>.ctl.secrets.*` and `csl.<tenant>.ctl.secrets.delegated.<owner_delegate>`
   (queue group `csl-secrets`), and `_INBOX.csl.<tenant>.csl-secrets.>`
 - respond to requests: response permission (`allow_responses`, max 1)
+- publish `_INBOX.csl.<tenant>.*.secrets.>` (later results, e.g. login.codex) and
+  `csl.<tenant>.approve.codex` (the forward to the Codex approver)
 - JetStream API (prefix `$JS.<domain>.API` when a domain is set):
   - `CSL_STATE`, read only: `$JS.API.STREAM.INFO.KV_CSL_STATE`,
     `$JS.API.DIRECT.GET.KV_CSL_STATE.$KV.CSL_STATE.agent.>`,
@@ -50,6 +52,16 @@ The user-assigned managed identity needs Key Vault Secrets Officer on the vault
     `$JS.API.CONSUMER.CREATE.KV_CSL_SECRETS.>`, `$JS.API.CONSUMER.DELETE.KV_CSL_SECRETS.>`
     (key listing for `admin.role.list` / `admin.assign.list`)
 - `csl-secrets` is a reserved name: nats-control refuses to enroll an agent with it.
+
+## Codex login (`login.codex`)
+
+The target sends its device code; the service needs mode `use` on collection
+`codex_login_collection` (default `codex-login`), answers `pending`, forwards
+`{target, code, request_id}` to the approver on `csl.<tenant>.approve.codex`,
+and publishes `{state: approved|person_needed|failed, message}` to
+`_INBOX.csl.<tenant>.<target>.secrets.<request_id>`. No answer within
+`approver_timeout` (default 5m) means `failed`. At most 4 logins pend at once.
+Audit and logs keep the request id and an 8-hex sha256 prefix of the code, never the code.
 
 ## Identity kinds
 

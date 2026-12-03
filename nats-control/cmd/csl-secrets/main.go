@@ -32,6 +32,8 @@ type config struct {
 	DevCredentialFallback bool   `json:"dev_credential_fallback"`
 	OwnerDelegate         string `json:"owner_delegate"`
 	PersonIdentity        string `json:"person_identity"`
+	CodexLoginCollection  string `json:"codex_login_collection"`
+	ApproverTimeout       string `json:"approver_timeout"`
 	ReindexInterval       string `json:"reindex_interval"`
 	AuditTTL              string `json:"audit_ttl"`
 	MaxInFlight           int    `json:"max_in_flight"`
@@ -87,6 +89,10 @@ func run(path string, logger *slog.Logger) error {
 	if err != nil {
 		return errors.New("audit_ttl: " + err.Error())
 	}
+	approverTimeout, err := duration(cfg.ApproverTimeout)
+	if err != nil {
+		return errors.New("approver_timeout: " + err.Error())
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -129,6 +135,7 @@ func run(path string, logger *slog.Logger) error {
 	}
 	service, err := secrets.New(state, store, vault, secrets.Options{
 		Tenant: cfg.Tenant, OwnerDelegate: cfg.OwnerDelegate, PersonIdentity: cfg.PersonIdentity, Logger: logger,
+		CodexLoginCollection: cfg.CodexLoginCollection, ApproverTimeout: approverTimeout,
 		ReindexInterval: reindex, AuditTTL: auditTTL, MaxInFlight: cfg.MaxInFlight,
 	})
 	if err != nil {

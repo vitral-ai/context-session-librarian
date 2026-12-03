@@ -45,6 +45,11 @@ type Options struct {
 	AuditTTL        time.Duration
 	ReindexInterval time.Duration
 	MaxInFlight     int
+	// CodexLoginCollection gates login.codex: mode use on it is needed.
+	CodexLoginCollection string
+	// ApproverTimeout bounds the wait for the Codex approver (the device
+	// code's life).
+	ApproverTimeout time.Duration
 }
 
 // Service answers csl.<tenant>.ctl.secrets.<caller>.
@@ -59,6 +64,8 @@ type Service struct {
 	mu      sync.Mutex
 	ingest  map[string]ingestKey
 	reindex chan struct{}
+	conn    *nats.Conn
+	logins  chan struct{}
 }
 
 type ingestKey struct {
@@ -99,10 +106,17 @@ func New(state, store jetstream.KeyValue, vault Vault, opts Options) (*Service, 
 	if opts.MaxInFlight <= 0 {
 		opts.MaxInFlight = defaultInFlight
 	}
+	if opts.CodexLoginCollection == "" {
+		opts.CodexLoginCollection = "codex-login"
+	}
+	if opts.ApproverTimeout <= 0 {
+		opts.ApproverTimeout = 5 * time.Minute
+	}
 	return &Service{
 		opts: opts, state: state, store: store, grants: grantStore{store}, vault: vault,
 		slots: make(chan struct{}, opts.MaxInFlight), ingest: map[string]ingestKey{},
 		reindex: make(chan struct{}, 1),
+		logins:  make(chan struct{}, maxPendingLogins),
 	}, nil
 }
 
@@ -118,6 +132,7 @@ func (s *Service) DelegatedSubject() string {
 
 // Subscribe starts answering requests on conn. Replicas share a queue group.
 func (s *Service) Subscribe(conn *nats.Conn) ([]*nats.Subscription, error) {
+	s.conn = conn
 	first, err := conn.QueueSubscribe(s.Subject(), queueGroup, s.handleMsg)
 	if err != nil {
 		return nil, err
@@ -317,6 +332,9 @@ func (s *Service) handle(ctx context.Context, caller string, body []byte, reques
 			out.target += ":" + request.Role
 		}
 		return s.adminAssign(ctx, caller, agent, *request, now)
+	case "login.codex":
+		out.mode, out.secret = ModeUse, s.opts.CodexLoginCollection
+		return s.loginCodex(ctx, caller, *request, out, now)
 	case "admin.put.key", "admin.put", "admin.rotate", "admin.tag":
 		out.mode = ModeAdmin
 		return s.ingestOp(ctx, caller, *request, now)
