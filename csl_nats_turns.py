@@ -1,8 +1,79 @@
 """Persist native turn transitions for the existing NATS receiver to report."""
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
 import time
 import uuid
+
+
+TOOL_ITEMS = frozenset({
+    'functionCallOutput', 'plan', 'commandExecution', 'fileChange', 'mcpToolCall',
+    'dynamicToolCall', 'collabAgentToolCall', 'subAgentActivity', 'webSearch',
+    'imageView', 'imageGeneration', 'sleep',
+})
+NON_TOOL_ITEMS = frozenset({
+    'userMessage', 'hookPrompt', 'agentMessage', 'reasoning', 'contextCompaction',
+    'enteredReviewMode', 'exitedReviewMode',
+})
+
+
+@dataclass(frozen=True)
+class CausalStart:
+    tenant: str
+    runtime: object
+    turn_id: str
+    handoff_id: str
+    incoming_id: str
+
+
+def causal_original(envelope):
+    items = envelope['items'] if envelope['kind'] == 'digest' else [envelope]
+    # A single native input can contain several independent messages. Never
+    # assign one turn's answer to an arbitrary member of that cohort.
+    if len(items) != 1:
+        return None
+    item = items[0]
+    purpose = item.get('message_kind')
+    if item['kind'] in ('message', 'reply') and (
+            purpose in ('task', 'dialog') or purpose is None and item.get('urgency') in ('normal', 'now')):
+        return item['id']
+    return None
+
+
+def codex_completion(turn, handoff_id, incoming_id):
+    from csl_bridge_store import contains_findings
+
+    if turn.get('status') != 'completed' or turn.get('itemsView') != 'full':
+        return None
+    items = turn.get('items')
+    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+        return None
+    # Native history supplies the exact client input ID. A second input,
+    # including an unidentifiable manual steer, invalidates attribution.
+    user_inputs = [item.get('clientId') for item in items if item.get('type') == 'userMessage']
+    if user_inputs != [handoff_id]:
+        return None
+    started = turn.get('startedAt')
+    if type(started) is not int or started <= 0:
+        return None
+    try:
+        started_at = datetime.fromtimestamp(started, timezone.utc).isoformat()
+    except (OverflowError, OSError, ValueError):
+        return None
+    result = {'provider': 'codex', 'turn_id': turn['id'], 'handoff_id': handoff_id,
+              'incoming_ids': [incoming_id], 'started_at': started_at}
+    if type(duration := turn.get('durationMs')) is int and duration >= 0:
+        result['duration_ms'] = duration
+    types = [item.get('type') for item in items]
+    if any(isinstance(kind, str) and kind in TOOL_ITEMS for kind in types):
+        result['tool_activity'] = True
+    elif all(isinstance(kind, str) and kind in NON_TOOL_ITEMS for kind in types):
+        result['tool_activity'] = False
+    final = next((item.get('text') for item in reversed(items)
+                  if item.get('type') == 'agentMessage' and item.get('phase') == 'final_answer'), None)
+    if isinstance(final, str) and final and not contains_findings(final):
+        result['final_text'] = final.encode('utf-8', errors='replace')[:1024].decode('utf-8', errors='ignore')
+    return result
 
 
 def next_time(previous, observed):
@@ -54,7 +125,7 @@ def record(db, route, state, options=None):
     return event_id
 
 
-def observe(db, route, state, native_id=None, *, snapshot=False):
+def observe(db, route, state, native_id=None, *, snapshot=False, completion=None):
     previous = db.execute('''SELECT state,native_id FROM nats_native_turn
         WHERE tenant=? AND agent=? AND session=?''', route).fetchone()
     if previous is not None and previous['state'] == state == 'running':
@@ -83,7 +154,7 @@ def observe(db, route, state, native_id=None, *, snapshot=False):
         if (native_id is not None and (previous['state'] == state or previous['state'] == 'idle')
                 or snapshot and previous['state'] == state):
             return
-    record(db, route, state)
+    record(db, route, state, completion)
     db.execute('''INSERT INTO nats_native_turn VALUES (?,?,?,?,?)
         ON CONFLICT(tenant,agent,session) DO UPDATE SET state=excluded.state,native_id=excluded.native_id''',
                (*route, state, native_id))
@@ -138,6 +209,8 @@ async def report(client, store, route):
                 body = {'id': event['id'], 'at': event['at'], **json.loads(options)}
                 result = await client.request('ctl.complete', body, timeout=2)
             else:
+                if event['state'] == 'idle' and options and getattr(client, 'turn_completion_v1', False):
+                    event['completion'] = json.loads(options)
                 result = await client.request('ctl.turn', event, timeout=2)
         except ControlRejected as error:
             if error.code == 'not_found' and str(error) == 'unknown control operation':

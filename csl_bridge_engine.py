@@ -154,6 +154,7 @@ class Connector:
         self.waiters = {agent: 0 for agent in self.agents}
         self.turns, self.answers = {}, {}
         self.nats_turn_routes = {}
+        self.nats_causal_turns = {}
         self.threads = []
         self.helpers = HelperProcesses()
         self.server = None
@@ -294,18 +295,58 @@ class Connector:
                 self.changed.notify_all()
         return added
 
-    def record_nats_turn(self, agent, thread, state, native_id=None, *, snapshot=False):
-        tenant = self.nats_turn_routes.get((agent, thread))
-        if tenant is None:
+    def record_nats_turn(self, agent, thread, state, native_id=None, *, snapshot=False, completion=None):
+        key = (agent, thread)
+        if key not in self.nats_turn_routes:
             return
         from csl_nats_turns import observe
         try:
             with self.store.transaction() as db:
-                observe(db, (tenant, agent, thread), state, native_id, snapshot=snapshot)
+                tenant = self.nats_turn_routes.get(key)
+                if tenant is None:
+                    return
+                route = (tenant, agent, thread)
+                evidence = completion[1] if completion is not None and completion[0] == route else None
+                observe(db, route, state, native_id, snapshot=snapshot, completion=evidence)
         except (sqlite3.Error, OSError):
             logging.getLogger(__name__).warning('NATS turn event unavailable for %s', agent)
             return False
         return True
+
+    def nats_turn_completion(self, runtime, agent, thread, turn):
+        key = (agent, thread)
+        candidate = self.nats_causal_turns.get(key)
+        if candidate is None or candidate.runtime is not runtime or candidate.turn_id != turn['id']:
+            return None
+        del self.nats_causal_turns[key]
+        if turn.get('status') != 'completed' or self.nats_turn_routes.get(key) != candidate.tenant:
+            return None
+        if turn.get('itemsView') != 'full':
+            try:
+                native = runtime.call('thread/read', {'threadId': thread, 'includeTurns': False}, timeout=2)['thread']
+                if native.get('historyMode') != 'paginated':
+                    return None
+                turns = runtime.call('thread/turns/list', {
+                    'threadId': thread, 'limit': 1, 'itemsView': 'full', 'sortDirection': 'desc',
+                }, timeout=2)['data']
+                if not turns or turns[0]['id'] != turn['id']:
+                    return None
+                # The list response is authoritative about the loaded item view.
+                turn = {**turn, **turns[0]}
+            except (RuntimeRejected, RuntimeUnavailable, OSError, KeyError, TypeError):
+                return None
+        if self.nats_turn_routes.get(key) != candidate.tenant:
+            return None
+        from csl_nats_turns import codex_completion
+        if evidence := codex_completion(turn, candidate.handoff_id, candidate.incoming_id):
+            return (candidate.tenant, agent, thread), evidence
+        return None
+
+    def invalidate_nats_cause(self, agent, thread, turn_id):
+        key = (agent, thread)
+        candidate = self.nats_causal_turns.get(key)
+        if candidate is not None and candidate.turn_id == turn_id:
+            self.nats_causal_turns.pop(key, None)
 
     def reconcile_nats_turns(self, runtime, observed):
         routes = {route for route in self.nats_turn_routes.copy() if route[1] in self.attached_threads}
@@ -349,6 +390,7 @@ class Connector:
                 # Rejoin selected existing threads only; no start/fork/override/auth surface.
                 self.attached_threads = set()
                 self.refresh_loaded(runtime)
+                self.nats_causal_turns.clear()
                 self.runtime = runtime
                 self.turns.clear()
                 observed_nats_turns = set()
@@ -392,7 +434,10 @@ class Connector:
                             if active == tid:
                                 self.turns.pop(thread, None)
                             if active is None or active == tid:
-                                self.record_nats_turn(agent, thread, 'idle', tid)
+                                completion = self.nats_turn_completion(runtime, agent, thread, params['turn'])
+                                self.record_nats_turn(agent, thread, 'idle', tid, completion=completion)
+                            else:
+                                self.invalidate_nats_cause(agent, thread, tid)
                             self.completed(agent, tid, params['turn']['status'])
             except (BridgeError, EventConflict, RuntimeUnavailable, RuntimeRejected, OSError, KeyError, sqlite3.Error):
                 pass
@@ -445,6 +490,8 @@ class Connector:
         woken = False
         try:
             if state['status'] == 'active':
+                # Even a lost steer response leaves attribution uncertain.
+                self.invalidate_nats_cause(agent, params['threadId'], state['turn_id'])
                 result = self.ready().call('turn/steer', {**params, 'expectedTurnId': state['turn_id']})
                 tid = result['turnId']
             else:
@@ -805,6 +852,7 @@ class Connector:
             return True
         def send(claim, canonical):
             session = canonical.get('session') if self.sends_session(row['peer']) else None
+            self.invalidate_nats_cause(agent, claim['thread'], observed['turn_id'])
             result = self.ready().call('turn/steer', {'threadId': claim['thread'],
                 'expectedTurnId': observed['turn_id'], 'clientUserMessageId': claim['client_id'],
                 'input': [{'type': 'text', 'text': frame_message(canonical['source'], canonical['task_id'], session, canonical['text'])}]})

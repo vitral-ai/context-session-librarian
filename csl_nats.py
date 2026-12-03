@@ -524,6 +524,7 @@ class Client:
                 hello = await client.request('ctl.hello', {'client_version': build_version()})
                 client.ordered_complete = isinstance(hello, dict) and hello.get('ordered_complete') is True
                 client.message_kinds = isinstance(hello, dict) and hello.get('message_kinds') is True
+                client.turn_completion_v1 = isinstance(hello, dict) and hello.get('turn_completion_v1') is True
                 return client
             except (Error, OSError):
                 if client:
@@ -865,7 +866,7 @@ def reserve_digest(store, request, thread, items):
     return request
 
 
-def deliver_codex(connector, thread, envelope, fingerprint, *, config_path, recover_only=False):
+def deliver_codex(connector, thread, envelope, fingerprint, *, config_path, tenant=None, recover_only=False):
     target = envelope['to']
     if connector.stop.is_set() or connector.client_only or connector.agents.get(target) != thread:
         return None
@@ -918,8 +919,13 @@ def deliver_codex(connector, thread, envelope, fingerprint, *, config_path, reco
             selected = set(request['digest_items'])
             envelope = dict(envelope, items=[item for item in envelope['items'] if item['id'] in selected])
         text = '\n\n'.join(delivery_parts(envelope, config_path))
+        runtime = getattr(connector, 'runtime', None)
         result = connector.invoke(NATIVE_PEER, request, native_text=text)
         receipt = Store.native_delivery({'state': result['state'], 'result': result}, envelope['id'], thread)
+        if tenant is not None and receipt and receipt.get('woken') and runtime is not None and connector.runtime is runtime:
+            if incoming := csl_nats_turns.causal_original(envelope):
+                connector.nats_causal_turns[target, thread] = csl_nats_turns.CausalStart(
+                    tenant, runtime, receipt['turn_id'], envelope['id'], incoming)
         return receipt['turn_id'] if receipt else None
 
 
@@ -1349,7 +1355,7 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
     turn_route = (settings['tenant'], agent, thread)
     with turn_store.transaction() as db:
         csl_nats_turns.prepare(db)
-    delivery = claude.stage if claude else partial(deliver_codex, connector, thread)
+    delivery = claude.stage if claude else partial(deliver_codex, connector, thread, tenant=turn_route[0])
     deliver = partial(delivery, config_path=config_path)
     woken_ids = claude.woken_ids if claude else partial(codex_woken_ids, connector.store, thread)
     batch_size = 16 if claude else 1
