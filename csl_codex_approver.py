@@ -24,7 +24,8 @@ from csl_bridge_store import BridgeError
 
 CODE = re.compile(r'^[A-Z0-9]{4}-[A-Z0-9]{5}$')
 SUBJECT, QUEUE = 'approve.codex', 'codex-approver'
-REPLY_WITHIN, MAX_STEPS, PAGE_SETTLE = 280, 20, 15
+REPLY_WITHIN, MAX_STEPS, PAGE_SETTLE = 280, 24, 15
+REREADS, REREAD_SECONDS = 3, 3
 PROCEDURE = Path(__file__).resolve().parent / 'signin' / 'openai-codex-device.json'
 
 
@@ -145,11 +146,16 @@ class Approver:
     async def run(self, code, request_id, started):
         page = await self.browser.open(self.procedure['start_url'])
         try:
-            seen = []
+            seen, rereads = [], 0
             for _ in range(MAX_STEPS):
                 if self.clock() - started > REPLY_WITHIN:
                     return 'failed', 'timeout'
                 rule = classify(self.procedure, await page.url(), await page.text(), page.present_now)
+                if rule is None and rereads < REREADS:
+                    # Possibly not rendered yet (a bot-check page fills in after load): look again before failing.
+                    rereads += 1
+                    await page.pause(REREAD_SECONDS)
+                    continue
                 kind = rule['kind'] if rule else 'unknown_page'
                 seen.append(kind)
                 if rule and rule.get('outcome') == 'approved' and not allowed(self.procedure, await page.url()):
@@ -228,7 +234,7 @@ class PlaywrightPage:
         return self.page.url
 
     async def text(self):
-        body = await self.page.locator('body').inner_text(timeout=5000)
+        body = (await self.page.title()) + '\n' + await self.page.locator('body').inner_text(timeout=5000)
         self.present_cache = {selector: await self.page.locator(selector).first.is_visible()
                               for selector in self.selectors}
         return body
