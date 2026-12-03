@@ -1,7 +1,8 @@
 """`csl secrets`: the agent-side kit for the csl-secrets service.
 
 Values are handed only to a child process (environment, stdin or a 0600 file
-deleted afterwards) or to a pipe. Nothing here writes a value to a terminal,
+deleted afterwards); there is no stdout path, because agent harnesses capture
+stdout into transcripts. Nothing here writes a value to a terminal,
 a log, an error message or an exception. Codes may be printed because they
 expire. PyNaCl and nats-py are imported lazily from the NATS environment so
 the core CLI stays standard-library only. Wire format: docs/SECRETS_PROTOCOL.md.
@@ -13,7 +14,7 @@ import os
 from pathlib import Path
 import re
 import shutil
-import stat
+import signal
 import subprocess
 import sys
 import tempfile
@@ -209,32 +210,6 @@ def refusal_text(code, message=''):
 
 # --- sinks -------------------------------------------------------------------
 
-def is_pipe(stream):
-    try:
-        mode = os.fstat(stream.fileno()).st_mode
-    except (OSError, ValueError, AttributeError):
-        return False
-    return stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)
-
-
-def refuse_terminal(stream, secret):
-    """A value may go to stdout only when stdout is a pipe to another process."""
-    try:
-        tty = stream.isatty()
-    except (ValueError, AttributeError):
-        tty = True
-    if tty or not is_pipe(stream):
-        raise KitError(f'refused: {secret} would be written to a terminal or file; '
-                       'pipe it to a command or use -- <command>', 'terminal')
-
-
-def write_pipe(stream, value, secret):
-    refuse_terminal(stream, secret)
-    out = getattr(stream, 'buffer', stream)
-    out.write(value)
-    out.flush()
-
-
 def run_child(command, value, *, env_var=None, use_stdin=False, use_file=False, secret=''):
     """Run command with the value injected; return its exit status."""
     if not command:
@@ -243,6 +218,26 @@ def run_child(command, value, *, env_var=None, use_stdin=False, use_file=False, 
     argv = list(command)
     workdir = None
     stdin = None
+    state = {'child': None}
+
+    def on_signal(number, _frame):
+        # Forward to the child and keep waiting so the finally block shreds the file.
+        child = state['child']
+        if child is None:
+            raise KitError('interrupted before the command started', 'signal')
+        if number == signal.SIGINT:
+            return  # a terminal Ctrl-C already reached the child's process group
+        try:
+            child.send_signal(number)
+        except OSError:
+            pass
+
+    previous = {}
+    for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        try:
+            previous[number] = signal.signal(number, on_signal)
+        except (ValueError, OSError):  # not the main thread
+            pass
     try:
         if env_var:
             env[env_var] = value.decode('utf-8')
@@ -258,7 +253,7 @@ def run_child(command, value, *, env_var=None, use_stdin=False, use_file=False, 
         if use_stdin:
             stdin = subprocess.PIPE
         try:
-            child = subprocess.Popen(argv, env=env, stdin=stdin)
+            child = state['child'] = subprocess.Popen(argv, env=env, stdin=stdin)
         except OSError as error:
             raise KitError(f'Could not start {argv[0]} ({error.strerror})', 'exec') from None
         if use_stdin:
@@ -267,8 +262,11 @@ def run_child(command, value, *, env_var=None, use_stdin=False, use_file=False, 
                 child.stdin.close()
             except BrokenPipeError:
                 pass
-        return child.wait()
+        status = child.wait()
+        return 128 - status if status < 0 else status
     finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
         if env_var:
             env.pop(env_var, None)
         if workdir:
@@ -300,10 +298,7 @@ def deliver(args, value, secret, *, printable=False):
         out.write(bytes(value) + b'\n')
         out.flush()
         return 0
-    if getattr(args, 'stdout', False):
-        write_pipe(sys.stdout, value, secret)
-        return 0
-    raise KitError('Give a command after --, or --stdout when piping to one')
+    raise KitError('Give the command after --')
 
 
 # --- commands ----------------------------------------------------------------
@@ -341,10 +336,9 @@ def fetch(session, op, secret):
 
 def cmd_use(args, session):
     secret = secret_name(args.secret)
-    if not args.command and not args.stdout:
-        raise KitError('Give a command after --, or --stdout when piping to one')
-    if args.stdout and not args.command:
-        refuse_terminal(sys.stdout, secret)  # before the value is fetched
+    if not args.command:
+        # There is no stdout path: an agent harness captures stdout into its transcript.
+        raise KitError(f'refused: {secret} is never written to stdout; give the command after --', 'terminal')
     opened, _ = fetch(session, 'get', secret)
     if opened is None:
         raise KitError(f'Unexpected pending reply for {secret}', 'bad_reply')
@@ -540,7 +534,6 @@ def add_commands(sub):
 
     parser = command('use', cmd_use, 'Run a command with a secret value injected.')
     parser.add_argument('secret')
-    parser.add_argument('--stdout', action='store_true', help='Write the value to stdout; refused unless it is a pipe.')
     inject(parser)
 
     parser = command('code', cmd_code, 'Get a current code (TOTP, received, person); printing allowed.')

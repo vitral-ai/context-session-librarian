@@ -8,9 +8,11 @@ import json
 import os
 from pathlib import Path
 import pty
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -147,15 +149,18 @@ class TerminalRefusalTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def assert_refused_without_fetch(self, stdout):
+        session = FakeSession()
+        status, err = run(parse('use', 's'), session, stdout=stdout)
+        self.assertEqual(status, 2)
+        self.assertIn('never written to stdout', err)
+        self.assertEqual(session.sent, [])
+
     def test_tty_stdout_is_refused_before_fetch(self):
         leader, follower = pty.openpty()
         self.addCleanup(os.close, leader)
         with os.fdopen(follower, 'w') as tty:
-            session = FakeSession()
-            status, err = run(parse('use', 's', '--stdout'), session, stdout=tty)
-        self.assertEqual(status, 2)
-        self.assertIn('terminal', err)
-        self.assertEqual(session.sent, [])
+            self.assert_refused_without_fetch(tty)
         os.set_blocking(leader, False)
         try:
             leaked = os.read(leader, 4096)
@@ -163,24 +168,23 @@ class TerminalRefusalTests(unittest.TestCase):
             leaked = b''
         self.assertNotIn(CANARY.encode(), leaked)
 
-    def test_regular_file_stdout_is_refused(self):
-        with tempfile.TemporaryFile('w+') as handle:
-            status, _ = run(parse('use', 's', '--stdout'), FakeSession(), stdout=handle)
-            handle.seek(0)
-            self.assertEqual((status, handle.read()), (2, ''))
-
-    def test_pipe_stdout_is_allowed(self):
+    def test_pipe_stdout_is_refused_too(self):
+        """A harness captures stdout through a pipe, so a pipe is no exception."""
         read, write = os.pipe()
         with os.fdopen(write, 'w') as pipe:
-            status, _ = run(parse('use', 's', '--stdout'), FakeSession(), stdout=pipe)
+            self.assert_refused_without_fetch(pipe)
         with os.fdopen(read, 'rb') as reader:
-            self.assertEqual((status, reader.read()), (0, CANARY.encode()))
+            self.assertEqual(reader.read(), b'')
+
+    def test_no_stdout_option(self):
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            parse('use', 's', '--stdout')
 
     def test_end_to_end_cli_refuses_tty(self):
-        """The real entry point on a pseudo-terminal: refused, nothing printed."""
+        """The real entry point on a pseudo-terminal: refused, nothing fetched or printed."""
         code = ('import sys; sys.path.insert(0, sys.argv[1]); import csl_secrets_kit as k; '
                 'k.Ephemeral = lambda: (_ for _ in ()).throw(AssertionError("fetched")); '
-                'import codex_sessions; codex_sessions.main(["secrets","use","s","--stdout","--nats-config","/x"])')
+                'import codex_sessions; codex_sessions.main(["secrets","use","s","--nats-config","/x"])')
         leader, follower = pty.openpty()
         child = subprocess.Popen([sys.executable, '-c', code, str(ROOT)], stdout=follower,
                                  stderr=subprocess.PIPE, cwd=ROOT)
@@ -188,7 +192,30 @@ class TerminalRefusalTests(unittest.TestCase):
         _, err = child.communicate(timeout=30)
         os.close(leader)
         self.assertEqual(child.returncode, 2, err)
-        self.assertIn(b'terminal', err)
+        self.assertIn(b'never written to stdout', err)
+
+    def test_sigterm_removes_the_file(self):
+        tmp = Path(tempfile.mkdtemp())
+        marker = tmp / 'path'
+        code = ('import sys; sys.path.insert(0, sys.argv[1]); import csl_secrets_kit as k; '
+                'from tests.test_secrets_kit import FakeKey, FakeSession; k.Ephemeral = FakeKey; '
+                'k.Session = lambda args: FakeSession(); import codex_sessions; '
+                'codex_sessions.main(["secrets","use","s","--file","--",sys.executable,"-c",'
+                '"import os,sys,time; open(sys.argv[1],\'w\').write(os.environ[\'CSL_SECRET_FILE\']); time.sleep(60)",'
+                'sys.argv[2]])')
+        parent = subprocess.Popen([sys.executable, '-c', code, str(ROOT), str(marker)], cwd=ROOT,
+                                  stderr=subprocess.PIPE)
+        for _ in range(200):
+            if marker.exists() and marker.read_text():
+                break
+            time.sleep(0.05)
+        path = marker.read_text()
+        self.assertTrue(os.path.exists(path))
+        parent.send_signal(signal.SIGTERM)
+        _, err = parent.communicate(timeout=30)
+        self.assertFalse(os.path.exists(path), err)
+        self.assertFalse(os.path.exists(os.path.dirname(path)))
+        self.assertNotIn(CANARY.encode(), err)
 
     def test_code_may_print(self):
         out = io.StringIO()

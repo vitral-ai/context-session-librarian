@@ -32,9 +32,24 @@ Every request carries `v` (1) and `op`.
 | `admin.put` / `admin.rotate` | `secret`, `tags`, `pub_in`, `sealed_in` | `admin` (ingestion) |
 | `admin.tag` | `secret`, `tags` | `admin` |
 
-Admin ops without admin rights are refused with `wrong_mode`. Ingestion and
-`admin.tag` are allowed for the owner, a delegate, or a caller with `admin`
-mode on every collection of the secret.
+### Admin scope
+
+The owner credential and comms-orchestrator's delegated route may do every
+admin op. Any other caller is scoped by the collections it holds in `admin`
+mode, its *admin set*:
+
+| op | Allowed for a non-owner caller when |
+|---|---|
+| `admin.put.key`, `admin.put`, `admin.rotate` | every collection of the secret (from its tags, new and existing) is in the admin set |
+| `admin.tag` | every collection before and after the change is in the admin set |
+| `admin.role.put`, `admin.role.delete` | every collection in the role's grants, old and new, is in the admin set |
+| `admin.assign.add`, `admin.assign.remove` | every collection of the role is in the admin set; or the role is `coordinator_assignable` and the caller is one of the identity's coordinators |
+| `admin.role.list`, `admin.assign.list` | always, filtered to roles whose collections intersect the admin set (coordinators also see their team's assignments) |
+
+- A non-owner caller never assigns a role to itself and never grants `admin`
+  mode on a collection outside its admin set.
+- `coordinator_assignable` is set only by the owner or delegate.
+- Anything else is refused with `wrong_mode`.
 
 `pub` is the kit's ephemeral X25519 public key, 32 bytes, standard base64
 with padding. One fresh key per request; the kit never reuses or stores it.
