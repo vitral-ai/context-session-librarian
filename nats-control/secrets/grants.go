@@ -22,7 +22,19 @@ type Grant struct {
 type Role struct {
 	Grants                []Grant `json:"grants"`
 	CoordinatorAssignable bool    `json:"coordinator_assignable,omitempty"`
+	// AssignsRoles makes the role a role assigner: its holder may list roles
+	// and assignments and assign or remove existing roles for other
+	// identities, except role-assigner roles. Only the owner defines it.
+	AssignsRoles bool `json:"assigns_roles,omitempty"`
 }
+
+// assignerKey marks role-assigner power in a resolved Access. It can never be
+// a collection name, so no secret matches it.
+// It carries modeAssign, which no grant can hold, so no admin check sees it.
+const (
+	assignerKey = "*assign"
+	modeAssign  = "assign"
+)
 
 // Assignment is one role held by an identity. Standing unless Until is set.
 type Assignment struct {
@@ -49,8 +61,11 @@ func validateRole(name string, role Role) error {
 	if !roleName.MatchString(name) {
 		return refuse(ReasonBadRequest, "invalid role name")
 	}
-	if len(role.Grants) == 0 || len(role.Grants) > 256 {
+	if (len(role.Grants) == 0 && !role.AssignsRoles) || len(role.Grants) > 256 {
 		return refuse(ReasonBadRequest, "a role needs 1 to 256 grants")
+	}
+	if role.AssignsRoles && role.CoordinatorAssignable {
+		return refuse(ReasonBadRequest, "a role-assigner role is never coordinator-assignable")
 	}
 	for _, grant := range role.Grants {
 		if !collectionName.MatchString(grant.Collection) || !validMode(grant.Mode) {
@@ -78,6 +93,9 @@ func resolveAccess(assignments Assignments, roles map[string]Role, now, register
 		role, ok := roles[assignment.Role]
 		if !ok {
 			continue
+		}
+		if role.AssignsRoles {
+			access[assignerKey] = []string{modeAssign}
 		}
 		for _, grant := range role.Grants {
 			if !slices.Contains(access[grant.Collection], grant.Mode) {

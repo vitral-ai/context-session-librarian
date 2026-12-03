@@ -30,7 +30,7 @@ type config struct {
 	VaultURL              string `json:"vault_url"`
 	ManagedIdentityClient string `json:"managed_identity_client_id"`
 	DevCredentialFallback bool   `json:"dev_credential_fallback"`
-	OwnerDelegate         string `json:"owner_delegate"`
+	OwnerDelegate         string `json:"owner_delegate"` // ignored; kept so old configs still load
 	PersonIdentity        string `json:"person_identity"`
 	CodexLoginCollection  string `json:"codex_login_collection"`
 	ApproverTimeout       string `json:"approver_timeout"`
@@ -134,7 +134,7 @@ func run(path string, logger *slog.Logger) error {
 		return err
 	}
 	service, err := secrets.New(state, store, vault, secrets.Options{
-		Tenant: cfg.Tenant, OwnerDelegate: cfg.OwnerDelegate, PersonIdentity: cfg.PersonIdentity, Logger: logger,
+		Tenant: cfg.Tenant, PersonIdentity: cfg.PersonIdentity, Logger: logger,
 		CodexLoginCollection: cfg.CodexLoginCollection, ApproverTimeout: approverTimeout,
 		ReindexInterval: reindex, AuditTTL: auditTTL, MaxInFlight: cfg.MaxInFlight,
 	})
@@ -148,7 +148,10 @@ func run(path string, logger *slog.Logger) error {
 	if err := conn.FlushTimeout(5 * time.Second); err != nil {
 		return err
 	}
-	logger.Info("csl-secrets serving", "tenant", cfg.Tenant, "subject", service.Subject(), "delegated", cfg.OwnerDelegate != "")
+	if cfg.OwnerDelegate != "" {
+		logger.Warn("owner_delegate is no longer used: assignment powers come from a role with assigns_roles")
+	}
+	logger.Info("csl-secrets serving", "tenant", cfg.Tenant, "subject", service.Subject())
 	err = service.Run(ctx)
 	for _, subscription := range subscriptions {
 		_ = subscription.Drain()

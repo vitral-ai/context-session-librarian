@@ -19,7 +19,6 @@ Stop it with `systemctl stop csl-secrets`.
   "jetstream_domain": "",
   "vault_url": "https://kv-vitral-agentsec-5297.vault.azure.net/",
   "managed_identity_client_id": "<client id of the user-assigned identity>",
-  "owner_delegate": "comms-orchestrator",
   "reindex_interval": "5m",
   "audit_ttl": "2160h"
 }
@@ -38,7 +37,7 @@ The user-assigned managed identity needs Key Vault Secrets Officer on the vault
 
 ## NATS user `csl-secrets`
 
-- subscribe `csl.<tenant>.ctl.secrets.*` and `csl.<tenant>.ctl.secrets.delegated.<owner_delegate>`
+- subscribe `csl.<tenant>.ctl.secrets.*`
   (queue group `csl-secrets`), and `_INBOX.csl.<tenant>.csl-secrets.>`
 - respond to requests: response permission (`allow_responses`, max 1)
 - publish `_INBOX.csl.<tenant>.*.secrets.>` (later results, e.g. login.codex) and
@@ -70,12 +69,16 @@ Read from `agent.<name>` (`kind`, `forked_from`) on every request:
 - Forks (`forked_from` set) hold no secret roles: assignment is refused and stored ones are ignored.
 - Assignments go only to enrolled, unrevoked identities.
 
-## Delegate route
+## Role assigners
 
-The owner delegate's delegated credential (not its ordinary agent credential)
-publishes `csl.<tenant>.ctl.secrets.delegated.<owner_delegate>` with replies on
-`_INBOX.csl.<tenant>.delegated.<owner_delegate>.*`. There it may list roles and
-assignments, reindex, and assign or remove existing roles for other identities.
+A role with `"assigns_roles": true` (owner only; never coordinator-assignable;
+it may have no grants) makes its holder a role assigner on its ordinary
+credential: list roles and every assignment, reindex, and assign or remove any
+existing role for other identities, except role-assigner roles, which only the
+owner assigns or removes. It never defines roles, writes secrets or assigns to
+itself. Runtime/machine kinds, forks and the person identity get no power from
+it. Removing the assignment takes effect at the next request. This replaces the
+former owner-delegate route; `owner_delegate` in the config is ignored.
 
 ## Bucket `CSL_SECRETS`
 
