@@ -31,7 +31,7 @@ func isRegisteredName(name string) bool {
 }
 
 func validAgent(agent Agent) bool {
-	if !machineName.MatchString(agent.Machine) {
+	if !machineName.MatchString(agent.Machine) || (agent.ForkedFrom != "" && !isRegisteredName(agent.ForkedFrom)) {
 		return false
 	}
 	switch agent.Kind {

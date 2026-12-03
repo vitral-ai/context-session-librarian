@@ -88,6 +88,8 @@ func TestRuntimeCredentialOnlyMakesControlRequests(t *testing.T) {
 		{Role: "worker", CLI: "none", Machine: "laptop", Kind: KindMachine, Delivery: "immediate"},
 		{Role: "worker", CLI: "none", Machine: "threadripper"},
 		{Role: "worker", CLI: "codex", Machine: "threadripper", Kind: "robot"},
+		{Role: "worker", CLI: "codex", Machine: "threadripper", ForkedFrom: "Not A Name"},
+		{Role: "worker", CLI: "codex", Machine: "threadripper", ForkedFrom: "owner"},
 	} {
 		if validAgent(agent) {
 			t.Fatalf("invalid registration accepted: %+v", agent)
