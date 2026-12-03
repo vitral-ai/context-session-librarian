@@ -37,18 +37,21 @@ Every request carries `v` (1) and `op`.
 
 ### Admin scope
 
-Three kinds of caller, decided by comms-orchestrator for phase A (PR #255):
+Kinds of caller (phase A, PR #255; the assigner role by Luis's decision):
 
 - **Owner credential**: every admin op. Only the owner creates, changes or
   deletes roles and sets `coordinator_assignable`.
 - **Delegated credential** (comms-orchestrator's delegated route, not its
-  ordinary agent credential): `admin.assign.add` and `admin.assign.remove` for
-  existing roles and any identity except comms-orchestrator itself, plus
-  `admin.assign.list`, `admin.role.list` and `admin.reindex`. No write bypass:
-  it cannot put, rotate or tag secrets, or change roles. It sends on
-  `csl.<tenant>.ctl.secrets.delegated.<delegate>` with replies on
+  ordinary agent credential): `admin.role.list` and `admin.reindex`. No write
+  bypass: it cannot put, rotate or tag secrets, change roles or assignments. It
+  sends on `csl.<tenant>.ctl.secrets.delegated.<delegate>` with replies on
   `_INBOX.csl.<tenant>.delegated.<delegate>.*`; the body format is the same as
   on `ctl.secrets`.
+- **Role `secrets-role-assigner`** (Luis's decision; held by comms-orchestrator),
+  checked on the ordinary agent credential: `admin.assign.add` and
+  `admin.assign.remove` for existing roles and any identity except the caller,
+  plus `admin.assign.list`. It never defines roles. `csl secrets assign`,
+  `unassign` and `assignments` send these on the caller's own `ctl.secrets`.
 - **Ordinary agent credentials**, comms-orchestrator's included: no admin power
   except what a role grants:
 
@@ -57,8 +60,8 @@ Three kinds of caller, decided by comms-orchestrator for phase A (PR #255):
 | `admin.put.key`, `admin.put`, `admin.rotate` | it holds `admin` mode on every collection of the secret (from its tags, new and existing) |
 | `admin.tag` | it holds `admin` mode on every collection of the secret; changing `collections` is owner only |
 | `admin.role.*` | never |
-| `admin.assign.add`, `admin.assign.remove` | the role is `coordinator_assignable`, the identity lists the caller as a coordinator, and the identity is not the caller |
-| `admin.assign.list` | the caller is a coordinator of the one identity asked for, or asks for itself |
+| `admin.assign.add`, `admin.assign.remove` | the identity is not the caller, and either it holds `secrets-role-assigner` or the role is `coordinator_assignable` and the identity lists the caller as a coordinator |
+| `admin.assign.list` | it holds `secrets-role-assigner`, or the caller is a coordinator of the one identity asked for, or asks for itself |
 
 - Nobody but the owner assigns a role to itself.
 - Anything else is refused with `wrong_mode`.

@@ -871,14 +871,15 @@ def add_commands(sub):
     delete.add_argument('role')
     role_actions.add_parser('list')
 
-    parser = command('assign', cmd_assign, 'Admin: assign a role to an identity.', owner=True, delegate=True)
+    # Assignments use the caller's own credential (role secrets-role-assigner) or the owner's; no delegated route.
+    parser = command('assign', cmd_assign, 'Admin: assign an existing role to another identity.', owner=True)
     parser.add_argument('identity')
     parser.add_argument('role')
     parser.add_argument('--until', help='Optional RFC 3339 expiry; standing by default.')
-    parser = command('unassign', cmd_unassign, 'Admin: remove a role assignment.', owner=True, delegate=True)
+    parser = command('unassign', cmd_unassign, 'Admin: remove a role assignment.', owner=True)
     parser.add_argument('identity')
     parser.add_argument('role')
-    parser = command('assignments', cmd_assignments, 'Admin: list assignments.', owner=True, delegate=True)
+    parser = command('assignments', cmd_assignments, 'Admin: list assignments.', owner=True)
     parser.add_argument('--identity')
     from csl_codex_approver import add_commands as add_approver
     add_approver(actions)

@@ -381,28 +381,34 @@ class RefusalAndHygieneTests(unittest.TestCase):
         status, _ = run(parse('role', '--owner-creds', '/o', '--nats-config', '/c', 'list'), session, stdout=out)
         self.assertEqual(session.sent, [{'op': 'admin.role.list'}])
 
-    def test_delegate_flag_only_on_assignments(self):
-        args = parse('assign', 'cx-uxv-runner', 'uxv-runner-dev', '--delegate-creds', '/d', '--nats-config', '/c')
+    def test_delegate_flag_not_on_assignments(self):
+        args = parse('reindex', '--delegate-creds', '/d', '--nats-config', '/c')
         self.assertEqual(str(args.delegate_creds), '/d')
-        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
-            parse('put', 'n1', '--delegate-creds', '/d')
-        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
-            parse('assign', 'a1', 'r1', '--delegate-creds', '/d', '--owner-creds', '/o')
+        for argv in (('put', 'n1', '--delegate-creds', '/d'),
+                     ('assign', 'a1', 'r1', '--delegate-creds', '/d'),
+                     ('unassign', 'a1', 'r1', '--delegate-creds', '/d'),
+                     ('assignments', '--delegate-creds', '/d')):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                parse(*argv)
 
-    def test_delegate_route_used_for_assign(self):
+    def test_assign_uses_the_callers_own_credential(self):
         calls = []
 
-        async def fake(path, credentials, bodies):
-            calls.append((str(path), str(credentials), bodies))
+        def fake_call(path, agent, operation):
+            calls.append((str(path), agent))
             return [{'ok': True}]
 
-        args = parse('assign', 'cx-uxv-runner', 'uxv-runner-dev', '--delegate-creds', '/d', '--nats-config', '/c')
+        args = parse('assign', 'cx-uxv-runner', 'uxv-runner-dev', '--from', 'comms-orchestrator',
+                     '--nats-config', '/c')
         out = io.StringIO()
-        with mock.patch.object(kit, 'delegate_requests', fake), contextlib.redirect_stdout(out), self_exit() as box:
+        with mock.patch.object(kit, 'resolve_route', lambda a: ('/c', 'comms-orchestrator')), \
+                mock.patch.object(kit, 'runtime_entries', lambda path: {}), \
+                mock.patch('csl_nats_tools.call', fake_call), \
+                mock.patch.object(kit, 'delegate_requests', side_effect=AssertionError('delegated route')), \
+                contextlib.redirect_stdout(out), self_exit() as box:
             kit.execute(args)
         self.assertEqual(box['status'], 0)
-        self.assertEqual(calls, [('/c', '/d', [{'op': 'admin.assign.add', 'identity': 'cx-uxv-runner',
-                                                 'role': 'uxv-runner-dev'}])])
+        self.assertEqual(calls, [('/c', 'comms-orchestrator')])
 
     def test_delegated_subject_exact(self):
         self.assertEqual(kit.delegated_subject('vi'), 'csl.vi.ctl.secrets.delegated.comms-orchestrator')
