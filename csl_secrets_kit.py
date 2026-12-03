@@ -577,7 +577,10 @@ def split_command(argv):
     if '--' not in argv:
         return argv, None
     cut = argv.index('--')
-    if 'secrets' not in argv[:cut]:
+    index = 0
+    while index < cut and argv[index].startswith('-'):
+        index += 2 if argv[index] == '--db' else 1  # the only global option that takes a value
+    if index >= cut or argv[index] != 'secrets':
         return argv, None
     return argv[:cut], argv[cut + 1:]
 

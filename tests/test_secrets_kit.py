@@ -228,6 +228,9 @@ class TerminalRefusalTests(unittest.TestCase):
             args = parse(*argv)
             self.assertEqual((args.secret, args.env, args.command), ('s', 'T', ['prog', '-c', 'x']))
         self.assertEqual(kit.split_command(['agents', 'send', '--', 'x']), (['agents', 'send', '--', 'x'], None))
+        self.assertEqual(kit.split_command(['agents', 'send', '--text', 'secrets', '--', 'x'])[1], None)
+        self.assertEqual(kit.split_command(['--db', '/d.db', 'secrets', 'use', 's', '--', 'x']),
+                         (['--db', '/d.db', 'secrets', 'use', 's'], ['x']))
 
     def test_code_may_print(self):
         out = io.StringIO()
