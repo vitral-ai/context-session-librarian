@@ -57,6 +57,18 @@ func TestServiceUserProfilesAreFixed(t *testing.T) {
 		!slices.Equal(claims.Sub.Allow, []string{"_INBOX.csl.vi.delegated.comms-orchestrator.>"}) {
 		t.Fatalf("owner-delegate permissions wrong: %v %v", claims.Pub.Allow, claims.Sub.Allow)
 	}
+	authAccount, _ := nkeys.CreateAccount()
+	authPublic, _ := authAccount.PublicKey()
+	token, _, err = IssueServiceUser(authAccount, authPublic, ProfileAuthCallout, "vi", "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims, _ = jwt.DecodeUserClaims(token)
+	if claims.Name != "csl-control-callout" || claims.Issuer != authPublic || len(claims.Pub.Allow) != 0 ||
+		!slices.Equal(claims.Sub.Allow, []string{"$SYS.REQ.USER.AUTH"}) || claims.Resp == nil || claims.Resp.MaxMsgs != 1 ||
+		len(claims.Pub.Deny)+len(claims.Sub.Deny) != 0 {
+		t.Fatalf("auth-callout user is not limited to answering authorization requests: %+v", claims.Permissions)
+	}
 }
 
 func TestServiceUserBrokerBoundary(t *testing.T) {
