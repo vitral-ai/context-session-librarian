@@ -6,7 +6,9 @@ import json
 import os
 from pathlib import Path
 import stat
+import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -16,10 +18,6 @@ try:
     import nkeys  # noqa: F401
 except ImportError:
     nkeys = None
-try:
-    import nats  # noqa: F401
-except ImportError:
-    nats = None
 
 
 def fake_jwt(public, name='person-x', **extra):
@@ -148,12 +146,15 @@ class PersonTests(unittest.TestCase):
         async def close(connection):
             return None
         settings = {'tenant': 'vi', 'servers': ['tls://x:4222'], 'agents': {}}
-        with mock.patch('csl_nats.Client', Client), mock.patch('csl_nats.close_best_effort', close), \
+        # renew imports only nats.errors.Error; a stand-in lets these refusal tests run without nats-py.
+        errors = types.ModuleType('nats.errors')
+        errors.Error = type('Error', (Exception,), {})
+        stub = {} if 'nats.errors' in sys.modules else {'nats': types.ModuleType('nats'), 'nats.errors': errors}
+        with mock.patch.dict(sys.modules, stub), mock.patch('csl_nats.Client', Client), mock.patch('csl_nats.close_best_effort', close), \
                 mock.patch('csl_nats.config', lambda *a, **k: settings):
             result = run(['secrets', 'person', 'renew', 'person-x', '--creds', str(self.creds), '--nats-config', '/c'])
         return result, sent
 
-    @unittest.skipIf(nats is None, 'nats-py not installed')
     def test_renew_replaces_key(self):
         old = self.installed()
         (status, out, err), sent = self.renew(lambda public: {'jwt': fake_jwt(public), 'expires_at': '2027-01-01'})
@@ -164,7 +165,6 @@ class PersonTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(self.creds.stat().st_mode), 0o600)
         self.assertEqual(json.loads(out)['state'], 'renewed')
 
-    @unittest.skipIf(nats is None, 'nats-py not installed')
     def test_renew_refuses_seed_or_wrong_key_and_keeps_creds(self):
         old = self.installed()
         before = self.creds.read_text()
