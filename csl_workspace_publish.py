@@ -1,4 +1,5 @@
 """Bounded publish steps with a durable exact-request commit boundary."""
+from csl_workspace_commitment import publish_action
 from csl_sync_state import SyncError, private_json, read_private_json
 from csl_workspace_receipt import host_response, lookup, validate
 from csl_workspace_upload import upload_batch, workspace_path, writer_headers
@@ -15,6 +16,9 @@ def advance(registry, spool, binding, journal, *, readback=False):
             (('request_id', 'request_id'), ('host_sha256', 'digest'),
              ('manifest_id', 'manifest_id'), ('parent', 'parent'))) or
             binding['pin'] is not (spool.publish.get('pin') == 'move')):
+        raise SyncError('workspace_request_conflict')
+    action = publish_action(spool.publish)
+    if binding.get('action', 'commit') != action:
         raise SyncError('workspace_request_conflict')
     previous = read_private_json(journal)
     if previous is not None:
@@ -39,7 +43,8 @@ def advance(registry, spool, binding, journal, *, readback=False):
     if previous['phase'] == 'uploading':
         if readback:
             raise SyncError('workspace_pending', retryable=True)
-        cursor = upload_batch(registry, address, spool, previous['cursor'], headers)
+        cursor = (len(spool.publish['objects']) if action == 'pin' else
+                  upload_batch(registry, address, spool, previous['cursor'], headers))
         previous['cursor'] = cursor
         if cursor != len(spool.publish['objects']):
             private_json(journal, previous, durable=True)
@@ -55,8 +60,13 @@ def advance(registry, spool, binding, journal, *, readback=False):
                         'X-Vitral-Workspace-Parent': binding['parent']})
         if binding['pin']:
             headers['X-Vitral-Workspace-Pin'] = 'move'
-        receipt = validate(registry.call('POST', workspace_path(address) + '/manifests',
-            binary=spool.manifest, headers=headers, key=binding['request_id']), binding)
+        if action == 'pin':
+            result = registry.call('POST', workspace_path(address) + '/pin',
+                body={'manifest_id': binding['manifest_id']}, headers=headers, key=binding['request_id'])
+        else:
+            result = registry.call('POST', workspace_path(address) + '/manifests',
+                binary=spool.manifest, headers=headers, key=binding['request_id'])
+        receipt = validate(result, binding)
     previous.update(phase='complete', receipt=receipt)
     private_json(journal, previous, durable=True)
     return host_response(receipt, binding)

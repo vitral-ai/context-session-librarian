@@ -74,6 +74,10 @@ def validate(request, answer):
         fields = set(expected) | {'result', 'manifest_id'}
         if not fetch:
             fields |= {'generation', 'committed_at'}
+            if 'pin' in answer:
+                if answer['pin'] is not True:
+                    raise ValueError()
+                fields.add('pin')
         result = ('retained' if request.get('action') == 'retained' else 'fetched') if fetch else 'committed'
         if (set(answer) != fields or answer['result'] != result):
             raise ValueError()

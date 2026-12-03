@@ -415,6 +415,11 @@ prefixed by its uint32 big-endian byte length: `vitral-workspace-operation/1`,
 `commit`, account ID, Registry session ID, device ID, canonical decimal generation,
 request UUID, parent, `move` or `none`, and exact manifest-byte SHA-256. Registry
 recomputes this commitment; Host receipts retain the original spool digest.
+A move request with parent equal to its manifest and an empty `spooled` list
+uses `POST /pin` and the `pin` operation commitment instead of a same-head
+manifest commit. It uploads no objects and does not settle previous move pins.
+Its durable `pinned` receipt is returned to the Host as `result: committed` with
+`pin: true`; exact lost-ACK readback preserves that same operation.
 Registry JSON replies may include ambient `server_time`; CSL discards only that
 documented field before validating closed object and durable receipt payloads.
 Generation zero omits the writer header: Registry must check

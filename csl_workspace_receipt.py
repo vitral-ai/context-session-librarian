@@ -32,7 +32,7 @@ def validate(receipt, binding):
                 re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}', receipt['session_id']) is None or
                 type(receipt['pin']) is not bool or
                 type(receipt['generation']) is not int or receipt['generation'] < 0 or
-                receipt['result'] != 'committed' or
+                receipt['result'] != ('pinned' if binding.get('action') == 'pin' else 'committed') or
                 not valid_time(receipt['committed_at'])):
             raise ValueError()
         return receipt
@@ -55,6 +55,10 @@ def lookup(registry, binding):
 
 def host_response(receipt, binding):
     receipt = validate(receipt, binding)
-    return {'request_id': receipt['request_id'], 'digest': binding['host_sha256'],
+    answer = {'request_id': receipt['request_id'], 'digest': binding['host_sha256'],
             'result': 'committed', 'manifest_id': receipt['manifest_id'],
             'generation': receipt['generation'], 'committed_at': receipt['committed_at']}
+
+    if binding.get('action') == 'pin':
+        answer['pin'] = True
+    return answer
