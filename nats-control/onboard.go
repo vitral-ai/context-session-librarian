@@ -157,22 +157,31 @@ const provisionRetryDelay = 500 * time.Millisecond
 const unreachableRetryWindow = 5 * time.Second
 
 func (s *Service) provisionRetry(ctx context.Context, machine string, request provisionRequest) (bool, string) {
+	ok, step, _ := s.provisionAttempts(ctx, machine, request)
+	return ok, step
+}
+
+// provisionAttempts also reports whether any attempt may have reached the
+// machine, so a rollback knows whether a mapping can exist there.
+func (s *Service) provisionAttempts(ctx context.Context, machine string, request provisionRequest) (bool, string, bool) {
 	unreachableSince := time.Time{}
+	reached := false
 	for {
 		ok, step := s.provisionStep(ctx, machine, request)
+		reached = reached || step != "machine_unreachable"
 		if ok || !transientProvisionSteps[step] {
-			return ok, step
+			return ok, step, reached
 		}
 		if step != "machine_unreachable" {
 			unreachableSince = time.Time{}
 		} else if unreachableSince.IsZero() {
 			unreachableSince = time.Now()
 		} else if time.Since(unreachableSince) > unreachableRetryWindow {
-			return false, step
+			return false, step, reached
 		}
 		select {
 		case <-ctx.Done():
-			return false, step
+			return false, step, reached
 		case <-time.After(provisionRetryDelay):
 		}
 	}
@@ -257,12 +266,12 @@ func (s *Service) enrollmentAs(ctx context.Context, body []byte, actor string) (
 		}
 		return result, nil
 	}
-	installed = true
-	if ok, detail := s.provisionRetry(work, request.Machine, provisionRequest{
+	ok, detail, reached := s.provisionAttempts(work, request.Machine, provisionRequest{
 		Action: "onboard", Name: request.Name, CLI: request.CLI, Thread: request.Thread, JWT: cred.JWT, Seed: cred.Seed,
-	}); !ok {
-		// A machine that never answered has nothing to remove.
-		installed = detail != "machine_unreachable"
+	})
+	// A machine that no attempt reached has nothing to remove.
+	installed = reached
+	if !ok {
 		return fail("install_mapping", detail)
 	}
 	// Each issuance has its own witness. An ACK from an older installation
