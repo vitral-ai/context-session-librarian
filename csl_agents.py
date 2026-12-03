@@ -443,9 +443,13 @@ def _execute(args):
         return pairs_command(args)
     if args.hub_action == 'pairs' and (args.owner_creds or args.delegate_creds):
         raise BridgeError('Listing pairs uses your own enrollment; drop --owner-creds/--delegate-creds')
-    if args.hub_action == 'coordinator':
-        from csl_agents_ops import coordinator_command
-        return coordinator_command(args)
+    if args.hub_action in ('coordinator', 'role', 'doctor', 'open'):
+        import csl_agents_ops
+        return getattr(csl_agents_ops, args.hub_action + '_command')(args)
+    if args.hub_action in ('status', 'list') and (args.owner_creds or args.delegate_creds or args.team
+                                                  or args.machine):
+        from csl_agents_ops import status_command
+        return status_command(args)
     if args.hub_action in ('onboard', 'offboard', 'rebind'):
         from csl_nats_enrollment import execute
         return execute(args)
@@ -689,6 +693,8 @@ def add_commands(subparsers, _):
         add_options(control)
         if action == 'status':
             control.add_argument('--owner', help='Filter current Hub agents by coordinator.')
+            from csl_agents_ops import add_status_options
+            add_status_options(control)
         if action in ('close', 'complete'):
             control.add_argument('--with', dest='partner', required=action == 'close')
         if action == 'complete':
