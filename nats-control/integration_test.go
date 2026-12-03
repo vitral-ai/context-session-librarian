@@ -2328,6 +2328,10 @@ func TestOperatorMode(t *testing.T) {
 		check(map[string]any{"action": "create-tenant", "tenant": "forbidden"}, "forbidden")
 		check(map[string]any{"action": "revoke", "name": "delegated-worker-a"}, "forbidden")
 		check(map[string]any{"action": "pairs", "pair_action": "list"}, "forbidden")
+		// Read-only fleet status, as the owner sees it.
+		if raw := check(map[string]any{"action": "status"}, ""); !strings.Contains(string(raw), "delegated-worker-a") {
+			t.Fatalf("delegated status does not list the fleet: %s", raw)
+		}
 		t.Run("RoleInPlace", func(t *testing.T) {
 			const lead, member = "role-change-lead", "role-change-member"
 			leadConn := register(lead, "worker")
