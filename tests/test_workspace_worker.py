@@ -46,11 +46,17 @@ class WorkspaceWorkerTests(unittest.TestCase):
             try:
                 child.stdin.write(json.dumps(request()).encode()); child.stdin.close(); child.stdin = None
                 deadline = time.monotonic()+15
-                # Publication can be visible while the client still holds
-                # queue.lock. Match the watch loop's next bounded pass.
-                while not broker.serve(self.state, fd):
-                    if child.poll() is not None or time.monotonic() > deadline:
-                        self.fail('workspace CLI did not dispatch')
+                # Do not contend with the client's initial queue publication.
+                # Once visible, publication can still hold queue.lock briefly;
+                # match the watch loop's next bounded pass in that case.
+                queued = self.state.root/'writer-mutation'/'request.json'
+                while not (queued.exists() and broker.serve(self.state, fd)):
+                    if child.poll() is not None:
+                        stdout, stderr = child.communicate(timeout=5)
+                        self.fail('workspace CLI did not dispatch: '
+                                  f'exit={child.returncode}, stdout={stdout!r}, stderr={stderr!r}')
+                    if time.monotonic() > deadline:
+                        self.fail('workspace CLI did not dispatch before deadline')
                     time.sleep(.01)
                 stdout, stderr = child.communicate(timeout=15)
                 self.assertEqual(child.returncode, 1, stderr)
