@@ -570,9 +570,18 @@ class Machine:
         return failed
 
     def apply(self, body):
+        import fcntl
+
         self.step = 'validate'
         try:
-            return self.apply_request(decode(body))
+            # The connector and an offline install_issued may both write the
+            # adapter config and sender routes; serialize them across processes.
+            lock = os.open(str(self.receivers.path) + '.lock', os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                return self.apply_request(decode(body))
+            finally:
+                os.close(lock)
         except APPLY_ERRORS:
             return {'state': 'failed', 'step': self.step}
 

@@ -570,6 +570,12 @@ class MachineTests(unittest.TestCase):
         self.assertTrue(all(any('laptop-worker' in handler['command'] for group in hooks[event] for handler in group['hooks'])
                             for event in ('SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop')))
         self.assertEqual(read_private(self.routes)['senders']['laptop-worker'], str(self.config))
+        import fcntl
+        lock = os.open(str(self.config) + '.lock', os.O_RDWR)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(lock)
         self.assertEqual(install_issued(self.metadata, self.config, 'laptop-codex', 'codex', session, 'j', 's'),
                          {'state': 'failed', 'step': 'unsupported_cli'})
         with patch('csl_bridge_claude_notify.endpoint', return_value=None):
