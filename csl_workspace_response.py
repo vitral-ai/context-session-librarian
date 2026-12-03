@@ -5,6 +5,7 @@ _TERMINAL = {
     'writer_fenced': 'writer_fenced',
     'workspace_head_moved': 'workspace_head_moved',
     'workspace_objects_missing': 'workspace_objects_missing',
+    'workspace_pin_limit': 'workspace_pin_limit',
     'limit_exceeded': 'limit',
     'quota_exceeded': 'limit',
     'standalone_host_binding_required': 'not_paired',

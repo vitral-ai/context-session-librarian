@@ -65,7 +65,7 @@ class WorkspaceHTTP(HTTP):
     error_codes = ERROR_CODES | {
         'workspace_head_moved', 'workspace_objects_missing', 'workspace_request_conflict',
         'workspace_request_unknown', 'workspace_none', 'digest_mismatch',
-        'workspace_request_digest_mismatch', 'device_removed',
+        'workspace_request_digest_mismatch', 'device_removed', 'workspace_pin_limit',
     }
 
     def error_metadata(self, failure, detail):

@@ -244,6 +244,24 @@ class WorkspaceWorkerTests(unittest.TestCase):
             self.assertFalse(receipt['retryable'])
             self.assertEqual(receipt['request_id'], req['request_id'])
 
+    def test_http_unsettled_pin_limit_is_terminal_request_bound_refusal(self):
+        import io
+        import urllib.error
+        from csl_workspace_worker import WorkspaceHTTP
+        from csl_workspace_response import failure, validate
+        http = WorkspaceHTTP(attempts=3)
+        http.opener = Mock()
+        http.opener.open.side_effect = urllib.error.HTTPError(
+            'https://fixture.invalid', 409, 'conflict', {},
+            io.BytesIO(b'{"error":{"code":"workspace_pin_limit"},"server_time":"fixture"}'))
+        with self.assertRaises(SyncError) as raised:
+            http.request('https://fixture.invalid', method='POST', retry=True)
+        req = request()
+        receipt = validate(req, failure(req, raised.exception))
+        self.assertEqual(receipt, dict(request_id=req['request_id'],
+            digest=req['request_sha256'], error='workspace_pin_limit', retryable=False))
+        self.assertEqual(http.opener.open.call_count, 1)
+
     def test_http_stale_parent_survives_worker_receipt_codec(self):
         import io
         import urllib.error
