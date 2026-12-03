@@ -78,7 +78,7 @@ class PlanSecrets:
     def __init__(self, nats_config, name):
         import types
 
-        self.args = types.SimpleNamespace(nats_config=nats_config, source=name, owner_creds=None, delegate_creds=None)
+        self.args = types.SimpleNamespace(nats_config=nats_config, source=name, owner_creds=None)
 
     def rows(self):
         import csl_secrets_kit as kit

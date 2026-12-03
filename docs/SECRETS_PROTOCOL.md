@@ -23,10 +23,10 @@ Every request carries `v` (1) and `op`.
 | `get` | `secret`, `pub` | `use`, type `stored` |
 | `code` | `secret`, `pub` | `code` (or `use`), type `totp` / `received` / `person` |
 | `login.codex` | `code` (`^[A-Z0-9]{4}-[A-Z0-9]{5}$`), `request_id` | `use` on collection `codex-login` |
-| `admin.role.put` | `role`, `grants: [{collection, mode}]`, `coordinator_assignable` | owner |
+| `admin.role.put` | `role`, `grants: [{collection, mode}]`, `coordinator_assignable`, `assigns_roles?` | owner |
 | `admin.role.delete` | `role` | owner |
-| `admin.role.list` | none | owner, delegate |
-| `admin.reindex` | none | owner, delegate |
+| `admin.role.list` | none | owner, role assigner |
+| `admin.reindex` | none | owner, role assigner |
 | `admin.assign.add` | `identity`, `role`, `until?` (RFC 3339) | see Admin scope |
 | `admin.assign.remove` | `identity`, `role` | see Admin scope |
 | `admin.assign.list` | `identity?` | see Admin scope |
@@ -37,18 +37,19 @@ Every request carries `v` (1) and `op`.
 
 ### Admin scope
 
-Three kinds of caller, decided by comms-orchestrator for phase A (PR #255):
+Kinds of caller (phase A, PR #255; role assigners replace the delegated route, sec-service PR #312):
 
 - **Owner credential**: every admin op. Only the owner creates, changes or
-  deletes roles and sets `coordinator_assignable`.
-- **Delegated credential** (comms-orchestrator's delegated route, not its
-  ordinary agent credential): `admin.assign.add` and `admin.assign.remove` for
-  existing roles and any identity except comms-orchestrator itself, plus
-  `admin.assign.list`, `admin.role.list` and `admin.reindex`. No write bypass:
-  it cannot put, rotate or tag secrets, or change roles. It sends on
-  `csl.<tenant>.ctl.secrets.delegated.<delegate>` with replies on
-  `_INBOX.csl.<tenant>.delegated.<delegate>.*`; the body format is the same as
-  on `ctl.secrets`.
+  deletes roles and sets `coordinator_assignable` and `assigns_roles`.
+- **Role assigner**: an ordinary agent credential holding a role put with
+  `"assigns_roles": true` (owner only, never coordinator-assignable, may have no
+  grants; comms-orchestrator holds `secrets-role-assigner`). On its own
+  `ctl.secrets` it may list roles and every assignment, reindex, and assign or
+  remove any existing role for other identities, except roles with
+  `assigns_roles`, which only the owner assigns or removes (otherwise two
+  holders could hand each other any role). It never defines roles, writes
+  secrets or assigns to itself. Runtime and machine kinds, forks and the person
+  identity get no power from it. There is no delegated route any more.
 - **Ordinary agent credentials**, comms-orchestrator's included: no admin power
   except what a role grants:
 
@@ -56,9 +57,9 @@ Three kinds of caller, decided by comms-orchestrator for phase A (PR #255):
 |---|---|
 | `admin.put.key`, `admin.put`, `admin.rotate` | it holds `admin` mode on every collection of the secret (from its tags, new and existing) |
 | `admin.tag` | it holds `admin` mode on every collection of the secret; changing `collections` is owner only |
-| `admin.role.*` | never |
-| `admin.assign.add`, `admin.assign.remove` | the role is `coordinator_assignable`, the identity lists the caller as a coordinator, and the identity is not the caller |
-| `admin.assign.list` | the caller is a coordinator of the one identity asked for, or asks for itself |
+| `admin.role.put`, `admin.role.delete` | never; `admin.role.list` and `admin.reindex` only for a role assigner |
+| `admin.assign.add`, `admin.assign.remove` | the identity is not the caller, and either it is a role assigner and the role has no `assigns_roles`, or the role is `coordinator_assignable` and the identity lists the caller as a coordinator |
+| `admin.assign.list` | it is a role assigner, or the caller is a coordinator of the one identity asked for, or asks for itself |
 
 - Nobody but the owner assigns a role to itself.
 - Anything else is refused with `wrong_mode`.
