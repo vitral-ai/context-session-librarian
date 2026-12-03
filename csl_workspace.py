@@ -37,7 +37,7 @@ def check_spool(request, spool):
 def validate_fetch(request):
     try:
         if (set(request) != PUSH_FIELDS | {'manifest_id', 'source_generation'} or
-                request['action'] not in ('fetch', 'readback') or
+                request['action'] not in ('fetch', 'readback', 'retained') or
                 not sha(request['manifest_id']) or
                 type(request['source_generation']) is not int or
                 not 0 <= request['source_generation'] <= 2**63 - 1):

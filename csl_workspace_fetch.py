@@ -191,3 +191,18 @@ def advance(registry, destination, binding, journal, load_manifest, *, readback=
 def fetch_receipt(binding):
     return dict(request_id=binding['request_id'], request_sha256=binding['request_sha256'],
                 manifest_id=binding['manifest_id'], result='fetched')
+
+
+def retained(binding, load_manifest):
+    """Check current retention without destination or historical journal access."""
+    try:
+        raw, generation = load_manifest()
+    except SyncError as error:
+        if error.status == 404 and error.code == 'not_found':
+            raise SyncError('manifest_mismatch') from None
+        raise
+    if type(generation) is not int or generation != binding['source_generation']:
+        raise SyncError('manifest_mismatch')
+    manifest_objects(raw, binding['manifest_id'])
+    return dict(request_id=binding['request_id'], request_sha256=binding['request_sha256'],
+                manifest_id=binding['manifest_id'], result='retained')

@@ -36,6 +36,7 @@ def coverage():
                 "status": "experimental", "providers": ["codex", "claude"],
                 "commands": ["workspace-push", "workspace-fetch"],
                 "verified_watcher_required": True, "credential_output": False,
+                "retained_manifest_probe": True,
                 "object_bytes": 8388608, "manifest_bytes": 8388608,
                 "objects_per_request": 200000, "spool_bytes": 21474836480},
             "connect_enrollment_recovery": {

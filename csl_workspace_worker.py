@@ -83,7 +83,7 @@ def execute(state, request):
     from csl_sync_writer import Writer, native_lock
     from csl_workspace import check_spool
     from csl_workspace_publish import advance as push
-    from csl_workspace_fetch import Destination, advance as fetch
+    from csl_workspace_fetch import Destination, advance as fetch, retained
 
     settings = state.get('settings', {})
     if not settings.get('enabled'):
@@ -104,6 +104,8 @@ def execute(state, request):
                        ('provider', 'native_id', 'request_id', 'request_sha256',
                         'manifest_id', 'source_generation')}
             binding.update(account_id=account, endpoint=registry.endpoint)
+            if request['action'] == 'retained':
+                return retained(binding, lambda: manifest_loader(registry, binding))
             return fetch(registry, Destination(host_home, request['native_id'], request['request_id']),
                          binding, journal, lambda: manifest_loader(registry, binding),
                          readback=request['action'] == 'readback')
