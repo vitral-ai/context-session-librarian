@@ -1653,6 +1653,11 @@ def send_command(args):
             text = data.decode('utf-8')
         except UnicodeError:
             raise BridgeError('NATS message body must be UTF-8') from None
+    note = getattr(args, 'note', None)
+    if note is not None:
+        if not note.strip():
+            raise BridgeError('--note requires nonempty text')
+        text = f'Note: {note}\n\n{text}'
     body_text(text)
     if contains_findings(text):
         raise BridgeError('Possible secrets detected; select redacted text before sending')
@@ -1676,7 +1681,8 @@ def send_command(args):
                 'created_at': datetime.now(timezone.utc).isoformat(), 'body': text,
                 'client_version': build_version(), 'attachments': [], 'items': []}
     if reason:
-        envelope['reason'] = reason
+        from csl_agents import URGENT_REASONS
+        envelope['reason'] = URGENT_REASONS.get(reason, reason)
     # Legacy urgency "now" is the wire spelling of explicit dialog. Keep it
     # byte-compatible with saved sends. Unflagged replies inherit on control.
     if task:
