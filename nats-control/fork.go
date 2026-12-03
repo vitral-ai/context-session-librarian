@@ -66,7 +66,8 @@ func (s *Service) forkAgent(ctx context.Context, body []byte, actor string) (enr
 		coordinator = source.Coordinators[0]
 	}
 	enrollment := enrollmentRequest{Action: "onboard", Name: request.Name, CLI: source.CLI, Machine: source.Machine,
-		Thread: "00000000-0000-4000-8000-000000000000", Coordinator: coordinator, Pairs: request.Pairs}
+		Thread: "00000000-0000-4000-8000-000000000000", Coordinator: coordinator, Pairs: request.Pairs,
+		forkedFrom: request.Source}
 	s.mu.Lock()
 	err = s.validateEnrollment(ctx, enrollment)
 	s.mu.Unlock()

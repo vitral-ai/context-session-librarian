@@ -13,40 +13,43 @@ import (
 type adminRequest struct {
 	Delegations *hierarchyPolicy `json:"delegations,omitempty"`
 
-	Coordinators  *[]string      `json:"coordinators,omitempty"`
-	PairAction    string         `json:"pair_action,omitempty"`
-	A             string         `json:"a,omitempty"`
-	B             string         `json:"b,omitempty"`
-	Pending       bool           `json:"pending,omitempty"`
-	History       *hubHistoryRow `json:"history,omitempty"`
-	ID            string         `json:"id,omitempty"`
-	FromMachine   string         `json:"from_machine,omitempty"`
-	Thread        string         `json:"thread,omitempty"`
-	Transcript    string         `json:"transcript,omitempty"`
-	Mode          string         `json:"mode,omitempty"`
-	Until         time.Time      `json:"until,omitzero"`
-	Force         bool           `json:"force,omitempty"`
-	Offset        int64          `json:"offset,omitempty"`
-	Allowed       []string       `json:"allowed,omitempty"`
-	From          string         `json:"from,omitempty"`
-	To            string         `json:"to,omitempty"`
-	Action        string         `json:"action"`
-	Tenant        string         `json:"tenant,omitempty"`
-	After         string         `json:"after,omitempty"`
-	NoticesTo     string         `json:"notices_to,omitempty"`
-	Name          string         `json:"name,omitempty"`
-	Machine       string         `json:"machine,omitempty"`
-	CLI           string         `json:"cli,omitempty"`
-	Role          string         `json:"role,omitempty"`
-	Delivery      string         `json:"delivery,omitempty"`
-	Minimum       string         `json:"minimum,omitempty"`
-	Recommended   string         `json:"recommended,omitempty"`
-	Retention     int            `json:"retention,omitempty"`
-	UrgentCap     int            `json:"urgent_cap,omitempty"`
-	StorageBytes  int64          `json:"storage_bytes,omitempty"`
-	FileBytes     int64          `json:"file_bytes,omitempty"`
-	RatePerMinute int            `json:"rate_per_minute,omitempty"`
-	Confirm       string         `json:"confirm,omitempty"`
+	Coordinators *[]string      `json:"coordinators,omitempty"`
+	PairAction   string         `json:"pair_action,omitempty"`
+	A            string         `json:"a,omitempty"`
+	B            string         `json:"b,omitempty"`
+	Pending      bool           `json:"pending,omitempty"`
+	History      *hubHistoryRow `json:"history,omitempty"`
+	ID           string         `json:"id,omitempty"`
+	FromMachine  string         `json:"from_machine,omitempty"`
+	Thread       string         `json:"thread,omitempty"`
+	Transcript   string         `json:"transcript,omitempty"`
+	Mode         string         `json:"mode,omitempty"`
+	Until        time.Time      `json:"until,omitzero"`
+	Force        bool           `json:"force,omitempty"`
+	Offset       int64          `json:"offset,omitempty"`
+	Allowed      []string       `json:"allowed,omitempty"`
+	From         string         `json:"from,omitempty"`
+	To           string         `json:"to,omitempty"`
+	Action       string         `json:"action"`
+	Tenant       string         `json:"tenant,omitempty"`
+	After        string         `json:"after,omitempty"`
+	NoticesTo    string         `json:"notices_to,omitempty"`
+	Name         string         `json:"name,omitempty"`
+	Machine      string         `json:"machine,omitempty"`
+	CLI          string         `json:"cli,omitempty"`
+	Role         string         `json:"role,omitempty"`
+	Kind         string         `json:"kind,omitempty"`
+	// forkedFrom is set only by fork and the delegated issue of a fork, never from the wire.
+	forkedFrom    string
+	Delivery      string `json:"delivery,omitempty"`
+	Minimum       string `json:"minimum,omitempty"`
+	Recommended   string `json:"recommended,omitempty"`
+	Retention     int    `json:"retention,omitempty"`
+	UrgentCap     int    `json:"urgent_cap,omitempty"`
+	StorageBytes  int64  `json:"storage_bytes,omitempty"`
+	FileBytes     int64  `json:"file_bytes,omitempty"`
+	RatePerMinute int    `json:"rate_per_minute,omitempty"`
+	Confirm       string `json:"confirm,omitempty"`
 }
 
 func (s *Service) admin(ctx context.Context, body []byte) (response any, err error) {
@@ -180,7 +183,14 @@ func (s *Service) register(ctx context.Context, request adminRequest) (any, erro
 		return nil, err
 	}
 	agent := Agent{Role: request.Role, CLI: request.CLI, Machine: request.Machine,
-		Delivery: defaultDelivery(request.Role), Status: "idle"}
+		Delivery: defaultDelivery(request.Role), Status: "idle", Kind: storedKind(request.Kind),
+		ForkedFrom: request.forkedFrom}
+	if !agent.conversational() {
+		agent.Delivery = ""
+		if request.Coordinators != nil && len(*request.Coordinators) > 0 {
+			return nil, invalid("runtime and machine identities have no coordinators")
+		}
+	}
 	if !isRegisteredName(request.Name) || !validAgent(agent) {
 		return nil, invalid("invalid agent registration")
 	}
@@ -189,7 +199,8 @@ func (s *Service) register(ctx context.Context, request adminRequest) (any, erro
 	}
 	key := "agent." + request.Name
 	existing, _, err := readState[Agent](ctx, s.state, key)
-	if err == nil && (existing.Role != agent.Role || existing.CLI != agent.CLI || existing.Machine != agent.Machine) {
+	if err == nil && (existing.Role != agent.Role || existing.CLI != agent.CLI || existing.Machine != agent.Machine ||
+		existing.Kind != agent.Kind) {
 		return nil, forbidden("agent already has a different registration")
 	}
 	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
@@ -206,8 +217,10 @@ func (s *Service) register(ctx context.Context, request adminRequest) (any, erro
 		}
 		agent.Coordinators = *request.Coordinators
 	}
-	if _, err := s.stream.CreateOrUpdateConsumer(ctx, s.agentConsumerConfig(request.Name)); err != nil {
-		return nil, err
+	if agent.conversational() {
+		if _, err := s.stream.CreateOrUpdateConsumer(ctx, s.agentConsumerConfig(request.Name)); err != nil {
+			return nil, err
+		}
 	}
 	if errors.Is(err, jetstream.ErrKeyNotFound) {
 		agent.RegisteredAt = s.clock().UTC()

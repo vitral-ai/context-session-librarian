@@ -43,7 +43,7 @@ func TestCredentialBindsIdentityAndPullChannels(t *testing.T) {
 		claims.Expires != now.Add(24*time.Hour).Unix() || result.ExpiresAt.Unix() != claims.Expires {
 		t.Fatal("credential identity or expiry mismatch")
 	}
-	if !slices.Equal(claims.Tags, jwt.TagList{"role:worker", "cli:codex", "machine:threadripper"}) {
+	if !slices.Equal(claims.Tags, jwt.TagList{"role:worker", "cli:codex", "machine:threadripper", "kind:conversation"}) {
 		t.Fatalf("tags: %v", claims.Tags)
 	}
 	wantPub := jwt.StringList{
@@ -58,5 +58,42 @@ func TestCredentialBindsIdentityAndPullChannels(t *testing.T) {
 	}
 	if _, _, err := issueCredentials(signer, accountKey, "vi", "owner", agent, now); err == nil {
 		t.Fatal("owner subject could be issued as a regular agent")
+	}
+}
+
+func TestRuntimeCredentialOnlyMakesControlRequests(t *testing.T) {
+	account, _ := nkeys.CreateAccount()
+	defer account.Wipe()
+	accountKey, _ := account.PublicKey()
+	now := time.Now().UTC().Truncate(time.Second)
+	runtime := Agent{Role: "worker", CLI: "none", Machine: "github", Kind: KindRuntime}
+	result, _, err := issueCredentials(account, accountKey, "vi", "uxv-slot-1", runtime, now, "csl_dev_primary")
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims, err := jwt.DecodeUserClaims(result.JWT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(claims.Tags, jwt.TagList{"role:worker", "cli:none", "machine:github", "kind:runtime"}) {
+		t.Fatalf("tags: %v", claims.Tags)
+	}
+	if !slices.Equal(claims.Pub.Allow, jwt.StringList{"csl.vi.ctl.*.uxv-slot-1"}) ||
+		!slices.Equal(claims.Sub.Allow, jwt.StringList{"_INBOX.csl.vi.uxv-slot-1.>"}) {
+		t.Fatalf("runtime permissions: %+v", claims.Permissions)
+	}
+	for _, agent := range []Agent{
+		{Role: "worker", CLI: "claude", Machine: "github", Kind: KindRuntime},
+		{Role: "orchestrator", CLI: "none", Machine: "laptop", Kind: KindMachine},
+		{Role: "worker", CLI: "none", Machine: "laptop", Kind: KindMachine, Delivery: "immediate"},
+		{Role: "worker", CLI: "none", Machine: "threadripper"},
+		{Role: "worker", CLI: "codex", Machine: "threadripper", Kind: "robot"},
+	} {
+		if validAgent(agent) {
+			t.Fatalf("invalid registration accepted: %+v", agent)
+		}
+	}
+	if !validAgent(Agent{Role: "worker", CLI: "none", Machine: "laptop", Kind: KindMachine}) {
+		t.Fatal("machine identity rejected")
 	}
 }

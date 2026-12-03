@@ -27,6 +27,7 @@ type enrollmentRequest struct {
 	Thread      string   `json:"thread,omitempty"`
 	Coordinator string   `json:"coordinator,omitempty"`
 	Pairs       []string `json:"pairs,omitempty"`
+	forkedFrom  string
 }
 
 type enrollmentResult struct {
@@ -426,6 +427,7 @@ func (s *Service) registerEnrollment(ctx context.Context, request enrollmentRequ
 	coordinators := []string{request.Coordinator}
 	result, err := s.register(ctx, adminRequest{
 		Name: request.Name, CLI: request.CLI, Machine: request.Machine, Role: "worker", Coordinators: &coordinators,
+		forkedFrom: request.forkedFrom,
 	})
 	cred, ok := result.(credentials)
 	if err != nil || !ok {

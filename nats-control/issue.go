@@ -22,6 +22,8 @@ type issueRequest struct {
 	Coordinator string   `json:"coordinator,omitempty"`
 	Pairs       []string `json:"pairs,omitempty"`
 	ID          string   `json:"id,omitempty"`
+	// ForkedFrom marks a laptop fork (forked locally, then issued); it can only restrict.
+	ForkedFrom string `json:"forked_from,omitempty"`
 }
 
 type issueResult struct {
@@ -100,7 +102,7 @@ func (s *Service) issueDelegated(ctx context.Context, actor string, request issu
 		return nil, err
 	}
 	result, err := s.register(ctx, adminRequest{Name: request.Name, CLI: request.CLI, Machine: request.Machine,
-		Role: request.Role, Coordinators: coordinators})
+		Role: request.Role, Coordinators: coordinators, forkedFrom: request.ForkedFrom})
 	if err != nil {
 		return undo(err)
 	}
