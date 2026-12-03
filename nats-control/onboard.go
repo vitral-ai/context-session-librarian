@@ -245,6 +245,18 @@ func (s *Service) enrollmentAs(ctx context.Context, body []byte, actor string) (
 		}
 		return enrollmentResult{State: "offboarded", Step: "complete"}, nil
 	}
+	return s.enrollLocked(ctx, request, actor)
+}
+
+// enrollLocked runs one onboarding with the enrollment lock held: register,
+// install, delivery test, pairs; any failure undoes a new registration.
+func (s *Service) enrollLocked(ctx context.Context, request enrollmentRequest, actor string) (enrollmentResult, error) {
+	failed := func(step string) enrollmentResult { return enrollmentResult{State: "failed", Step: step} }
+	if owner, err := s.sessionOwner(ctx, request.Thread); err != nil {
+		return failed("validate"), nil
+	} else if owner != "" && owner != request.Name {
+		return enrollmentResult{State: "failed", Step: "session_owned", Detail: owner}, nil
+	}
 	work, cancel := context.WithCancel(ctx)
 	if deadline, ok := ctx.Deadline(); ok {
 		work, cancel = context.WithDeadline(ctx, deadline.Add(-rollbackReserve))
@@ -298,6 +310,9 @@ func (s *Service) enrollmentAs(ctx context.Context, body []byte, actor string) (
 	}
 	if step := s.enrollmentPairs(work, request, actor); step != "" {
 		return fail(step, "")
+	}
+	if err := s.bindSession(work, request.Thread, request.Name); err != nil {
+		return fail("session_binding", "")
 	}
 	return enrollmentResult{State: "onboarded", Step: "complete", Hierarchy: "~/agent-notes/AGENTS-HIERARCHY.md"}, nil
 }
@@ -519,4 +534,35 @@ func (s *Service) removeAgentRecord(ctx context.Context, name string) bool {
 		ok = false
 	}
 	return ok
+}
+
+// One native session or thread belongs to at most one active agent.
+func (s *Service) sessionOwner(ctx context.Context, session string) (string, error) {
+	if !messageID.MatchString(session) {
+		return "", nil
+	}
+	owner, _, err := readState[string](ctx, s.state, "session."+session)
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if active, err := s.deliveryAgent(ctx, owner); err != nil || !active {
+		return "", err
+	}
+	if _, _, err := readState[Agent](ctx, s.state, "agent."+owner); errors.Is(err, jetstream.ErrKeyNotFound) {
+		return "", nil
+	} else if err != nil {
+		return "", err
+	}
+	return owner, nil
+}
+
+func (s *Service) bindSession(ctx context.Context, session, name string) error {
+	_, revision, err := readState[string](ctx, s.state, "session."+session)
+	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+		return err
+	}
+	return writeState(ctx, s.state, "session."+session, name, revision)
 }
