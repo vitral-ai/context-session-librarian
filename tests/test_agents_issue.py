@@ -3,6 +3,7 @@ from contextlib import redirect_stdout
 import io
 import json
 import os
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -86,10 +87,24 @@ class IssueTests(unittest.TestCase):
             os.environ.pop('CSL_NATS_MACHINE_CONFIG', None)
             argv = ['agents', 'onboard', 'lap1', '--machine', 'laptop', '--cli', 'claude', '--session', SESSION,
                     '--coordinator', 'lead', '--delegate-creds', '/d', '--nats-config', '/c']
-            with mock.patch('csl_agents_ops.delegate_session') as session, redirect_stdout(io.StringIO()):
+            with mock.patch('csl_agents_ops.delegate_session') as session, redirect_stdout(io.StringIO()), \
+                    mock.patch('csl_nats_machine.install_issued', lambda *a: {}, create=True):
                 with self.assertRaisesRegex(SystemExit, 'CSL_NATS_MACHINE_CONFIG'):
                     main(argv)
             session.assert_not_called()
+
+    def test_missing_installer_refused_before_issue(self):
+        import types
+
+        import csl_nats_drain  # noqa: F401  (parser imports stay cached; only the installer import sees the stub)
+
+        argv = ['agents', 'onboard', 'lap1', '--machine', 'laptop', '--cli', 'claude', '--session', SESSION,
+                '--coordinator', 'lead', '--delegate-creds', '/d', '--nats-config', '/c', '--metadata', self.metadata]
+        with mock.patch.dict(sys.modules, {'csl_nats_machine': types.ModuleType('csl_nats_machine')}), \
+                mock.patch('csl_agents_ops.delegate_session') as session, redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(SystemExit, 'cannot install issued credentials'):
+                main(argv)
+        session.assert_not_called()
 
     def test_codex_uses_thread_field(self):
         status, _, sent, installs = self.run_issue(['acked'], cli=('--cli', 'codex', '--thread', SESSION))

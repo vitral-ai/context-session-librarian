@@ -214,6 +214,11 @@ def issue_onboard(args, request):
 
     from csl_agents_ops import delegate_session
 
+    try:
+        # Before issuing: a credential issued here but impossible to install would need owner cleanup.
+        from csl_nats_machine import install_issued
+    except ImportError:
+        raise BridgeError('This CSL build cannot install issued credentials; update CSL first') from None
     if args.owner_creds or not args.nats_config:
         raise BridgeError('Issue onboarding needs --nats-config and --delegate-creds, without --owner-creds')
     metadata = args.metadata or (Path(os.environ['CSL_NATS_MACHINE_CONFIG'])
@@ -237,8 +242,6 @@ def issue_onboard(args, request):
         if not isinstance(issued, dict) or not issued.get('jwt') or not issued.get('seed') or not issued.get('test_id'):
             return {'state': 'failed', 'step': 'issue', 'name': request['name']}
         test_id = issued['test_id']
-        from csl_nats_machine import install_issued
-
         installed = install_issued(metadata, args.nats_config, request['name'], request['cli'],
                                    request['thread'], issued['jwt'], issued['seed'])
     finally:
