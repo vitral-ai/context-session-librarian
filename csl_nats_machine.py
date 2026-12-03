@@ -10,6 +10,7 @@ import shlex
 import ssl
 import sqlite3
 import sys
+import time
 from tempfile import NamedTemporaryFile
 from threading import Event, RLock, Thread
 
@@ -21,6 +22,8 @@ from csl_nats_renewal import JWT_START, SEED_START, claims
 
 HOOK_EVENTS = ('SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop')
 PROVISION_WAIT = 8
+WATCHDOG_INTERVAL = 10
+STUCK_AFTER = 180
 SUBSCRIBE_RETRY_DELAY = 2
 LOG = logging.getLogger(__name__)
 APPLY_ERRORS = (BridgeError, OSError, ValueError, KeyError, TypeError, sqlite3.Error,
@@ -77,6 +80,7 @@ def enrollment_credentials(jwt, seed, name):
 class ReceiverDrain:
     request: Event | None = None
     carry_claude: bool = False
+    beat: float = 0.0
 
 
 @dataclass
@@ -114,7 +118,11 @@ class Receivers:
             return self.start_receiver(settings, name, endpoint).ready
 
     def start_receiver(self, settings, name, endpoint):
-        stop, ready, drain = Event(), Event(), ReceiverDrain()
+        if (run := self.running.get(name)) and run.thread.is_alive() and not run.stop.is_set():
+            if run.session == endpoint['session']:
+                return run
+            self.stop(name)
+        stop, ready, drain = Event(), Event(), ReceiverDrain(beat=time.monotonic())
         session = endpoint['session']
         if endpoint.get('cli') != 'claude':
             from csl_nats_turns import prepare
@@ -136,6 +144,63 @@ class Receivers:
                     raise BridgeError('Receiver is still stopping; retry the same operation')
                 self.connector.nats_turn_routes.pop((name, run.session), None)
                 del self.running[name]
+
+    def abandon(self, name):
+        """Retire a receiver thread that no longer makes progress; it exits at its next check."""
+        run = self.running.pop(name)
+        run.stop.set()
+        self.connector.nats_turn_routes.pop((name, run.session), None)
+
+    def supervise_once(self, quiet):
+        """Keep running receivers equal to the configured ones, without a connector restart.
+
+        New config entries are started, removed ones stopped, and a receiver
+        whose thread died or whose loop has not advanced for STUCK_AFTER
+        seconds is restarted. Pending provisioning and move pauses are left
+        to their own operations."""
+        from csl_nats import local_receivers
+
+        with self.lock:
+            settings = config(self.path, quarantine=True)
+            pending = {row['name'] for row in self.connector.store.rows('SELECT name FROM nats_provisioning')} \
+                if self.connector.store.rows("SELECT name FROM sqlite_master WHERE name='nats_provisioning'") else set()
+            wanted = local_receivers(self.connector, settings, quiet=quiet)
+            quiet.clear()
+            quiet.update(set(settings['agents']) - set(wanted))
+            now = time.monotonic()
+            for name in list(self.running):
+                if name in pending or self.paused(name):
+                    continue
+                run = self.running[name]
+                if name not in wanted:
+                    LOG.info('NATS receiver %s removed from configuration; stopping', name)
+                    try:
+                        self.stop(name)
+                    except BridgeError:
+                        self.abandon(name)
+                elif not run.thread.is_alive():
+                    LOG.warning('NATS receiver %s exited; restarting', name)
+                    del self.running[name]
+                    self.connector.nats_turn_routes.pop((name, run.session), None)
+                elif now - run.drain.beat > STUCK_AFTER:
+                    LOG.warning('NATS receiver %s stuck for %ds; restarting', name, int(now - run.drain.beat))
+                    self.abandon(name)
+                elif run.session != wanted[name]['session']:
+                    LOG.info('NATS receiver %s moved to another session; restarting', name)
+                    self.stop(name)
+            for name, endpoint in wanted.items():
+                if name not in self.running and name not in pending:
+                    if not self.paused(name):
+                        LOG.info('NATS receiver %s started by the watchdog', name)
+                    self.start(settings, name, endpoint)
+
+    def supervise(self):
+        quiet = set()
+        while not self.connector.stop.wait(WATCHDOG_INTERVAL):
+            try:
+                self.supervise_once(quiet)
+            except (BridgeError, OSError, sqlite3.Error) as error:
+                LOG.warning('NATS receiver watchdog deferred (%s)', type(error).__name__)
 
     def move_endpoint(self, name, session):
         configured = read_private(self.path)['agents']
