@@ -130,6 +130,48 @@ class Writer:
             raise SyncError('source_incomplete')
         return row
 
+    def revision_post(self, action, provider, identifier, registry_id, snapshot,
+                      generation, device, body, *, key=None):
+        """Retry only a proven CAS conflict, with durable readback between attempts.
+
+        Unknown outcomes keep their existing journal/fence semantics. In particular,
+        an apparent acquire success in GET is not proof of our request: only the
+        server's idempotent POST can check its private request ID.
+        """
+        for attempt in range(3):
+            try:
+                return self.registry.call('POST', '/sessions/' + registry_id + '/writer/' + action,
+                                          body=dict(body), **({'key': key} if key else {}))
+            except SyncError as error:
+                if error.status != 409 or error.code != 'revision_conflict':
+                    raise
+            row = self.registry.call('GET', '/sessions/' + registry_id)
+            if (row.get('id') != registry_id or row.get('provider') != provider or
+                    row.get('native_id') != identifier or row.get('snapshot_id') != snapshot):
+                raise SyncError('writer_snapshot_changed')
+            owner = row.get('writer', {})
+            current = owner.get('generation')
+            state = owner.get('state')
+            if action == 'release':
+                allowed = (type(current) is int and current == generation and
+                           owner.get('device_id') == device and state in ('legacy', 'active', 'released'))
+            else:
+                allowed = (type(current) is int and (
+                    (current == generation and state == 'released') or
+                    (generation == 0 and current == 0 and state == 'legacy' and owner.get('device_id') == device) or
+                    (current == generation + 1 and state == 'active' and owner.get('device_id') == device)))
+            if not allowed:
+                raise SyncError('writer_fenced')
+            if row.get('sync', {}).get('complete') is not True or row.get('package', {}).get('available') is not True:
+                raise SyncError('writer_snapshot_incomplete')
+            if action == 'release' and state == 'released':
+                return owner
+            if attempt == 2:
+                # The original pending/releasing journal remains the only retryable intent.
+                raise SyncError('revision_conflict', status=409, retryable=True)
+            import time
+            time.sleep(0.05 * (attempt + 1))
+
     def acquire(self, provider, identifier, *, registry_id, snapshot, generation, request_id,
                 expected_device, package_sha256, account_id, destinations):
         native_id(identifier)
@@ -172,8 +214,9 @@ class Writer:
         local['writer'] = dict(binding, state='pending')
         save_fence(provider, identifier, 'pending', profile_binding(self.state))
         self.state.save_session(provider, identifier, local)
-        response = self.registry.call('POST', '/sessions/' + registry_id + '/writer/acquire',
-            body=dict(request_id=request_id, expected_snapshot_id=snapshot, expected_generation=generation), key=request_id)
+        response = self.revision_post('acquire', provider, identifier, registry_id, snapshot, generation,
+            expected_device, dict(request_id=request_id, expected_snapshot_id=snapshot,
+                                  expected_generation=generation), key=request_id)
         if (response.get('device_id') != expected_device or type(response.get('generation')) is not int or
                 response['generation'] != generation + 1 or response.get('state') != 'active'):
             raise SyncError('invalid_writer_response')
@@ -228,8 +271,8 @@ class Writer:
         local['writer'] = record
         self.state.save_session(provider, identifier, local)
         if owner.get('state') != 'released':
-            self.registry.call('POST', '/sessions/' + registry_id + '/writer/release',
-                               body=dict(generation=generation, expected_snapshot_id=snapshot))
+            self.revision_post('release', provider, identifier, registry_id, snapshot, generation,
+                               expected_device, dict(generation=generation, expected_snapshot_id=snapshot))
         self.released(registry_id, provider, identifier, snapshot, generation)
         record['state'] = 'released'
         self.state.save_session(provider, identifier, local)

@@ -174,6 +174,13 @@ csl sync --home PROFILE release-writer codex NATIVE_ID \
 
 This checks the authenticated host's positive ended-process receipt, flushes
 the transcript, and verifies the exact complete snapshot before releasing.
+An exact `409 revision_conflict` on ordinary writer release/acquire is retried
+up to three POST attempts, with durable session readback between attempts. The
+request ID, snapshot and generation stay unchanged. A different snapshot or
+writer refuses; exhausted contention keeps the local fence and returns retryable
+`revision_conflict`, so only the original intent may resume. Unknown outcomes
+retain the existing exact-request recovery; other errors are not retried here.
+
 If the flush changes the snapshot, inspect the completed session and repeat
 with its new snapshot ID. A missing managed receipt refuses with
 `writer_unsupported_source`; it does not stop unrelated provider processes.

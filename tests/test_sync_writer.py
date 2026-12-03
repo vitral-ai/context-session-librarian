@@ -80,6 +80,101 @@ class WriterTests(unittest.TestCase):
         self.assertEqual(self.calls[1][2]['key'], self.binding['request_id'])
         self.assertNotIn('access_token', json.dumps(self.state.session('codex', 'native')))
 
+    def conflict_api(self, *, action, conflicts=1, drift=None, completed=False, status=409):
+        row = dict(id='ss_fixture', provider='codex', native_id='native', snapshot_id='snapshot-fixture',
+                   writer=dict(device_id=self.device, generation=0, state='legacy'),
+                   sync=dict(complete=True), package=dict(available=True))
+        posts = []
+        def call(method, path, **kwargs):
+            self.calls.append((method, path, kwargs))
+            if method == 'GET':
+                return row
+            posts.append((method, path, kwargs))
+            if len(posts) <= conflicts:
+                if drift:
+                    drift(row)
+                if completed:
+                    row['writer'] = dict(device_id=self.device, generation=1 if action == 'acquire' else 0,
+                                         state='active' if action == 'acquire' else 'released')
+                raise SyncError('revision_conflict', status=status)
+            row['writer'] = dict(device_id=self.device, generation=1 if action == 'acquire' else 0,
+                                 state='active' if action == 'acquire' else 'released')
+            return row['writer']
+        self.api.call = call
+        return posts
+
+    def run_conflict_action(self, action):
+        if action == 'acquire':
+            return self.writer.acquire('codex', 'native', **self.binding)
+        return self.writer.release('codex', 'native', registry_id='ss_fixture', snapshot='snapshot-fixture',
+                                   generation=0, expected_device=self.device)
+
+    @patch('time.sleep')
+    def test_revision_conflict_retries_exact_release_and_acquire_after_readback(self, sleep):
+        for action in ('release', 'acquire'):
+            with self.subTest(action=action):
+                # Independent local intent for each action.
+                self.state.save_session('codex', 'native', {})
+                fence_path('codex', 'native').unlink(missing_ok=True)
+                self.calls.clear()
+                posts = self.conflict_api(action=action, conflicts=2)
+                self.run_conflict_action(action)
+                self.assertEqual(len(posts), 3)
+                self.assertEqual(posts, [posts[0]] * 3)
+                methods = [method for method, _, _ in self.calls]
+                self.assertIn(['POST', 'GET', 'POST', 'GET', 'POST'],
+                              [methods[i:i+5] for i in range(len(methods)-4)])
+
+    @patch('time.sleep')
+    def test_revision_conflict_drift_is_terminal_and_keeps_local_fence(self, sleep):
+        for action in ('release', 'acquire'):
+            for field in ('snapshot', 'device', 'generation'):
+                with self.subTest(action=action, field=field):
+                    self.state.save_session('codex', 'native', {})
+                    fence_path('codex', 'native').unlink(missing_ok=True)
+                    def drift(row):
+                        if field == 'snapshot': row['snapshot_id'] = 'different'
+                        elif field == 'device': row['writer'] = dict(device_id='other', generation=1, state='active')
+                        else: row['writer']['generation'] = 7
+                    posts = self.conflict_api(action=action, drift=drift)
+                    with self.assertRaises(SyncError) as caught:
+                        self.run_conflict_action(action)
+                    self.assertEqual(caught.exception.code, 'writer_snapshot_changed' if field == 'snapshot' else 'writer_fenced')
+                    self.assertFalse(caught.exception.retryable)
+                    self.assertEqual(len(posts), 1)
+                    self.assertEqual(read_fence('codex', 'native')['state'], 'releasing' if action == 'release' else 'pending')
+
+    @patch('time.sleep')
+    def test_revision_conflict_bound_and_exact_reinvocation(self, sleep):
+        posts = self.conflict_api(action='acquire', conflicts=3)
+        with self.assertRaises(SyncError) as caught:
+            self.run_conflict_action('acquire')
+        self.assertEqual(caught.exception.code, 'revision_conflict')
+        self.assertTrue(caught.exception.retryable)
+        self.assertEqual(len(posts), 3)
+        self.assertEqual(read_fence('codex', 'native')['state'], 'pending')
+        self.run_conflict_action('acquire')
+        self.assertEqual(posts, [posts[0]] * 4)
+
+    def test_revision_conflict_acquire_replays_post_to_prove_private_request_id(self):
+        posts = self.conflict_api(action='acquire', completed=True)
+        with patch('time.sleep'):
+            self.run_conflict_action('acquire')
+        self.assertEqual(len(posts), 2)
+        self.assertEqual(posts[0], posts[1])
+
+    def test_revision_conflict_release_reconciles_completed_without_second_post(self):
+        posts = self.conflict_api(action='release', completed=True)
+        self.assertEqual(self.run_conflict_action('release')['state'], 'released')
+        self.assertEqual(len(posts), 1)
+
+    def test_non_409_conflict_does_not_read_back_or_retry(self):
+        posts = self.conflict_api(action='acquire', status=503)
+        with self.assertRaisesRegex(SyncError, 'revision_conflict'):
+            self.run_conflict_action('acquire')
+        self.assertEqual(len(posts), 1)
+        self.assertEqual([c[0] for c in self.calls], ['POST'])
+
     def test_pending_blocks_upload_and_changed_request_account_or_destination_refuse(self):
         self.writer.acquire('codex', 'native', **self.binding)
         with self.assertRaisesRegex(SyncError, 'writer_fenced'): write_headers(self.state, 'codex', 'native', self.api)
