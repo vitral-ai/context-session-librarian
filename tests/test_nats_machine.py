@@ -614,6 +614,47 @@ class MachineTests(unittest.TestCase):
         with self.assertRaises(Exception):
             machine.apply_request({'action': 'inspect', 'name': 'worker', 'extra': 1})
 
+    def test_fork_creates_a_new_native_session_for_codex_and_claude(self):
+        self.assertEqual(self.apply('onboard', 'codex'), {'state': 'ready', 'step': 'onboarded'})
+        forked = str(uuid.uuid4())
+        runtime = self.connector.ready.return_value
+        runtime.call.side_effect = lambda method, params, **_: (
+            {'thread': {'id': forked}} if method == 'thread/fork'
+            else {'thread': {'id': self.thread, 'status': {'type': 'idle'}}})
+        reply = self.machine.apply(encode({'action': 'fork', 'name': 'worker', 'as': 'worker-fork'}).encode())
+        self.assertEqual(reply, {'state': 'ready', 'step': 'forked', 'session': forked})
+        runtime.call.assert_any_call('thread/fork', {'threadId': self.thread, 'sandbox': 'danger-full-access',
+                                                     'approvalPolicy': 'never'}, timeout=10)
+        self.assertEqual(self.machine.apply(encode({'action': 'fork', 'name': 'nobody', 'as': 'x'}).encode())['state'],
+                         'failed')
+        self.assertEqual(self.machine.apply(encode({'action': 'fork', 'name': 'worker', 'as': 'x', 'jwt': 'j'}).encode())['state'],
+                         'failed')
+
+        claude_session = str(uuid.uuid4())
+        project = self.profile / 'projects' / '-work'
+        project.mkdir(parents=True)
+        self.profile.chmod(0o700)
+        source = project / (claude_session + '.jsonl')
+        records = [{'type': 'user', 'uuid': 'u1', 'parentUuid': None, 'sessionId': claude_session, 'cwd': '/work',
+                    'message': {'role': 'user', 'content': 'hello'}},
+                   {'type': 'assistant', 'uuid': 'a1', 'parentUuid': 'u1', 'sessionId': claude_session, 'cwd': '/work',
+                    'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': 'hi'}]}}]
+        source.write_text(''.join(json.dumps(record) + '\n' for record in records))
+        with patch('csl_bridge_claude_notify.endpoint', return_value='1:100'):
+            self.assertEqual(self.apply('onboard', 'claude', name='lead', thread=claude_session)['state'], 'ready')
+        reply = self.machine.apply(encode({'action': 'fork', 'name': 'lead', 'as': 'lead-fork'}).encode())
+        self.assertEqual(reply['state'], 'ready')
+        copy = project / (reply['session'] + '.jsonl')
+        self.assertEqual(copy.stat().st_mode & 0o777, 0o600)
+        copied = [json.loads(line) for line in copy.read_text().splitlines()]
+        self.assertEqual({record['sessionId'] for record in copied}, {reply['session']})
+        self.assertEqual({record['cwd'] for record in copied}, {'/work'})
+        self.assertEqual(source.read_text(), ''.join(json.dumps(record) + '\n' for record in records))
+        # The fork is onboarded before anyone opens it: no live process is needed.
+        with patch('csl_bridge_claude_notify.endpoint', side_effect=BridgeError('not live')):
+            self.assertEqual(self.apply('onboard', 'claude', name='lead-fork', thread=reply['session'])['state'], 'ready')
+        self.assertEqual(read_private(self.config)['agents']['lead-fork']['claude_config'], str(self.profile))
+
     def test_interrupted_change_recovers_on_connector_restart(self):
         with patch.object(self.machine, 'sender', side_effect=OSError):
             self.assertEqual(self.apply('onboard', 'codex'), {'state': 'failed', 'step': 'sender_routes'})

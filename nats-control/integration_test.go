@@ -1763,43 +1763,6 @@ func TestOperatorMode(t *testing.T) {
 			}
 			call(worker, "ctl.receipt."+name, testReceipt(payload, testID), "")
 			expectResult(onboard, "onboarded")
-			// inspect and doctor relay the machine's answer without the control lock.
-			for _, action := range []string{"inspect", "doctor"} {
-				reply := sendOwner(map[string]any{"action": action, "name": name})
-				msg, err := requests.NextMsg(5 * time.Second)
-				if err != nil {
-					t.Fatal(err)
-				}
-				var asked map[string]string
-				if json.Unmarshal(msg.Data, &asked) != nil || asked["action"] != action || asked["name"] != name || len(asked) != 2 {
-					t.Fatalf("bad machine %s request: %s", action, msg.Data)
-				}
-				call(sender, "ctl.status.sender", map[string]any{}, "")
-				facts := `{"session":"` + input.Thread + `","adapter":"ready","hooks":"ok"}`
-				answer := `{"state":"ready","step":"inspect","inspect":` + facts + `}`
-				if action == "doctor" {
-					answer = `{"state":"ready","step":"doctor","doctor":{"inspect":` + facts +
-						`,"findings":[{"check":"adapter","state":"fixed","detail":"stopped -> ready"}]}}`
-				}
-				if err := msg.Respond([]byte(answer)); err != nil {
-					t.Fatal(err)
-				}
-				var result inspection
-				got := <-reply
-				if got == nil || json.Unmarshal(got.Data, &result) != nil || result.Name != name || result.Machine != "fixture" ||
-					!bytes.Contains(result.Inspect, []byte(input.Thread)) {
-					t.Fatalf("bad %s result: %v", action, got)
-				}
-				if action == "doctor" && (len(result.Findings) != 1 || result.Findings[0].State != "fixed") {
-					t.Fatalf("doctor findings not relayed: %+v", result.Findings)
-				}
-			}
-			var unknown inspection
-			missingReply := <-sendOwner(map[string]any{"action": "inspect", "name": "inspect-nobody"})
-			if missingReply == nil || json.Unmarshal(missingReply.Data, &unknown) != nil {
-				t.Fatal("inspect of an unknown agent did not answer")
-			}
-			assertResponseCode(t, missingReply.Data, "not_found")
 			for _, key := range []string{"pair." + name + ".sender", "pair.sender." + name} {
 				if allowed, _, err := readState[bool](ctx, service.state, key); err != nil || !allowed {
 					t.Fatalf("coordinator pair %s was not allowed by onboarding: %v", key, err)
@@ -1893,6 +1856,9 @@ func TestOperatorMode(t *testing.T) {
 			if _, _, err := readState[revocation](ctx, service.state, "revoked."+lost.Name); !errors.Is(err, jetstream.ErrKeyNotFound) {
 				t.Fatal("rollback blocked the name for a retry")
 			}
+			if _, _, err := readState[string](ctx, service.state, "session."+lost.Thread); !errors.Is(err, jetstream.ErrKeyNotFound) {
+				t.Fatalf("rollback kept the session claim: %v", err)
+			}
 			claims, err := jwt.DecodeUserClaims(lostInstall.JWT)
 			if err != nil {
 				t.Fatal(err)
@@ -1903,6 +1869,109 @@ func TestOperatorMode(t *testing.T) {
 			}
 			if _, err := nats.Connect(url, nats.UserJWTAndSeed(lostInstall.JWT, lostInstall.Seed)); err == nil {
 				t.Fatal("abandoned credential still authenticates")
+			}
+			// inspect and doctor relay the machine's answer without the control lock.
+			for _, action := range []string{"inspect", "doctor"} {
+				reply := sendOwner(map[string]any{"action": action, "name": name})
+				msg, err := requests.NextMsg(5 * time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var asked map[string]string
+				if json.Unmarshal(msg.Data, &asked) != nil || asked["action"] != action || asked["name"] != name || len(asked) != 2 {
+					t.Fatalf("bad machine %s request: %s", action, msg.Data)
+				}
+				call(sender, "ctl.status.sender", map[string]any{}, "")
+				facts := `{"session":"` + input.Thread + `","adapter":"ready","hooks":"ok"}`
+				answer := `{"state":"ready","step":"inspect","inspect":` + facts + `}`
+				if action == "doctor" {
+					answer = `{"state":"ready","step":"doctor","doctor":{"inspect":` + facts +
+						`,"findings":[{"check":"adapter","state":"fixed","detail":"stopped -> ready"}]}}`
+				}
+				if err := msg.Respond([]byte(answer)); err != nil {
+					t.Fatal(err)
+				}
+				var result inspection
+				got := <-reply
+				if got == nil || json.Unmarshal(got.Data, &result) != nil || result.Name != name || result.Machine != "fixture" ||
+					!bytes.Contains(result.Inspect, []byte(input.Thread)) {
+					t.Fatalf("bad %s result: %v", action, got)
+				}
+				if action == "doctor" && (len(result.Findings) != 1 || result.Findings[0].State != "fixed") {
+					t.Fatalf("doctor findings not relayed: %+v", result.Findings)
+				}
+			}
+			var unknown inspection
+			missingReply := <-sendOwner(map[string]any{"action": "inspect", "name": "inspect-nobody"})
+			if missingReply == nil || json.Unmarshal(missingReply.Data, &unknown) != nil {
+				t.Fatal("inspect of an unknown agent did not answer")
+			}
+			assertResponseCode(t, missingReply.Data, "not_found")
+			// fork: the source machine forks the session, then the fork is
+			// onboarded as a new agent; its session cannot be bound twice.
+			forkName := name + "-fork"
+			forkSession := randomID()
+			forked := sendOwner(map[string]any{"action": "fork", "source": name, "name": forkName})
+			forkMsg, err := requests.NextMsg(5 * time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var forkAsk map[string]string
+			if json.Unmarshal(forkMsg.Data, &forkAsk) != nil || forkAsk["action"] != "fork" || forkAsk["name"] != name ||
+				forkAsk["as"] != forkName || len(forkAsk) != 3 {
+				t.Fatalf("bad machine fork request: %s", forkMsg.Data)
+			}
+			if err := forkMsg.Respond([]byte(`{"state":"ready","step":"forked","session":"` + forkSession + `"}`)); err != nil {
+				t.Fatal(err)
+			}
+			installMsg, err := requests.NextMsg(5 * time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var forkInstall provisionRequest
+			if json.Unmarshal(installMsg.Data, &forkInstall) != nil || forkInstall.Action != "onboard" ||
+				forkInstall.Name != forkName || forkInstall.Thread != forkSession || forkInstall.CLI != cli {
+				t.Fatalf("fork was not onboarded on its new session: %s", installMsg.Data)
+			}
+			if err := installMsg.Respond([]byte(`{"state":"ready"}`)); err != nil {
+				t.Fatal(err)
+			}
+			forkClaims, err := jwt.DecodeUserClaims(forkInstall.JWT)
+			if err != nil {
+				t.Fatal(err)
+			}
+			forkTest := enrollmentTestID(forkName, forkSession, forkClaims.Subject)
+			if !awaitEnrollment(ctx, func() (bool, error) {
+				record, _, err := readState[messageRecord](ctx, service.state, "message."+forkTest)
+				if errors.Is(err, jetstream.ErrKeyNotFound) {
+					return false, nil
+				}
+				return record.Sequence != 0, err
+			}) {
+				t.Fatal("fork test failed to reach the inbox")
+			}
+			forkConn := fixtureConnect(t, url, forkName, credentials{JWT: forkInstall.JWT, Seed: forkInstall.Seed})
+			call(forkConn, "ctl.receipt."+forkName, testReceipt(forkInstall, forkTest), "")
+			var forkResult enrollmentResult
+			if got := <-forked; got == nil || json.Unmarshal(got.Data, &forkResult) != nil ||
+				forkResult.State != "forked" || forkResult.ID != forkSession {
+				t.Fatalf("fork did not complete: %+v", forkResult)
+			}
+			if record, _, err := readState[Agent](ctx, service.state, "agent."+forkName); err != nil ||
+				!slices.Contains(record.Coordinators, "sender") || record.Machine != "fixture" {
+				t.Fatalf("fork did not inherit the source coordinator and machine: %+v", record)
+			}
+			var duplicate enrollmentResult
+			twice := input
+			twice.Name, twice.Thread = name+"-twice", forkSession
+			if got := <-sendOwner(twice); got == nil || json.Unmarshal(got.Data, &duplicate) != nil ||
+				duplicate.Step != "session_owned" || duplicate.Detail != forkName {
+				t.Fatalf("second binding of a session was not refused with its owner: %+v", duplicate)
+			}
+			var again enrollmentResult
+			if got := <-sendOwner(map[string]any{"action": "fork", "source": name, "name": forkName}); got == nil ||
+				json.Unmarshal(got.Data, &again) != nil || again.State != "failed" || again.Step != "validate" {
+				t.Fatalf("fork onto an existing name was not refused: %+v", again)
 			}
 			retry := sendOwner(input)
 			payload = expectProvision(requests, "onboard")

@@ -197,7 +197,7 @@ func (s *Service) handleControl(msg *nats.Msg) {
 				}()
 				return
 			}
-			if request.Action == "onboard" || request.Action == "offboard" || request.Action == "rebind" {
+			if request.Action == "onboard" || request.Action == "offboard" || request.Action == "rebind" || request.Action == "fork" {
 				// Delivery receipts must keep flowing while an owner enrollment waits.
 				go func() {
 					ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)

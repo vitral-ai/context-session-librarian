@@ -248,6 +248,30 @@ func (s *Service) enrollmentAs(ctx context.Context, body []byte, actor string) (
 		}
 		return enrollmentResult{State: "offboarded", Step: "complete"}, nil
 	}
+	return s.enrollLocked(ctx, request, actor)
+}
+
+// enrollLocked runs one onboarding with the enrollment lock held: register,
+// install, delivery test, pairs; any failure undoes a new registration.
+func (s *Service) enrollLocked(ctx context.Context, request enrollmentRequest, actor string) (enrollmentResult, error) {
+	failed := func(step string) enrollmentResult { return enrollmentResult{State: "failed", Step: step} }
+	s.mu.Lock()
+	owner, claimed, err := s.claimSession(ctx, request.Thread, request.Name)
+	s.mu.Unlock()
+	if err != nil {
+		return failed("validate"), nil
+	}
+	if owner != "" {
+		return enrollmentResult{State: "failed", Step: "session_owned", Detail: owner}, nil
+	}
+	succeeded := false
+	defer func() {
+		if claimed && !succeeded {
+			s.mu.Lock()
+			s.releaseSession(context.WithoutCancel(ctx), request.Thread, request.Name)
+			s.mu.Unlock()
+		}
+	}()
 	work, cancel := context.WithCancel(ctx)
 	if deadline, ok := ctx.Deadline(); ok {
 		work, cancel = context.WithDeadline(ctx, deadline.Add(-rollbackReserve))
@@ -302,6 +326,7 @@ func (s *Service) enrollmentAs(ctx context.Context, body []byte, actor string) (
 	if step := s.enrollmentPairs(work, request, actor); step != "" {
 		return fail(step, "")
 	}
+	succeeded = true
 	return enrollmentResult{State: "onboarded", Step: "complete", Hierarchy: "~/agent-notes/AGENTS-HIERARCHY.md"}, nil
 }
 
@@ -522,4 +547,48 @@ func (s *Service) removeAgentRecord(ctx context.Context, name string) bool {
 		ok = false
 	}
 	return ok
+}
+
+// One native session or thread belongs to at most one active agent.
+// claimSession takes session.<id> for name atomically (KV create, or a
+// revision-checked update when the previous owner is gone), so concurrent
+// onboard and issue requests cannot both bind it. It returns the active
+// owner when someone else holds it, and whether this call took the claim.
+func (s *Service) claimSession(ctx context.Context, session, name string) (string, bool, error) {
+	if !messageID.MatchString(session) {
+		return "", false, invalid("invalid session")
+	}
+	owner, revision, err := readState[string](ctx, s.state, "session."+session)
+	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+		return "", false, err
+	}
+	if err == nil {
+		if owner == name {
+			return "", false, nil
+		}
+		active, err := s.deliveryAgent(ctx, owner)
+		if err != nil {
+			return "", false, err
+		}
+		if _, _, missingErr := readState[Agent](ctx, s.state, "agent."+owner); active && missingErr == nil {
+			return owner, false, nil
+		}
+	}
+	if err := writeState(ctx, s.state, "session."+session, name, revision); err != nil {
+		// Lost a race: report whoever holds it now.
+		current, _, readErr := readState[string](ctx, s.state, "session."+session)
+		if readErr == nil && current != name {
+			return current, false, nil
+		}
+		return "", false, err
+	}
+	return "", true, nil
+}
+
+// releaseSession drops a claim this enrollment took, if it still holds it.
+func (s *Service) releaseSession(ctx context.Context, session, name string) {
+	owner, revision, err := readState[string](ctx, s.state, "session."+session)
+	if err == nil && owner == name {
+		_ = s.state.Delete(ctx, "session."+session, jetstream.LastRevision(revision))
+	}
 }
