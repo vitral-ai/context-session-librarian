@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.5.17
+
+- Add watcher-mediated workspace-push and workspace-fetch for the installed Host.
+  Collector credentials stay inside CSL; fixed private spools, bounded hash checks
+  and the native writer lock bind each request to its session and watcher.
+- Recover lost workspace commit replies through the exact durable receipt;
+  restore an explicit retained manifest at its committed generation. Requires
+  the compatible Host and Registry workspace API; publication does not enable it.
+- Treat a removed collector device as terminal not_paired for workspace requests.
+- Preserve the last synced checkpoint when Resume holds the native lock before
+  a watcher pass can start; exact snapshot and current-byte checks still gate adoption.
+- Include intervening CSL agent operations and secrets tooling: delivery settings
+  and urgent retry guidance, team onboarding/status/roles/offboarding, connector
+  watchdog and serialized configuration, delegated service-user installation,
+  and sealed secrets replies with scoped delegation and rotation locks.
+- Include one-step agent fork and registration, with one agent binding per session.
+
 ## 0.5.16
 
 - Serialize standalone writer adoption, targeted release and same-ID staging

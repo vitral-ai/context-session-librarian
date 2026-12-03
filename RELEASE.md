@@ -8,6 +8,24 @@ The version records below refer to their original published tags, which are unch
 
 ## Version records
 
+### v0.5.17 — collector-mediated workspace transfer release candidate
+
+The installed Host can push and fetch bounded workspace manifests and objects
+through the running watcher, using CSL's own collector identity. Native locks,
+verified watcher birth and private fixed spools bind each request. Lost commit
+replies recover the exact immutable receipt without another commit; restore uses
+an explicit retained manifest and its immutable generation. Requires the paired
+Host and Registry workspace API. Publishing CSL does not activate workspace
+storage or commission the complete installed service.
+This release also includes the agent operations, connector and delegated secrets
+tooling merged since v0.5.16; see CHANGELOG for the inherited scope.
+Publish after independent release review and exact hosted/native checks, and
+notify the coordinator before publication. For retained installs, fetch tags,
+switch to `v0.5.17`, and re-run `./install.sh` with the same prefix (`./install.sh
+PREFIX` for a custom prefix). Verify `csl --version` reports 0.5.17,
+`csl sync workspace-push --help`, `csl sync workspace-fetch --help` and
+`csl-resume-action --help` work. Preserve profiles and authentication.
+
 ### v0.5.16 — serialized standalone writer mutations release candidate
 
 The running watcher retains its installation lock and serializes bounded writer
