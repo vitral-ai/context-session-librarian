@@ -1723,6 +1723,110 @@ func TestOperatorMode(t *testing.T) {
 			}
 			call(worker, "ctl.receipt."+name, testReceipt(payload, testID), "")
 			expectResult(onboard, "onboarded")
+			for _, key := range []string{"pair." + name + ".sender", "pair.sender." + name} {
+				if allowed, _, err := readState[bool](ctx, service.state, key); err != nil || !allowed {
+					t.Fatalf("coordinator pair %s was not allowed by onboarding: %v", key, err)
+				}
+			}
+			// Back-to-back onboards on one machine: the second waits for the
+			// enrollment lock, and a busy machine reply is retried.
+			nextProvision := func(action string) (*nats.Msg, provisionRequest) {
+				t.Helper()
+				msg, err := requests.NextMsg(10 * time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var payload provisionRequest
+				if err := json.Unmarshal(msg.Data, &payload); err != nil || payload.Action != action {
+					t.Fatalf("invalid machine RPC for %s: %s", action, msg.Data)
+				}
+				return msg, payload
+			}
+			ackTest := func(installed provisionRequest) {
+				t.Helper()
+				claims, err := jwt.DecodeUserClaims(installed.JWT)
+				if err != nil {
+					t.Fatal(err)
+				}
+				id := enrollmentTestID(installed.Name, installed.Thread, claims.Subject)
+				if !awaitEnrollment(ctx, func() (bool, error) {
+					record, _, err := readState[messageRecord](ctx, service.state, "message."+id)
+					if errors.Is(err, jetstream.ErrKeyNotFound) {
+						return false, nil
+					}
+					return record.Sequence != 0, err
+				}) {
+					t.Fatal("test failed to reach the inbox")
+				}
+				conn := fixtureConnect(t, url, installed.Name, credentials{JWT: installed.JWT, Seed: installed.Seed})
+				call(conn, "ctl.receipt."+installed.Name, testReceipt(installed, id), "")
+			}
+			first := input
+			first.Name, first.Thread = name+"-b", randomID()
+			second := input
+			second.Name, second.Thread = name+"-c", randomID()
+			firstReply, secondReply := sendOwner(first), sendOwner(second)
+			busy, _ := nextProvision("onboard")
+			if err := busy.Respond([]byte(`{"state":"failed","step":"machine_busy"}`)); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				msg, installed := nextProvision("onboard")
+				if err := msg.Respond([]byte(`{"state":"ready"}`)); err != nil {
+					t.Fatal(err)
+				}
+				ackTest(installed)
+			}
+			for _, reply := range []<-chan *nats.Msg{firstReply, secondReply} {
+				var result enrollmentResult
+				msg := <-reply
+				if msg == nil || json.Unmarshal(msg.Data, &result) != nil || result.State != "onboarded" {
+					t.Fatalf("back-to-back onboard did not succeed: %+v", result)
+				}
+			}
+			// A failed delivery test undoes the new registration: machine
+			// mapping, credential, test message and agent record.
+			lost := input
+			lost.Name, lost.Thread = name+"-lost", randomID()
+			body, err := json.Marshal(lost)
+			if err != nil {
+				t.Fatal(err)
+			}
+			short, stop := context.WithTimeout(ctx, rollbackReserve+2*time.Second)
+			defer stop()
+			abandoned := make(chan enrollmentResult, 1)
+			go func() {
+				result, _ := service.enrollmentAs(short, body, "owner")
+				abandoned <- result
+			}()
+			msg, lostInstall := nextProvision("onboard")
+			if err := msg.Respond([]byte(`{"state":"ready"}`)); err != nil {
+				t.Fatal(err)
+			}
+			removal, _ := nextProvision("offboard")
+			if err := removal.Respond([]byte(`{"state":"ready"}`)); err != nil {
+				t.Fatal(err)
+			}
+			if result := <-abandoned; result.State != "failed" || result.Step != "delivery_ack" || result.Detail != "" {
+				t.Fatalf("expected a clean delivery_ack failure: %+v", result)
+			}
+			if _, _, err := readState[Agent](ctx, service.state, "agent."+lost.Name); !errors.Is(err, jetstream.ErrKeyNotFound) {
+				t.Fatalf("failed enrollment left its agent record: %v", err)
+			}
+			if _, _, err := readState[revocation](ctx, service.state, "revoked."+lost.Name); !errors.Is(err, jetstream.ErrKeyNotFound) {
+				t.Fatal("rollback blocked the name for a retry")
+			}
+			claims, err := jwt.DecodeUserClaims(lostInstall.JWT)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lostID := enrollmentTestID(lost.Name, lost.Thread, claims.Subject)
+			if record, _, err := readState[messageRecord](ctx, service.state, "message."+lostID); err != nil || !record.OnboardAbandoned {
+				t.Fatalf("delivery test was not abandoned: %v", err)
+			}
+			if _, err := nats.Connect(url, nats.UserJWTAndSeed(lostInstall.JWT, lostInstall.Seed)); err == nil {
+				t.Fatal("abandoned credential still authenticates")
+			}
 			retry := sendOwner(input)
 			payload = expectProvision(requests, "onboard")
 			retryID := witnessID(payload)
@@ -2156,36 +2260,44 @@ func TestOperatorMode(t *testing.T) {
 			"thread": randomID(), "coordinator": "comms-orchestrator", "pairs": []string{pairPeer},
 		}, "")
 		var partial enrollmentResult
-		if err := json.Unmarshal(raw, &partial); err != nil || partial.State != "failed" || partial.Step != "install_mapping" {
-			t.Fatalf("expected a partially committed enrollment: %s", raw)
+		if err := json.Unmarshal(raw, &partial); err != nil || partial.State != "failed" ||
+			partial.Step != "install_mapping" || partial.Detail != "machine_unreachable" {
+			t.Fatalf("expected a failed install naming the machine step: %s", raw)
 		}
-		allowed, _, err := readState[bool](ctx, service.state, "pair."+worker+"."+pairPeer)
-		if err != nil || !allowed {
-			t.Fatalf("partial enrollment did not commit its pair: %v", err)
+		if _, _, err := readState[Agent](ctx, service.state, "agent."+worker); !errors.Is(err, jetstream.ErrKeyNotFound) {
+			t.Fatalf("failed enrollment left its registration behind: %v", err)
+		}
+		for _, key := range []string{"pair." + worker + "." + pairPeer, "pair." + worker + ".comms-orchestrator", "revoked." + worker} {
+			if _, _, err := readState[bool](ctx, service.state, key); !errors.Is(err, jetstream.ErrKeyNotFound) {
+				t.Fatalf("failed enrollment left %s behind: %v", key, err)
+			}
+		}
+		if keys, err := stateKeys(ctx, service.state, "credential."+worker+".*"); err != nil || len(keys) != 0 {
+			t.Fatalf("failed enrollment left credential records: %v %v", keys, err)
+		}
+		if _, err := service.stream.Consumer(ctx, "agent-"+worker); !errors.Is(err, jetstream.ErrConsumerNotFound) {
+			t.Fatalf("failed enrollment left its consumer: %v", err)
 		}
 		logged, err := os.ReadFile(auditPath)
 		if err != nil {
 			t.Fatal(err)
 		}
-		var pairAudit, partialAudit bool
+		var abandoned, partialAudit bool
 		for _, line := range bytes.Split(bytes.TrimSpace(logged), []byte{'\n'}) {
 			var row map[string]any
 			if err := json.Unmarshal(line, &row); err != nil {
 				t.Fatal(err)
 			}
-			if row["msg"] == "control pair decision" && row["a"] == worker && row["b"] == pairPeer {
-				if row["actor"] != "comms-orchestrator for owner" || row["success"] != true {
-					t.Fatalf("committed pair was misattributed: %s", line)
-				}
-				pairAudit = true
+			if row["msg"] == "control enrollment abandoned" && row["agent"] == worker && row["complete"] == true {
+				abandoned = true
 			}
 			if row["msg"] == "control delegated action" && row["action"] == "onboard" && row["agent"] == worker &&
 				row["step"] == "install_mapping" && row["actor"] == "comms-orchestrator for owner" && row["success"] == false {
 				partialAudit = true
 			}
 		}
-		if !pairAudit || !partialAudit {
-			t.Fatalf("missing pair outcome or partial enrollment audit: pair=%t partial=%t", pairAudit, partialAudit)
+		if !abandoned || !partialAudit {
+			t.Fatalf("missing rollback or failed enrollment audit: rollback=%t audit=%t", abandoned, partialAudit)
 		}
 
 		assertBrokerDenies(ordinary, subject)
