@@ -145,6 +145,46 @@ func TestOperatorMode(t *testing.T) {
 		t.Fatalf("secrets verb request: %v", err)
 	}
 	secretsCancel()
+	// Neither secrets requests nor their replies may be captured by any stream
+	// (and so by mirror, hub history or export) or by the control log.
+	const secretsCanary = "canary-secrets-exclusion-7d1e"
+	if err := peer.Publish("csl.vi.ctl.secrets.worker-a", []byte(`{"v":1,"op":"get","note":"`+secretsCanary+`"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := control.Publish(agentInboxPrefix("vi", "worker-a")+".secrets-reply", []byte(secretsCanary)); err != nil {
+		t.Fatal(err)
+	}
+	if err := control.FlushWithContext(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.FlushWithContext(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for names := js.StreamNames(ctx); ; {
+		name, ok := <-names.Name()
+		if !ok {
+			break
+		}
+		stream, err := js.Stream(ctx, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, filter := range []string{"csl.vi.ctl.secrets.>", "_INBOX.>"} {
+			info, err := stream.Info(ctx, jetstream.WithSubjectFilter(filter))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(info.State.Subjects) != 0 {
+				t.Fatalf("stream %s captured %s: %v", name, filter, info.State.Subjects)
+			}
+		}
+	}
+	if exported := admin(map[string]any{"action": "export", "tenant": "vi"}); bytes.Contains(exported, []byte(secretsCanary)) {
+		t.Fatal("export carries a secrets request or reply")
+	}
+	if logged, err := os.ReadFile(auditPath); err != nil || bytes.Contains(logged, []byte(secretsCanary)) || bytes.Contains(logged, []byte(`"operation":"secrets"`)) {
+		t.Fatalf("control log records the secrets verb (err=%v)", err)
+	}
 	call(peer, "ctl.admin.worker-a", map[string]string{"action": "register"}, "forbidden")
 
 	t.Run("HubHistoryImport", func(t *testing.T) {
