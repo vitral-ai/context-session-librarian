@@ -62,6 +62,15 @@ and publishes `{state: approved|person_needed|failed, message}` to
 `approver_timeout` (default 5m) means `failed`. At most 4 logins pend at once.
 Audit and logs keep the request id and an 8-hex sha256 prefix of the code, never the code.
 
+While waiting for a person check, the approver (`codex_approver`, default
+`codex-approver`, and only it) may send `{op: login.codex.notice, request_id,
+page, wait_seconds, account?}` on its own `ctl.secrets` subject. For a pending
+request the service relays `{state: person_wait, page, account, wait_seconds,
+hint}` to the target's inbox for that request; `hint` is `codex_person_hint`
+from the config (e.g. the tunnel command, never a secret). The final result
+follows as usual. Set `approver_timeout` to cover the person wait (e.g. 15m).
+Notices reach the replica that holds the pending login (one active replica).
+
 ## Identity kinds
 
 Read from `agent.<name>` (`kind`, `forked_from`) on every request:

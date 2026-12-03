@@ -34,6 +34,8 @@ type config struct {
 	PersonIdentity        string `json:"person_identity"`
 	CodexLoginCollection  string `json:"codex_login_collection"`
 	ApproverTimeout       string `json:"approver_timeout"`
+	CodexPersonHint       string `json:"codex_person_hint"`
+	CodexApprover         string `json:"codex_approver"`
 	ReindexInterval       string `json:"reindex_interval"`
 	AuditTTL              string `json:"audit_ttl"`
 	MaxInFlight           int    `json:"max_in_flight"`
@@ -135,7 +137,7 @@ func run(path string, logger *slog.Logger) error {
 	}
 	service, err := secrets.New(state, store, vault, secrets.Options{
 		Tenant: cfg.Tenant, PersonIdentity: cfg.PersonIdentity, Logger: logger,
-		CodexLoginCollection: cfg.CodexLoginCollection, ApproverTimeout: approverTimeout,
+		CodexLoginCollection: cfg.CodexLoginCollection, ApproverTimeout: approverTimeout, CodexPersonHint: cfg.CodexPersonHint, CodexApprover: cfg.CodexApprover,
 		ReindexInterval: reindex, AuditTTL: auditTTL, MaxInFlight: cfg.MaxInFlight,
 	})
 	if err != nil {
