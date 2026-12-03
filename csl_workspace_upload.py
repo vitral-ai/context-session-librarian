@@ -26,6 +26,13 @@ def writer_headers(generation):
     return {'X-Vitral-Session-Writer': str(generation)} if generation else {}
 
 
+def payload(value):
+    """Remove only documented ambient Registry metadata before closed validation."""
+    if isinstance(value, dict):
+        return {key: item for key, item in value.items() if key != 'server_time'}
+    return value
+
+
 def upload_batch(registry, session_id, spool, cursor, headers):
     """Return the next durable cursor, yielding between collector passes.
 
@@ -40,8 +47,8 @@ def upload_batch(registry, session_id, spool, cursor, headers):
         return cursor
     base = workspace_path(session_id)
     batch = objects[cursor:cursor + MISSING_BATCH]
-    response = registry.call('POST', base + '/objects/missing',
-                             body={'ids': batch}, headers=headers)
+    response = payload(registry.call('POST', base + '/objects/missing',
+                                     body={'ids': batch}, headers=headers))
     missing = response.get('missing') if isinstance(response, dict) else None
     if (not isinstance(response, dict) or set(response) != {'missing'} or
             not isinstance(missing, list) or len(missing) > len(batch) or
@@ -51,8 +58,8 @@ def upload_batch(registry, session_id, spool, cursor, headers):
     if not set(missing) <= set(spool.publish['spooled']):
         raise SyncError('workspace_objects_missing')
     for identifier in missing[:UPLOAD_BATCH]:
-        stored = registry.call('PUT', base + '/objects/' + identifier,
-                               binary=spool.object(identifier), headers=headers)
+        stored = payload(registry.call('PUT', base + '/objects/' + identifier,
+                                       binary=spool.object(identifier), headers=headers))
         if (not isinstance(stored, dict) or set(stored) != {'id', 'stored'} or
                 stored['id'] != identifier or type(stored['stored']) is not bool):
             raise SyncError('invalid_server_response')

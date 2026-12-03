@@ -168,7 +168,7 @@ class WorkspaceWorkerTests(unittest.TestCase):
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args): pass
             def respond(self, status, body):
-                body = json.dumps(body).encode()
+                body = json.dumps(dict(body, server_time="2026-12-03T03:30:00Z")).encode()
                 self.send_response(status); self.send_header('Content-Length', str(len(body)))
                 self.end_headers(); self.wfile.write(body)
             def capture(self):
@@ -213,6 +213,7 @@ class WorkspaceWorkerTests(unittest.TestCase):
         self.assertNotEqual(answer['digest'], receipt['request_sha256'])
         self.assertEqual(committed, [manifest])
         self.assertNotIn('synthetic-private-bearer', json.dumps(answer))
+        self.assertNotIn('server_time', answer)
         for method,path,headers in calls:
             self.assertTrue(path.startswith('/session-registry/v1/sessions/codex/'+NATIVE+'/workspace/'))
             self.assertEqual(headers['Authorization'],'Bearer synthetic-private-bearer')

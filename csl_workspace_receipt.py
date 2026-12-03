@@ -4,7 +4,7 @@ import re
 from urllib.parse import urlencode
 
 from csl_sync_state import SyncError
-from csl_workspace_upload import workspace_path
+from csl_workspace_upload import workspace_path, payload
 
 FIELDS = {'request_id', 'request_sha256', 'session_id', 'device_id', 'generation',
           'parent', 'manifest_id', 'pin', 'result', 'committed_at'}
@@ -23,6 +23,7 @@ def valid_time(value):
 
 def validate(receipt, binding):
     """Bind every authority/content field to the durable local intent."""
+    receipt = payload(receipt)
     try:
         if (not isinstance(receipt, dict) or set(receipt) != FIELDS or
                 any(receipt[key] != binding[key] for key in FIELDS - {'result', 'committed_at', 'session_id'}) or

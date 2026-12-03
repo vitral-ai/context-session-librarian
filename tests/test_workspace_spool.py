@@ -155,8 +155,8 @@ class WorkspaceSpoolTests(unittest.TestCase):
             response = None
             def call(inner, method, path, **kwargs):
                 if method == 'POST':
-                    return {'missing': [identifier]}
-                return inner.response
+                    return {'missing': [identifier], 'server_time': '2026-12-03T03:30:00Z'}
+                return dict(inner.response, server_time='2026-12-03T03:30:00Z')
         registry = Registry()
         spool = self.spool()
         for reply in ({}, {'id': 'f' * 64, 'stored': True},

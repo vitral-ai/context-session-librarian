@@ -30,6 +30,15 @@ class WorkspaceReceiptTests(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(SyncError):
                 validate(dict(self.receipt, **changes), self.binding)
 
+    def test_documented_ambient_metadata_does_not_change_durable_receipt(self):
+        ambient = dict(self.receipt, server_time='2026-12-03T03:30:00Z')
+        self.assertEqual(validate(ambient, self.binding), self.receipt)
+        self.assertNotIn('server_time', validate(ambient, self.binding))
+        self.assertIn('server_time', ambient)  # Caller input is not mutated.
+        for change in ({'unexpected': 'extra'}, {'generation': 1}, {'pin': 0}):
+            with self.subTest(change=change), self.assertRaises(SyncError):
+                validate(dict(ambient, **change), self.binding)
+
     def test_exact_readback_never_uses_head_or_republishes(self):
         calls = []
         receipt = self.receipt
