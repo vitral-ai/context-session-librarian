@@ -61,7 +61,7 @@ func run() (string, error) {
 	telemetryHelper := flag.String("machine-telemetry-helper", "", "absolute path to the node-local machine metrics publisher")
 	telemetryPlacement := flag.String("machine-telemetry-placement", "", "comma-separated verified agent=machine overrides")
 	outageLatch := flag.Bool("machine-outage-latch", false, "publish persisted outage state and transitions with the matched telemetry helper")
-	serviceProfile := flag.String("issue-service-user", "", "issue one fixed service user profile (csl-secrets or owner-delegate) locally and exit")
+	serviceProfile := flag.String("issue-service-user", "", "issue one fixed service user profile (csl-secrets, owner-delegate, auth-callout or codex-approver) locally and exit; for codex-approver, -owner-delegate is the approver's registered name")
 	serviceOut := flag.String("out", "", "with -issue-service-user and no -public-key: credentials file to create (0600); with -gen-auth-signing-key: seed file (0640); never overwritten")
 	genAuthKey := flag.Bool("gen-auth-signing-key", false, "with -out: create a new AUTH account signing seed file (0640, never overwritten) and print only its public key")
 	calloutCreds := flag.String("auth-callout-credentials", "", "callout service user credentials in the AUTH account; enables the runtime OIDC exchange")

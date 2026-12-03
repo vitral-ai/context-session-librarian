@@ -36,7 +36,7 @@ func TestServiceUserProfilesAreFixed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantPub := []string{"_INBOX.csl.vi.*.secrets.>", "$JS.API.STREAM.INFO.KV_CSL_STATE",
+	wantPub := []string{"_INBOX.csl.vi.*.secrets.>", "csl.vi.approve.codex", "$JS.API.STREAM.INFO.KV_CSL_STATE",
 		"$JS.API.DIRECT.GET.KV_CSL_STATE.$KV.CSL_STATE.agent.>", "$JS.API.DIRECT.GET.KV_CSL_STATE.$KV.CSL_STATE.revoked.>",
 		"$JS.API.STREAM.INFO.KV_CSL_SECRETS", "$JS.API.DIRECT.GET.KV_CSL_SECRETS.>", "$JS.API.CONSUMER.CREATE.KV_CSL_SECRETS.>",
 		"$JS.API.CONSUMER.DELETE.KV_CSL_SECRETS.>", "$KV.CSL_SECRETS.>"}
@@ -68,6 +68,19 @@ func TestServiceUserProfilesAreFixed(t *testing.T) {
 		!slices.Equal(claims.Sub.Allow, []string{"$SYS.REQ.USER.AUTH"}) || claims.Resp == nil || claims.Resp.MaxMsgs != 1 ||
 		len(claims.Pub.Deny)+len(claims.Sub.Deny) != 0 {
 		t.Fatalf("auth-callout user is not limited to answering authorization requests: %+v", claims.Permissions)
+	}
+	if _, _, err := IssueServiceUser(account, public, ProfileCodexApprover, "vi", "", "", nil); err == nil {
+		t.Fatal("codex-approver without its identity name was issued")
+	}
+	token, _, err = IssueServiceUser(account, public, ProfileCodexApprover, "vi", "codex-approver", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims, _ = jwt.DecodeUserClaims(token)
+	if claims.Name != "codex-approver" || !slices.Equal(claims.Pub.Allow, []string{"csl.vi.ctl.secrets.codex-approver"}) ||
+		!slices.Equal(claims.Sub.Allow, []string{"csl.vi.approve.codex", "_INBOX.csl.vi.codex-approver.>"}) ||
+		claims.Resp == nil || claims.Resp.MaxMsgs != 1 || claims.Expires != 0 {
+		t.Fatalf("codex-approver permissions wrong: pub=%v sub=%v", claims.Pub.Allow, claims.Sub.Allow)
 	}
 }
 

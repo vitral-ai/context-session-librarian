@@ -15,6 +15,12 @@ const (
 	ProfileOwnerDelegate = "owner-delegate"
 	// ProfileAuthCallout is csl-control's callout responder in the AUTH account.
 	ProfileAuthCallout = "auth-callout"
+	// ProfileCodexApprover approves Codex device sign-ins (phase C). It serves
+	// csl-secrets on the approval queue and reads its own plan-account secrets
+	// as the registered identity named by the delegate argument.
+	ProfileCodexApprover = "codex-approver"
+	// CodexApprovalSubject is the queue csl-secrets forwards login.codex to.
+	CodexApprovalSubject = "approve.codex"
 )
 
 // ServiceUserClaims builds the user claims for one fixed profile. delegate
@@ -38,7 +44,7 @@ func ServiceUserClaims(profile, tenant, delegate, publicKey string, domains []st
 		claims.Sub.Allow = jwt.StringList{root + ".ctl.secrets.*", "_INBOX." + root + ".csl-secrets.>",
 			root + ".ctl.secrets.delegated." + delegate}
 		claims.Resp = &jwt.ResponsePermission{MaxMsgs: 1}
-		claims.Pub.Allow = jwt.StringList{"_INBOX." + root + ".*.secrets.>"}
+		claims.Pub.Allow = jwt.StringList{"_INBOX." + root + ".*.secrets.>", root + "." + CodexApprovalSubject}
 		for _, api := range jsAPIPrefixes(domains) {
 			claims.Pub.Allow.Add(
 				api+"STREAM.INFO.KV_CSL_STATE",
@@ -63,8 +69,21 @@ func ServiceUserClaims(profile, tenant, delegate, publicKey string, domains []st
 		claims.Name = "csl-control-callout"
 		claims.Sub.Allow = jwt.StringList{AuthCalloutSubject}
 		claims.Resp = &jwt.ResponsePermission{MaxMsgs: 1}
+	case ProfileCodexApprover:
+		// delegate is the approver's registered identity: csl-secrets grants
+		// and audits its own secret reads under that name.
+		if delegate == "" {
+			return nil, errors.New("codex-approver requires its registered identity name")
+		}
+		claims.Name = delegate
+		// Answers each forwarded approval once (the reply goes back to
+		// csl-secrets, which tells the target); reads its own secrets.
+		claims.Sub.Allow = jwt.StringList{root + "." + CodexApprovalSubject, "_INBOX." + root + "." + delegate + ".>"}
+		claims.Resp = &jwt.ResponsePermission{MaxMsgs: 1}
+		claims.Pub.Allow = jwt.StringList{root + ".ctl.secrets." + delegate}
 	default:
-		return nil, fmt.Errorf("unknown service user profile %q (allowed: %s, %s, %s)", profile, ProfileSecrets, ProfileOwnerDelegate, ProfileAuthCallout)
+		return nil, fmt.Errorf("unknown service user profile %q (allowed: %s, %s, %s, %s)", profile, ProfileSecrets,
+			ProfileOwnerDelegate, ProfileAuthCallout, ProfileCodexApprover)
 	}
 	claims.Tags = jwt.TagList{"service:" + profile}
 	return claims, nil
