@@ -46,6 +46,9 @@ class HTTP:
     def request_created(self, request):
         """No-op boundary; workload evidence is explicitly enabled in its worker."""
 
+    def error_metadata(self, failure, detail):
+        """Optional boundary for a subclass to retain validated public metadata."""
+
     def request(self, url, method='GET', *, data=None, headers=None, retry=False):
         for attempt in range(self.attempts if retry else 1):
             try:
@@ -71,7 +74,7 @@ class HTTP:
                     code = detail.get('code') if isinstance(detail, dict) else detail
                     delay = detail.get('retry_after_seconds') if isinstance(detail, dict) else None
                 except (ValueError, UnicodeError, AttributeError):
-                    code, delay = None, None
+                    code, delay, detail = None, None, None
                 finally:
                     error.close()
                 if not isinstance(code, str) or code not in self.error_codes:
@@ -79,6 +82,7 @@ class HTTP:
                 transient = error.code in (408, 429, 500, 502, 503, 504)
                 delay = min(max(float(delay), 0), 30) if type(delay) in (float, int) else None
                 failure = SyncError(code, status=error.code, retryable=transient, retry_after=delay)
+                self.error_metadata(failure, detail)
             except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException):
                 failure = SyncError('registry_unavailable', retryable=True)
             if not retry or not failure.retryable or attempt + 1 >= self.attempts:
@@ -86,12 +90,18 @@ class HTTP:
             self.sleep(failure.retry_after if failure.retry_after is not None else min(2 ** attempt, 8))
 
 
-    def download(self, url, headers, sink, limit):
+    def download(self, url, headers, sink, limit, *, response_headers=None):
         """Stream one bounded binary body (never JSON-decoded, never logged)."""
         try:
             request = urllib.request.Request(url, method='GET', headers=headers or {})
             self.request_created(request)
             with self.opener.open(request, timeout=self.timeout) as response:
+                if response_headers is not None:
+                    # Only explicit public metadata requested by the caller;
+                    # never relay arbitrary response headers to another process.
+                    for name in tuple(response_headers):
+                        values = response.headers.get_all(name, [])
+                        response_headers[name] = values[0] if len(values) == 1 else None
                 total = 0
                 while True:
                     chunk = response.read(1024 * 1024)
@@ -150,7 +160,7 @@ class Registry:
                     raise
                 self.tokens.access_token(force_refresh=True)
 
-    def download(self, path, sink, limit, *, headers=None):
+    def download(self, path, sink, limit, *, headers=None, response_headers=None):
         """GET a binary body with the signed-in device's own access token."""
         if not path.startswith('/'):
             raise SyncError('invalid_registry_path')
@@ -159,7 +169,8 @@ class Registry:
         for auth_attempt in range(2):
             headers['Authorization'] = 'Bearer ' + self.tokens.access_token()
             try:
-                return self.http.download(self.endpoint + path, headers, sink, limit)
+                options = {'response_headers': response_headers} if response_headers is not None else {}
+                return self.http.download(self.endpoint + path, headers, sink, limit, **options)
             except SyncError as error:
                 if error.code == 'session_revoked':
                     self.tokens.revoke_locally()
