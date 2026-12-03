@@ -665,7 +665,13 @@ class MachineTests(unittest.TestCase):
             self.assertEqual(self.apply('onboard', 'claude', name='lead-fork', thread=reply['session'])['state'], 'ready')
         self.assertEqual(read_private(self.config)['agents']['lead-fork']['claude_config'], str(self.profile))
         # A fork whose enrollment failed is discarded: session stopped, transcript removed.
-        with patch('subprocess.run') as run:
+        unrelated = subprocess.CompletedProcess([], 0, stdout='/usr/bin/vim notes.txt\n')
+        with patch('subprocess.run', return_value=unrelated) as run:
+            self.machine.discard_fork('lead-fork', str(uuid.uuid4()))
+        self.assertFalse(any(call.args[0][-1] == 'kill-server' for call in run.call_args_list),
+                         'a tmux server not running this fork is left alone')
+        ours = subprocess.CompletedProcess([], 0, stdout=f'claude --resume {reply["session"]}\n')
+        with patch('subprocess.run', return_value=ours) as run:
             self.assertEqual(self.machine.apply(encode({'action': 'fork_discard', 'name': 'lead-fork',
                                                         'session': reply['session']}).encode())['state'], 'ready')
         self.assertFalse(copy.exists())

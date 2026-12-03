@@ -676,7 +676,11 @@ class Machine:
         session = identifier(session)
         tmux = shutil.which('tmux')
         if tmux:
-            subprocess.run([tmux, '-L', name, 'kill-server'], timeout=10, capture_output=True)
+            # Only stop the server this fork started: its pane runs claude --resume <session>.
+            panes = subprocess.run([tmux, '-L', name, 'list-panes', '-a', '-F', '#{pane_start_command}'],
+                                   timeout=10, capture_output=True, text=True)
+            if panes.returncode == 0 and session in panes.stdout:
+                subprocess.run([tmux, '-L', name, 'kill-server'], timeout=10, capture_output=True)
         rows = self.connector.store.rows('SELECT profile FROM nats_forked_profiles WHERE session=?', (session,))
         if rows and Path(rows[0]['profile']) in self.claude_configs:
             for transcript in (Path(rows[0]['profile']) / 'projects').glob(f'*/{session}.jsonl'):
