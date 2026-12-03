@@ -40,5 +40,3 @@ def registration_environment(state, registry):
         return settings.get('environment')
     binding = record['binding']
     return binding['environment_id'] if binding else state.get('settings', {}).get('environment')
-
-
