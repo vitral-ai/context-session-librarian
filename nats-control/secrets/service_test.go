@@ -839,3 +839,66 @@ func TestServiceLoginCodexPersonNotice(t *testing.T) {
 	}
 	h.assertAuditClean()
 }
+
+func TestServiceLoginCodexRequestIDIsolation(t *testing.T) {
+	h := newHarness(t)
+	h.putState("agent.codex-approver", map[string]any{"role": "worker", "cli": "none", "machine": "approver", "kind": "machine"})
+	h.setup()
+	if _, err := h.service.Subscribe(h.conn); err != nil {
+		t.Fatal(err)
+	}
+	release := make(chan struct{})
+	forwarded := make(chan string, 4)
+	approver, err := h.conn.Subscribe("csl.vi.approve.codex", func(msg *nats.Msg) {
+		var request approverRequest
+		_ = json.Unmarshal(msg.Data, &request)
+		forwarded <- request.Target
+		<-release
+		_ = msg.Respond([]byte(`{"state":"failed","message":"stopped"}`))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer approver.Unsubscribe()
+	h.expect("owner", map[string]any{"op": "admin.role.put", "role": "codex-approve", "grants": []map[string]string{{"collection": "codex-login", "mode": "use"}}}, "")
+	for _, identity := range []string{"runner", "other"} {
+		h.expect("owner", map[string]any{"op": "admin.assign.add", "identity": identity, "role": "codex-approve"}, "")
+	}
+	runnerInbox, _ := h.conn.SubscribeSync("_INBOX.csl.vi.runner.secrets.req-same1")
+	otherInbox, _ := h.conn.SubscribeSync("_INBOX.csl.vi.other.secrets.req-same1")
+	_ = h.conn.Flush()
+	h.expect("runner", map[string]any{"op": "login.codex", "code": "ABCD-12345", "request_id": "req-same1"}, "")
+	if target := <-forwarded; target != "runner" {
+		t.Fatalf("forwarded for %s", target)
+	}
+	// The same id from another caller (or the same caller) is refused while pending.
+	h.expect("other", map[string]any{"op": "login.codex", "code": "ABCD-12345", "request_id": "req-same1"}, ReasonBadRequest)
+	h.expect("runner", map[string]any{"op": "login.codex", "code": "ABCD-12345", "request_id": "req-same1"}, ReasonBadRequest)
+	// The refused attempt did not disturb the route: the notice reaches runner only.
+	if reply := h.call("codex-approver", map[string]any{"op": "login.codex.notice", "request_id": "req-same1", "page": "cloudflare", "wait_seconds": 60}); reply["error"] != nil {
+		t.Fatalf("notice: %v", reply)
+	}
+	if _, err := runnerInbox.NextMsg(5 * time.Second); err != nil {
+		t.Fatalf("runner missed its notice: %v", err)
+	}
+	if msg, err := otherInbox.NextMsg(300 * time.Millisecond); err == nil {
+		t.Fatalf("notice crossed to other: %s", msg.Data)
+	}
+	close(release)
+	if _, err := runnerInbox.NextMsg(5 * time.Second); err != nil {
+		t.Fatalf("runner missed its result: %v", err)
+	}
+	// Once finished, the id is free again.
+	time.Sleep(50 * time.Millisecond)
+	if reply := h.call("codex-approver", map[string]any{"op": "login.codex.notice", "request_id": "req-same1", "page": "cloudflare", "wait_seconds": 60}); reply["error"] != ReasonBadRequest {
+		t.Fatalf("finished id still routed: %v", reply)
+	}
+	// releasePending never drops another caller's entry.
+	h.service.pending["req-held1"] = "runner"
+	h.service.releasePending("req-held1", "other")
+	if h.service.pending["req-held1"] != "runner" {
+		t.Fatal("cleanup dropped another caller's pending login")
+	}
+	delete(h.service.pending, "req-held1")
+	h.assertAuditClean()
+}

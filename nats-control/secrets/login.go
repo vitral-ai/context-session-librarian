@@ -63,22 +63,28 @@ func (s *Service) loginCodex(ctx context.Context, caller string, request Request
 	default:
 		return refuse(ReasonUnavailable, "too many pending Codex logins, retry")
 	}
+	// Reserve the request id atomically: a second login with an id that is
+	// still pending is refused, so notices and cleanup never cross callers.
+	s.pendMu.Lock()
+	if _, taken := s.pending[request.RequestID]; taken {
+		s.pendMu.Unlock()
+		<-s.logins
+		return refuse(ReasonBadRequest, "request_id is already pending; use a new one")
+	}
+	s.pending[request.RequestID] = caller
+	s.pendMu.Unlock()
 	if refusal := s.intent(ctx); refusal != nil {
+		s.releasePending(request.RequestID, caller)
 		<-s.logins
 		return refusal
 	}
-	s.pendMu.Lock()
-	s.pending[request.RequestID] = caller
-	s.pendMu.Unlock()
 	go s.forwardLogin(caller, request)
 	return PendingReply{V: ProtocolVersion, RequestID: request.RequestID, Pending: true}
 }
 
 func (s *Service) forwardLogin(caller string, request Request) {
 	defer func() {
-		s.pendMu.Lock()
-		delete(s.pending, request.RequestID)
-		s.pendMu.Unlock()
+		s.releasePending(request.RequestID, caller)
 		<-s.logins
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), s.opts.ApproverTimeout)
@@ -167,4 +173,13 @@ func (s *Service) loginNotice(ctx context.Context, caller string, request Reques
 		return s.unavailable("notice delivery", err)
 	}
 	return OK{V: ProtocolVersion, OK: true}
+}
+
+// releasePending drops a pending login only if it is still the caller's.
+func (s *Service) releasePending(requestID, caller string) {
+	s.pendMu.Lock()
+	defer s.pendMu.Unlock()
+	if s.pending[requestID] == caller {
+		delete(s.pending, requestID)
+	}
 }
