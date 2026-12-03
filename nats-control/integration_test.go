@@ -1171,6 +1171,22 @@ func TestOperatorMode(t *testing.T) {
 		}
 		newer := send(now)
 		older := send(now.Add(-time.Second))
+		call(pairSender, "ctl.settings.pair-worker-a", map[string]string{"delivery": "grouped:15"}, "")
+		heldEntries, err := service.messages(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		groups := map[string][]messageEntry{}
+		service.mu.Lock()
+		_, err = service.teamStatus(ctx, heldEntries, groups, service.clock())
+		service.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		sections := groups["pair-worker-a"]
+		if len(sections) != 1 || strings.Count(sections[0].record.Envelope.Body, "held  pair-worker-b  since ") != 1 {
+			t.Fatalf("expected one Team Status line for both open holds: %+v", sections)
+		}
 		var list struct{ Pending []pendingPair }
 		raw := call(sender, "ctl.pairs.sender", pairRequest{Action: "list", Pending: true}, "")
 		if err := json.Unmarshal(raw, &list); err != nil || len(list.Pending) != 1 || list.Pending[0].Count != 2 {
@@ -1220,7 +1236,35 @@ func TestOperatorMode(t *testing.T) {
 		if state, _, err := readState[messageState](ctx, service.state, "msg."+denied.ID); err != nil || state.State != "dropped" {
 			t.Fatalf("denied hold state=%s err=%v", state.State, err)
 		}
+		readDrop := func(id, reason string) messageRecord {
+			t.Helper()
+			noticeID := stableID("held.dropped." + id)
+			notice, _, err := readState[messageRecord](ctx, service.state, "message."+noticeID)
+			if err != nil || notice.Envelope.To != "pair-worker-a" || notice.Sequence == 0 ||
+				notice.Envelope.Urgency != "urgent" || !strings.Contains(notice.Envelope.Body, "pair-worker-a -> pair-worker-b") ||
+				!strings.Contains(notice.Envelope.Body, reason+". Coordinators asked: sender.") {
+				t.Fatalf("expected exact urgent drop notice despite grouped mode: %+v, %v", notice, err)
+			}
+			msg, err := service.stream.GetMsg(ctx, notice.Sequence)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var envelope Envelope
+			if err := json.Unmarshal(msg.Data, &envelope); err != nil || envelope.ID != noticeID || envelope.Kind != "system" {
+				t.Fatalf("expected standalone system delivery: %+v, %v", envelope, err)
+			}
+			return notice
+		}
+		deniedNotice := readDrop(denied.ID, "approval was denied")
+		call(sender, "ctl.pairs.sender", deny, "")
+		if retry := readDrop(denied.ID, "approval was denied"); retry.Sequence != deniedNotice.Sequence {
+			t.Fatal("denial retry published a second notice")
+		}
 		expiring := send(now)
+		requestKey := "pair-request.pair-worker-a.pair-worker-b"
+		if err := service.state.Delete(ctx, requestKey); err != nil {
+			t.Fatal(err)
+		}
 		entries, err = service.messages(ctx)
 		if err != nil {
 			t.Fatal(err)
@@ -1235,10 +1279,8 @@ func TestOperatorMode(t *testing.T) {
 		if err != nil || state.State != "dropped" {
 			t.Fatalf("expired hold state=%s err=%v", state.State, err)
 		}
-		if notice, _, err := readState[messageRecord](ctx, service.state, "message."+stableID("held.dropped."+expiring.ID)); err != nil ||
-			notice.Envelope.To != "pair-worker-a" || notice.Sequence == 0 {
-			t.Fatalf("missing expiry notice: %v", err)
-		}
+		readDrop(expiring.ID, "approval expired")
+		call(pairSender, "ctl.settings.pair-worker-a", map[string]string{"delivery": "immediate"}, "")
 
 		call(sender, "ctl.pairs.sender", allow, "")
 		call(pairRecipient, "ctl.settings.pair-worker-b", map[string]string{"delivery": "grouped:15"}, "")

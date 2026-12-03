@@ -54,17 +54,18 @@ type Envelope struct {
 }
 
 type messageRecord struct {
-	Envelope         Envelope  `json:"envelope"`
-	Fingerprint      string    `json:"fingerprint,omitempty"`
-	AcceptedAt       time.Time `json:"accepted_at"`
-	ReadyAt          time.Time `json:"ready_at"`
-	Sequence         uint64    `json:"sequence,omitempty"`
-	PublishFrom      uint64    `json:"publish_from,omitempty"`
-	HeldUntil        time.Time `json:"held_until,omitzero"`
-	OnboardKey       string    `json:"onboard_key,omitempty"`
-	OnboardAbandoned bool      `json:"onboard_abandoned,omitempty"`
-	CheckCaller      string    `json:"check_caller,omitempty"`
-	TeamSlot         time.Time `json:"team_slot,omitzero"`
+	Envelope         Envelope         `json:"envelope"`
+	Fingerprint      string           `json:"fingerprint,omitempty"`
+	AcceptedAt       time.Time        `json:"accepted_at"`
+	ReadyAt          time.Time        `json:"ready_at"`
+	Sequence         uint64           `json:"sequence,omitempty"`
+	PublishFrom      uint64           `json:"publish_from,omitempty"`
+	HeldUntil        time.Time        `json:"held_until,omitzero"`
+	HeldApproval     *approvalRequest `json:"held_approval,omitempty"`
+	OnboardKey       string           `json:"onboard_key,omitempty"`
+	OnboardAbandoned bool             `json:"onboard_abandoned,omitempty"`
+	CheckCaller      string           `json:"check_caller,omitempty"`
+	TeamSlot         time.Time        `json:"team_slot,omitzero"`
 
 	TeamOffline   map[string]time.Time `json:"team_offline,omitempty"`
 	TeamStillOnly bool                 `json:"team_still_only,omitempty"`
@@ -258,7 +259,7 @@ func (s *Service) send(ctx context.Context, caller string, body []byte) (deliver
 		if err != nil || state.State == "dropped" {
 			return record.receipt(state.State, state.timestamps(record.AcceptedAt)), err
 		}
-		if err := s.requestPairApproval(ctx, record, s.clock().UTC()); err != nil {
+		if err := s.requestPairApproval(ctx, messageEntry{record, revision}, s.clock().UTC()); err != nil {
 			return deliveryReceipt{}, err
 		}
 	} else if record.Sequence == 0 && allowed {
@@ -545,6 +546,7 @@ func (s *Service) finishPublication(ctx context.Context, record messageRecord, r
 	}
 	record.Sequence = sequence
 	record.HeldUntil = time.Time{}
+	record.HeldApproval = nil
 	if _, err := s.writeExpiring(ctx, "message."+record.Envelope.ID, record, revision, messageAge); err != nil {
 		return err
 	}

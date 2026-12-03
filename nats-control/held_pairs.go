@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
@@ -30,14 +31,18 @@ func pairDenialKey(a, b string) string {
 	return "pair-denial." + min(a, b) + "." + max(a, b)
 }
 
-func (s *Service) requestPairApproval(ctx context.Context, record messageRecord, now time.Time) error {
+func (s *Service) requestPairApproval(ctx context.Context, entry messageEntry, now time.Time) error {
+	record := entry.record
 	if !now.Before(record.HeldUntil) {
 		return nil
 	}
 	env := record.Envelope
 	key := "pair-request." + min(env.From, env.To) + "." + max(env.From, env.To)
-	request, _, err := readState[approvalRequest](ctx, s.state, key)
-	if errors.Is(err, jetstream.ErrKeyNotFound) {
+	if record.HeldApproval != nil {
+		return s.publishPairApproval(ctx, key, *record.HeldApproval)
+	}
+	request, revision, err := readState[approvalRequest](ctx, s.state, key)
+	if errors.Is(err, jetstream.ErrKeyNotFound) || (err == nil && !now.Before(request.At.Add(pairHold))) {
 		request = approvalRequest{At: now, From: env.From, To: env.To}
 		for _, name := range []string{env.From, env.To} {
 			agent, _, err := readState[Agent](ctx, s.state, "agent."+name)
@@ -58,11 +63,23 @@ func (s *Service) requestPairApproval(ctx context.Context, record messageRecord,
 		}
 		slices.Sort(request.Recipients)
 		request.Recipients = slices.Compact(request.Recipients)
-		_, err = s.writeExpiring(ctx, key, request, 0, pairHold)
+		_, err = s.writeExpiring(ctx, key, request, revision, messageAge)
 	}
 	if err != nil {
 		return err
 	}
+	record.HeldApproval = &request
+	if _, err := s.writeExpiring(ctx, "message."+env.ID, record, entry.revision, messageAge); err != nil {
+		return err
+	}
+	return s.publishPairApproval(ctx, key, request)
+}
+
+func pairApprovalNoticeID(key string, request approvalRequest, recipient string) string {
+	return stableID(key + "." + request.At.Format(time.RFC3339Nano) + "." + recipient)
+}
+
+func (s *Service) publishPairApproval(ctx context.Context, key string, request approvalRequest) error {
 	body := fmt.Sprintf("Pair %s -> %s is awaiting approval. Approve with: csl agents allow %s %s", request.From, request.To, request.From, request.To)
 	for _, recipient := range request.Recipients {
 		active, err := s.deliveryAgent(ctx, recipient)
@@ -72,7 +89,7 @@ func (s *Service) requestPairApproval(ctx context.Context, record messageRecord,
 		if !active {
 			continue
 		}
-		id := stableID(key + "." + request.At.Format(time.RFC3339Nano) + "." + recipient)
+		id := pairApprovalNoticeID(key, request, recipient)
 		notice := serviceEnvelope(id, recipient, "system", body, request.At)
 		notice.Urgency = "urgent"
 		if err := s.recordServiceMessage(ctx, notice); err != nil {
@@ -173,13 +190,12 @@ func (s *Service) advanceHeldPair(ctx context.Context, entry messageEntry, now t
 			return err
 		}
 		if active {
-			body := fmt.Sprintf("Held message %s for %s -> %s was dropped because approval was denied or expired.", env.ID, env.From, env.To)
-			notice := serviceEnvelope(stableID("held.dropped."+env.ID), env.From, "system", body, now)
-			if err := s.recordServiceMessage(ctx, notice); err != nil {
+			if err := s.notifyHeldDrop(ctx, record, state, now); err != nil {
 				return err
 			}
 		}
 		record.HeldUntil = time.Time{}
+		record.HeldApproval = nil
 		_, err = s.writeExpiring(ctx, "message."+env.ID, record, entry.revision, messageAge)
 		return err
 	}
@@ -195,7 +211,7 @@ func (s *Service) advanceHeldPair(ctx context.Context, entry messageEntry, now t
 		if err := s.ensureMessageState(ctx, record); err != nil {
 			return err
 		}
-		return s.requestPairApproval(ctx, record, now)
+		return s.requestPairApproval(ctx, entry, now)
 	}
 	if !confirmed[pairKey] {
 		if err := s.config.VerifyPairs(ctx, []PairReadback{{pairKey, pairRev, true}}); err != nil {
@@ -212,4 +228,50 @@ func (s *Service) advanceHeldPair(ctx context.Context, entry messageEntry, now t
 		return err
 	}
 	return s.publishRecord(ctx, record, entry.revision)
+}
+
+func (s *Service) notifyHeldDrop(ctx context.Context, record messageRecord, state messageState, now time.Time) error {
+	env := record.Envelope
+	key := "pair-request." + min(env.From, env.To) + "." + max(env.From, env.To)
+	request := record.HeldApproval
+	if request == nil {
+		legacy, _, err := readState[approvalRequest](ctx, s.state, key)
+		if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+			return err
+		}
+		if err == nil && legacy.At.Before(record.HeldUntil) && legacy.At.After(record.AcceptedAt.Add(-pairHold)) {
+			request = &legacy
+		}
+	}
+	var asked []string
+	if request != nil {
+		for _, recipient := range request.Recipients {
+			notified, _, err := readState[messageRecord](ctx, s.state, "message."+pairApprovalNoticeID(key, *request, recipient))
+			if errors.Is(err, jetstream.ErrKeyNotFound) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if notified.Sequence != 0 {
+				asked = append(asked, recipient)
+			}
+		}
+	}
+	at := now
+	if state.State == "dropped" {
+		at = state.At
+	}
+	reason := "approval was denied"
+	if !at.Before(record.HeldUntil) {
+		reason = "approval expired"
+	}
+	coordinators := strings.Join(asked, ", ")
+	if coordinators == "" {
+		coordinators = "none recorded"
+	}
+	body := fmt.Sprintf("Held message %s for %s -> %s was dropped: %s. Coordinators asked: %s.", env.ID, env.From, env.To, reason, coordinators)
+	notice := serviceEnvelope(stableID("held.dropped."+env.ID), env.From, "system", body, at)
+	notice.Urgency = "urgent"
+	return s.recordServiceMessage(ctx, notice)
 }
