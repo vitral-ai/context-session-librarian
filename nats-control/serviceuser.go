@@ -29,11 +29,12 @@ func ServiceUserClaims(profile, tenant, delegate, publicKey string, domains []st
 	claims := jwt.NewUserClaims(publicKey)
 	switch profile {
 	case ProfileSecrets:
-		claims.Name = "csl-secrets"
-		claims.Sub.Allow = jwt.StringList{root + ".ctl.secrets.*", "_INBOX." + root + ".csl-secrets.>"}
-		if delegate != "" {
-			claims.Sub.Allow.Add(root + ".ctl.secrets.delegated." + delegate)
+		if delegate == "" {
+			return nil, errors.New("csl-secrets requires the owner delegate name (its secrets route)")
 		}
+		claims.Name = "csl-secrets"
+		claims.Sub.Allow = jwt.StringList{root + ".ctl.secrets.*", "_INBOX." + root + ".csl-secrets.>",
+			root + ".ctl.secrets.delegated." + delegate}
 		claims.Resp = &jwt.ResponsePermission{MaxMsgs: 1}
 		claims.Pub.Allow = jwt.StringList{"_INBOX." + root + ".*.secrets.>"}
 		for _, api := range jsAPIPrefixes(domains) {

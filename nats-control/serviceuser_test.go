@@ -22,6 +22,9 @@ func TestServiceUserProfilesAreFixed(t *testing.T) {
 		!strings.Contains(err.Error(), "csl-secrets") {
 		t.Fatalf("unknown profile not refused with the allowed list: %v", err)
 	}
+	if _, _, err := IssueServiceUser(account, public, ProfileSecrets, "vi", "", "", nil); err == nil {
+		t.Fatal("csl-secrets without the delegate route was issued")
+	}
 	if _, _, err := IssueServiceUser(account, public, ProfileOwnerDelegate, "vi", "", "", nil); err == nil {
 		t.Fatal("owner-delegate without a delegate name was issued")
 	}
