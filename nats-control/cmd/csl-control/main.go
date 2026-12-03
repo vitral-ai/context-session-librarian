@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/url"
@@ -60,7 +61,13 @@ func run() (string, error) {
 	telemetryHelper := flag.String("machine-telemetry-helper", "", "absolute path to the node-local machine metrics publisher")
 	telemetryPlacement := flag.String("machine-telemetry-placement", "", "comma-separated verified agent=machine overrides")
 	outageLatch := flag.Bool("machine-outage-latch", false, "publish persisted outage state and transitions with the matched telemetry helper")
+	serviceProfile := flag.String("issue-service-user", "", "issue one fixed service user profile (csl-secrets or owner-delegate) locally and exit")
+	serviceOut := flag.String("out", "", "with -issue-service-user and no -public-key: credentials file to create (0600, never overwritten)")
+	servicePublic := flag.String("public-key", "", "with -issue-service-user: user public key; prints only the signed JWT")
 	flag.Parse()
+	if *serviceProfile != "" {
+		return *tenant, issueServiceUser(*serviceProfile, *tenant, *account, *signerFile, *ownerDelegate, *servicePublic, *serviceOut, *domains)
+	}
 	placement, err := parseTelemetryPlacement(*telemetryPlacement)
 	if err != nil {
 		return *tenant, err
@@ -304,4 +311,62 @@ func trim(seed []byte) []byte {
 		seed = seed[:len(seed)-1]
 	}
 	return seed
+}
+
+// issueServiceUser runs on the host that will use the credential. The seed is
+// generated here and written only to a new 0600 file; stdout carries the
+// public key and permissions, or the JWT when the caller kept its own seed.
+func issueServiceUser(profile, tenant, account, signerFile, delegate, publicKey, out, domains string) error {
+	if signerFile == "" || !nkeys.IsValidPublicAccountKey(account) {
+		return errors.New("-issue-service-user requires -signer-file and -account")
+	}
+	if (publicKey == "") == (out == "") {
+		return errors.New("give exactly one of -out (generate here) or -public-key (sign only)")
+	}
+	seed, err := os.ReadFile(signerFile)
+	if err != nil {
+		return errors.New("unable to read the account signing seed")
+	}
+	defer clear(seed)
+	signer, err := nkeys.FromSeed(trim(seed))
+	if err != nil {
+		return errors.New("invalid account signing seed")
+	}
+	defer signer.Wipe()
+	var domainList []string
+	if domains != "" {
+		domainList = strings.Split(domains, ",")
+	}
+	token, userSeed, err := control.IssueServiceUser(signer, account, profile, tenant, delegate, publicKey, domainList)
+	if err != nil {
+		return err
+	}
+	defer clear(userSeed)
+	claims, err := jwt.DecodeUserClaims(token)
+	if err != nil {
+		return err
+	}
+	if publicKey != "" {
+		fmt.Println(token)
+		return nil
+	}
+	config, err := jwt.FormatUserConfig(token, userSeed)
+	if err != nil {
+		return err
+	}
+	defer clear(config)
+	file, err := os.OpenFile(out, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return fmt.Errorf("unable to create %s (it must not exist): %w", out, err)
+	}
+	if _, err := file.Write(config); err != nil {
+		file.Close()
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	fmt.Printf("issued %s user %s\npub: %s\nsub: %s\n", profile, claims.Subject,
+		strings.Join(claims.Pub.Allow, " "), strings.Join(claims.Sub.Allow, " "))
+	return nil
 }
