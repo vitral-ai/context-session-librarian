@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.5.18
+
+- Treat the workspace store's unsettled move-pin limit as a terminal,
+  request-bound `workspace_pin_limit` refusal, preserving its original digest.
+- Retry ordinary writer revision conflicts with exact durable snapshot/writer
+  checks, unchanged requests and a three-attempt bound. Drift and exhausted
+  attempts preserve the existing local intent and fence.
+- Retry account-busy refusals for writer preflight/readback and fixed writer
+  calls with Retry-After and jitter. A shared budget admits at most eight
+  Registry submissions within 45 seconds, including mixed errors and credential
+  refresh. Credential recovery keeps its own timeout; no Registry retry follows
+  expiry, and refresh is skipped when no retry remains.
+- Inherit the agent fork command and fork startup/cleanup fixes, delegated
+  read-only status, identity-kind and person-key enrollment/renewal support,
+  runtime OIDC exchange, runtime/machine client configuration and clearer
+  secrets-service refusal messages merged since v0.5.17.
+
+Workspace transfer requires the paired Host and Registry release; publishing CSL
+alone does not enable workspace storage or commission installed services.
+
 ## 0.5.17
 
 - Add watcher-mediated workspace-push and workspace-fetch for the installed Host.
