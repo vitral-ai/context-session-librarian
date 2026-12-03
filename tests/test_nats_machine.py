@@ -549,7 +549,11 @@ class MachineTests(unittest.TestCase):
         outside.mkdir()
         self.machine.remove_mailbox('worker', outside)
         self.assertTrue(outside.is_dir(), 'a mailbox outside the CSL mailbox directory is untouched')
-        self.assertEqual(self.apply('offboard', 'claude')['state'], 'ready')
+        # A session the fork flow started (tmux -L worker running claude --resume <session>) is stopped.
+        started = subprocess.CompletedProcess([], 0, stdout=f'/usr/bin/claude --resume {self.thread}\n')
+        with patch('shutil.which', return_value='/usr/bin/tmux'), patch('subprocess.run', return_value=started) as run:
+            self.assertEqual(self.apply('offboard', 'claude')['state'], 'ready')
+        self.assertTrue(any(call.args[0][-1] == 'kill-server' and 'worker' in call.args[0] for call in run.call_args_list))
         for event, groups in read_private(settings)['hooks'].items():
             self.assertEqual(groups, unrelated['hooks'].get(event, []))
         self.assertFalse(mailbox.exists(), 'offboard removes the CSL mailbox')
