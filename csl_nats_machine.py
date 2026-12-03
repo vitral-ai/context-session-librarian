@@ -335,6 +335,7 @@ class Machine:
         if not self.launcher.is_file():
             raise BridgeError('Machine provisioning requires a CSL launcher')
         self.step = 'validate'
+        self.forked_profiles = {}
         with self.connector.store.transaction() as db:
             db.execute('''CREATE TABLE IF NOT EXISTS nats_provisioning
                 (name TEXT PRIMARY KEY, action TEXT NOT NULL, endpoint TEXT NOT NULL)''')
@@ -471,8 +472,60 @@ class Machine:
         except APPLY_ERRORS:
             return {'state': 'failed', 'step': self.step}
 
+    def fork(self, name, new_name):
+        """Fork the source agent's native session on this machine; returns the new session id.
+
+        Codex forks on the shared app server with full access, as agent forks
+        are reopened. Claude copies the source transcript in the source's
+        Claude config under a new session id, like a native session fork."""
+        raw = read_private(self.receivers.path)
+        source = raw['agents'].get(name)
+        if not source:
+            raise BridgeError('Fork source has no mapping on this machine')
+        session = identifier(source['session'])
+        if source.get('cli') != 'claude':
+            self.step = 'native_fork'
+            result = self.connector.ready().call('thread/fork', {
+                'threadId': session, 'sandbox': 'danger-full-access', 'approvalPolicy': 'never',
+            }, timeout=10)
+            forked = identifier(result['thread']['id'])
+            if forked == session:
+                raise BridgeError('Native fork returned the source thread')
+            return forked
+        from csl_claude import rewrite
+        from csl_transfer import read_records
+        import uuid
+
+        self.step = 'transcript_fork'
+        profile = Path(source['claude_config']).expanduser()
+        matches = list((profile / 'projects').glob(f'*/{session}.jsonl'))
+        if len(matches) != 1:
+            raise BridgeError('Expected one source transcript for the fork')
+        forked = str(uuid.uuid4())
+        target = matches[0].with_name(forked + '.jsonl')
+        with matches[0].open('rb') as stream:
+            records = list(read_records(stream))
+        lines = []
+        for record in records:
+            cwd = record.get('cwd')
+            copied = rewrite(record, forked, cwd, session) if cwd is not None else rewrite(record, forked, '', session)
+            if copied is not None:
+                if cwd is None:
+                    copied.pop('cwd', None)
+                lines.append(encode(copied) + '\n')
+        descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:
+            stream.write(''.join(lines))
+        self.forked_profiles[forked] = profile
+        return forked
+
     def apply_request(self, request):
         action, name = request['action'], agent_name(request['name'], registration=True)
+        if action == 'fork':
+            if set(request) != {'action', 'name', 'as'}:
+                raise BridgeError('Unexpected fork fields')
+            agent_name(request['as'], registration=True)
+            return {'state': 'ready', 'step': 'forked', 'session': self.fork(name, request['as'])}
         if action not in ('onboard', 'offboard'):
             raise BridgeError('Unsupported machine provisioning action')
         if request['cli'] not in ('codex', 'claude'):
@@ -513,7 +566,8 @@ class Machine:
         endpoint = {'cli': cli, 'session': session, 'credentials': str(credentials)}
         self.step = 'native_binding'
         if cli == 'claude':
-            profile = Path(previous['claude_config']).expanduser() if previous else self.claude_profile(session)
+            profile = (Path(previous['claude_config']).expanduser() if previous
+                       else self.forked_profiles.get(session) or self.claude_profile(session))
             mailbox = Path(previous['mailbox_home']).expanduser() if previous else self.mailbox_dir / name
             endpoint.update(claude_config=str(profile), mailbox_home=str(mailbox))
         else:
