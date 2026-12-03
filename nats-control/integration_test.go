@@ -25,7 +25,9 @@ import (
 )
 
 func TestOperatorMode(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	// All operator-mode subtests share one broker and context. Leave time for
+	// the entire suite under the hosted race detector.
+	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
 	defer cancel()
 	broker := localBroker(t)
 	url, account := broker.url, broker.account
