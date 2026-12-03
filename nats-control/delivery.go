@@ -20,9 +20,13 @@ type messageEntry struct {
 }
 
 func (s *Service) visitSnapshot(ctx context.Context, filter string, visit func(jetstream.KeyValueEntry) error) error {
+	return s.visitStateSnapshot(ctx, []string{filter}, visit, jetstream.IgnoreDeletes())
+}
+
+func (s *Service) visitStateSnapshot(ctx context.Context, filters []string, visit func(jetstream.KeyValueEntry) error, opts ...jetstream.WatchOpt) error {
 	// The initial snapshot carries both values and revisions in one ordered
 	// delivery. Stop at its completion marker without subscribing to changes.
-	snapshot, err := s.state.WatchFiltered(ctx, []string{filter}, jetstream.IgnoreDeletes())
+	snapshot, err := s.state.WatchFiltered(ctx, filters, opts...)
 	if err != nil {
 		return err
 	}
@@ -77,13 +81,17 @@ func (s *Service) messages(ctx context.Context) ([]messageEntry, error) {
 	if err != nil {
 		return nil, err
 	}
+	sortMessageEntries(entries)
+	return entries, nil
+}
+
+func sortMessageEntries(entries []messageEntry) {
 	slices.SortFunc(entries, func(a, b messageEntry) int {
 		if order := a.record.AcceptedAt.Compare(b.record.AcceptedAt); order != 0 {
 			return order
 		}
 		return strings.Compare(a.record.Envelope.ID, b.record.Envelope.ID)
 	})
-	return entries, nil
 }
 
 func (s *Service) pendingUrgent(ctx context.Context) (map[string]int, error) {
@@ -680,9 +688,13 @@ func (s *Service) Tick(ctx context.Context) error {
 }
 
 func (s *Service) deliveryTick(ctx context.Context) error {
+	snapshot, err := s.collectDeliverySnapshot(ctx)
+	if err != nil {
+		return err
+	}
 	defer s.lockScheduled("delivery_tick")()
 
-	entries, err := s.messages(ctx)
+	entries, err := s.deliveryEntries(ctx, snapshot)
 	if err != nil {
 		return err
 	}
@@ -822,7 +834,8 @@ func (s *Service) deliveryTick(ctx context.Context) error {
 	if err := s.sendReminders(ctx, now, entries); err != nil {
 		return err
 	}
-	return errors.Join(heldErr, s.advanceWatches(ctx, entries, now), s.pruneFiles(ctx, entries), s.noticeQueued(ctx, entries, now), s.refreshHierarchy(ctx))
+	return errors.Join(heldErr, s.advanceWatches(ctx, entries, now), s.pruneFiles(ctx, entries),
+		s.noticeQueued(ctx, entries, now, snapshot), s.refreshHierarchy(ctx))
 }
 
 // The publish intent records the earliest possible stream sequence. A

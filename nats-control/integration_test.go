@@ -93,8 +93,13 @@ func TestOperatorMode(t *testing.T) {
 	}
 	readGate := &conversationReadGate{
 		KeyValue: service.state, started: make(chan struct{}, 2), release: make(chan struct{}),
+		filters: []string{"message.*"},
 	}
-	service.state = readGate
+	deliveryGate := &conversationReadGate{
+		KeyValue: readGate, started: make(chan struct{}, 1), release: make(chan struct{}),
+		filters: []string{"message.*", "msg.*"},
+	}
+	service.state = deliveryGate
 	if _, err := service.Subscribe(); err != nil {
 		t.Fatal(err)
 	}
@@ -121,6 +126,78 @@ func TestOperatorMode(t *testing.T) {
 	peer := register("worker-a", "worker")
 	revoked := make(chan struct{})
 	third := register("worker-b", "worker", nats.NoReconnect(), nats.ClosedHandler(func(_ *nats.Conn) { close(revoked) }))
+	t.Run("DeliverySnapshot", func(t *testing.T) {
+		id, removed, added := randomID(), randomID(), randomID()
+		template := messageRecord{
+			Envelope:   Envelope{Kind: "message", From: "sender", To: "worker-a"},
+			AcceptedAt: time.Now().UTC(), Sequence: 1,
+		}
+		put := func(id string, sequence, revision uint64) {
+			t.Helper()
+			record := template
+			record.Envelope.ID, record.Sequence = id, sequence
+			if _, err := service.writeExpiring(ctx, "message."+id, record, revision, messageAge); err != nil {
+				t.Fatal(err)
+			}
+			if err := service.ensureMessageState(ctx, record); err != nil {
+				t.Fatal(err)
+			}
+		}
+		put(id, 1, 0)
+		put(removed, 1, 0)
+		t.Cleanup(func() {
+			for _, id := range []string{id, removed, added} {
+				for _, prefix := range []string{"message.", "msg."} {
+					if err := service.state.Delete(ctx, prefix+id); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+		})
+
+		snapshot, err := service.collectDeliverySnapshot(ctx)
+		if err != nil || snapshot == nil || len(snapshot.messages) != 2 || len(snapshot.receipts) != 2 {
+			t.Fatalf("initial snapshot: %v", err)
+		}
+		put(id, 2, snapshot.messages[id].revision)
+		put(added, 3, 0)
+		if err := service.state.Delete(ctx, "message."+removed); err != nil {
+			t.Fatal(err)
+		}
+
+		// A real receipt must finish while the next tick is held at the
+		// beginning of its retained-state scan.
+		tickCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		deliveryGate.enabled.Store(true)
+		defer deliveryGate.enabled.Store(false)
+		done := make(chan error, 1)
+		go func() { done <- service.deliveryTick(tickCtx) }()
+		select {
+		case <-deliveryGate.started:
+		case <-tickCtx.Done():
+			t.Fatal("delivery tick did not enter the snapshot")
+		}
+		assertResponseCode(t, fixtureRequest(t, tickCtx, peer, "csl.vi.ctl.receipt.worker-a",
+			map[string]string{"id": id, "state": "acked"}), "")
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("stopping gated tick: %v", err)
+		}
+		service.mu.Lock()
+		defer service.mu.Unlock()
+		entries, err := service.deliveryEntries(ctx, snapshot)
+		if err != nil || len(entries) != 2 || snapshot.messages[id].record.Sequence != 2 ||
+			snapshot.messages[added].record.Sequence != 3 || snapshot.messages[removed].revision != 0 {
+			t.Fatalf("message changes missed by snapshot refresh: %+v, %v", entries, err)
+		}
+		var receipt messageState
+		err = service.visitQueuedReceipts(ctx, snapshot, map[string]messageRecord{id: snapshot.messages[id].record},
+			func(entry jetstream.KeyValueEntry) error { return json.Unmarshal(entry.Value(), &receipt) })
+		if err != nil || receipt.State != "acked" {
+			t.Fatalf("receipt change missed by snapshot refresh: %+v, %v", receipt, err)
+		}
+	})
 	t.Run("ConversationReadIsolation", func(t *testing.T) {
 		readCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
@@ -1587,10 +1664,14 @@ func TestOperatorMode(t *testing.T) {
 		call(a, "send.progress-a", undelivered, "")
 		testNotice := func(expected bool) uint64 {
 			t.Helper()
+			snapshot, err := service.collectDeliverySnapshot(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
 			service.mu.Lock()
-			entries, err := service.messages(ctx)
+			entries, err := service.deliveryEntries(ctx, snapshot)
 			if err == nil {
-				err = service.noticeQueued(ctx, entries, now)
+				err = service.noticeQueued(ctx, entries, now, snapshot)
 			}
 			service.mu.Unlock()
 			if err != nil {
@@ -1753,10 +1834,14 @@ func TestOperatorMode(t *testing.T) {
 		}
 		noticePass := func() {
 			t.Helper()
+			snapshot, err := service.collectDeliverySnapshot(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
 			service.mu.Lock()
-			entries, err := service.messages(ctx)
+			entries, err := service.deliveryEntries(ctx, snapshot)
 			if err == nil {
-				err = service.noticeQueued(ctx, entries, now)
+				err = service.noticeQueued(ctx, entries, now, snapshot)
 			}
 			service.mu.Unlock()
 			if err != nil {
@@ -3839,10 +3924,11 @@ type conversationReadGate struct {
 	enabled atomic.Bool
 	started chan struct{}
 	release chan struct{}
+	filters []string
 }
 
 func (kv *conversationReadGate) WatchFiltered(ctx context.Context, filters []string, opts ...jetstream.WatchOpt) (jetstream.KeyWatcher, error) {
-	if kv.enabled.Load() && slices.Equal(filters, []string{"message.*"}) {
+	if kv.enabled.Load() && slices.Equal(filters, kv.filters) {
 		select {
 		case kv.started <- struct{}{}:
 		case <-ctx.Done():
