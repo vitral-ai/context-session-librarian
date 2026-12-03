@@ -1,0 +1,794 @@
+package secrets
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+	control "github.com/vitral-ai/context-session-librarian/nats-control"
+	"golang.org/x/crypto/nacl/box"
+)
+
+const (
+	verb             = "secrets"
+	queueGroup       = "csl-secrets"
+	maxRequestBytes  = 64 * 1024
+	ingestKeyTTL     = 60 * time.Second
+	maxIngestKeys    = 64
+	requestTimeout   = 15 * time.Second
+	defaultAuditTTL  = 90 * 24 * time.Hour
+	defaultReindex   = 5 * time.Minute
+	defaultInFlight  = 32
+	casWriteAttempts = 5
+)
+
+// Options configure a Service. Tenant is required.
+type Options struct {
+	Tenant          string
+	OwnerDelegate   string
+	Logger          *slog.Logger
+	Clock           func() time.Time
+	Random          io.Reader
+	AuditTTL        time.Duration
+	ReindexInterval time.Duration
+	MaxInFlight     int
+}
+
+// Service answers csl.<tenant>.ctl.secrets.<caller>.
+type Service struct {
+	opts    Options
+	state   jetstream.KeyValue
+	store   jetstream.KeyValue
+	grants  grantStore
+	vault   Vault
+	index   index
+	slots   chan struct{}
+	mu      sync.Mutex
+	ingest  map[string]ingestKey
+	reindex chan struct{}
+}
+
+type ingestKey struct {
+	public  [32]byte
+	private [32]byte
+	expires time.Time
+}
+
+// New builds the service. state is CSL_STATE (read only), store is CSL_SECRETS.
+func New(state, store jetstream.KeyValue, vault Vault, opts Options) (*Service, error) {
+	if !control.AgentNameValid(opts.Tenant) {
+		return nil, errors.New("invalid tenant")
+	}
+	if opts.OwnerDelegate != "" && !control.AgentNameValid(opts.OwnerDelegate) {
+		return nil, errors.New("invalid owner delegate")
+	}
+	if state == nil || store == nil || vault == nil {
+		return nil, errors.New("state, store and vault are required")
+	}
+	if opts.Logger == nil {
+		opts.Logger = slog.Default()
+	}
+	if opts.Clock == nil {
+		opts.Clock = time.Now
+	}
+	if opts.Random == nil {
+		opts.Random = rand.Reader
+	}
+	if opts.AuditTTL <= 0 {
+		opts.AuditTTL = defaultAuditTTL
+	}
+	if opts.ReindexInterval <= 0 {
+		opts.ReindexInterval = defaultReindex
+	}
+	if opts.MaxInFlight <= 0 {
+		opts.MaxInFlight = defaultInFlight
+	}
+	return &Service{
+		opts: opts, state: state, store: store, grants: grantStore{store}, vault: vault,
+		slots: make(chan struct{}, opts.MaxInFlight), ingest: map[string]ingestKey{},
+		reindex: make(chan struct{}, 1),
+	}, nil
+}
+
+// Subject is the wildcard subject the service subscribes.
+func (s *Service) Subject() string { return "csl." + s.opts.Tenant + ".ctl." + verb + ".*" }
+
+// Subscribe starts answering requests on conn. Replicas share a queue group.
+func (s *Service) Subscribe(conn *nats.Conn) (*nats.Subscription, error) {
+	return conn.QueueSubscribe(s.Subject(), queueGroup, s.handleMsg)
+}
+
+// Run refreshes the vault index now, then on the interval and on admin.reindex.
+func (s *Service) Run(ctx context.Context) error {
+	ticker := time.NewTicker(s.opts.ReindexInterval)
+	defer ticker.Stop()
+	for {
+		s.refreshIndex(ctx)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		case <-s.reindex:
+		}
+	}
+}
+
+// RefreshIndex loads the vault index once (used at start and in tests).
+func (s *Service) RefreshIndex(ctx context.Context) error {
+	_, err := s.index.refresh(ctx, s.vault, s.opts.Clock())
+	return err
+}
+
+func (s *Service) refreshIndex(ctx context.Context) {
+	refreshCtx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	count, err := s.index.refresh(refreshCtx, s.vault, s.opts.Clock())
+	if err != nil {
+		s.opts.Logger.Error("secrets index refresh failed", "tenant", s.opts.Tenant, "error", err)
+		return
+	}
+	s.opts.Logger.Info("secrets index refreshed", "tenant", s.opts.Tenant, "secrets", count)
+}
+
+func (s *Service) handleMsg(msg *nats.Msg) {
+	tokens := strings.Split(msg.Subject, ".")
+	if len(tokens) != 5 || tokens[3] != verb {
+		return
+	}
+	caller := tokens[4]
+	if !control.AgentNameValid(caller) || !strings.HasPrefix(msg.Reply, control.AgentInboxPrefix(s.opts.Tenant, caller)+".") {
+		return
+	}
+	select {
+	case s.slots <- struct{}{}:
+	default:
+		s.respond(msg, refuse(ReasonUnavailable, "service busy, retry"))
+		return
+	}
+	go func() {
+		defer func() { <-s.slots }()
+		ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
+		defer cancel()
+		s.respond(msg, s.Handle(ctx, caller, msg.Data))
+	}()
+}
+
+func (s *Service) respond(msg *nats.Msg, reply any) {
+	body, err := json.Marshal(reply)
+	if err == nil {
+		err = msg.Respond(body)
+	}
+	if err != nil {
+		s.opts.Logger.Error("secrets reply failed", "tenant", s.opts.Tenant, "error", err)
+	}
+}
+
+// outcome is what one request did, for the audit record and the log.
+type outcome struct {
+	op, secret, mode, target string
+}
+
+// Handle answers one request from an authenticated caller. It returns the
+// reply object: a *Refusal or an op-specific reply.
+func (s *Service) Handle(ctx context.Context, caller string, body []byte) any {
+	var request Request
+	out := outcome{}
+	reply := s.handle(ctx, caller, body, &request, &out)
+	result, reason := "ok", ""
+	var refusal *Refusal
+	if errors.As(asError(reply), &refusal) {
+		result, reason = "refused", refusal.Code
+	}
+	if err := s.audit(ctx, caller, out, result, reason); err != nil {
+		s.opts.Logger.Error("secrets audit write failed", "tenant", s.opts.Tenant, "op", out.op, "error", err)
+		if result == "ok" && out.op != "list" && !strings.HasSuffix(out.op, ".list") {
+			// Never hand out a value or change state without an audit record.
+			reply, result, reason = refuse(ReasonUnavailable, "audit unavailable, retry"), "refused", ReasonUnavailable
+		}
+	}
+	s.opts.Logger.Info("secrets request", "tenant", s.opts.Tenant, "caller", caller, "op", out.op,
+		"secret", out.secret, "target", out.target, "result", result, "reason", reason)
+	return reply
+}
+
+func asError(reply any) error {
+	if err, ok := reply.(error); ok {
+		return err
+	}
+	return nil
+}
+
+func (s *Service) handle(ctx context.Context, caller string, body []byte, request *Request, out *outcome) any {
+	if len(body) > maxRequestBytes || json.Unmarshal(body, request) != nil {
+		out.op = "invalid"
+		return refuse(ReasonBadRequest, "request must be a JSON object under 64 KiB")
+	}
+	out.op, out.secret = request.Op, request.Secret
+	if len(out.op) > 64 {
+		out.op = out.op[:64]
+	}
+	if request.V != ProtocolVersion {
+		return refuse(ReasonBadRequest, "unsupported protocol version")
+	}
+	agent, refusal := s.caller(ctx, caller)
+	if refusal != nil {
+		return refusal
+	}
+	now := s.opts.Clock().UTC()
+	switch request.Op {
+	case "list":
+		return s.list(ctx, caller, now)
+	case "get":
+		out.mode = ModeUse
+		return s.get(ctx, caller, *request, now)
+	case "code":
+		out.mode = ModeCode
+		return s.code(ctx, caller, *request, now)
+	case "admin.role.put", "admin.role.delete", "admin.role.list", "admin.reindex":
+		out.mode, out.target = ModeAdmin, request.Role
+		return s.adminRole(ctx, caller, *request)
+	case "admin.assign.add", "admin.assign.remove", "admin.assign.list":
+		out.mode, out.target = ModeAdmin, request.Identity
+		if request.Role != "" {
+			out.target += ":" + request.Role
+		}
+		return s.adminAssign(ctx, caller, agent, *request, now)
+	case "admin.put.key", "admin.put", "admin.rotate", "admin.tag":
+		out.mode = ModeAdmin
+		return s.ingestOp(ctx, caller, *request, now)
+	}
+	out.op = "unknown"
+	return refuse(ReasonBadRequest, "unknown op")
+}
+
+// caller checks the identity on every request: the owner credential, or an
+// enrolled identity that is not revoked.
+func (s *Service) caller(ctx context.Context, caller string) (control.Agent, *Refusal) {
+	if caller == "owner" {
+		return control.Agent{}, nil
+	}
+	agent, err := control.ActiveIdentity(ctx, s.state, caller)
+	switch {
+	case errors.Is(err, control.ErrUnknownIdentity), errors.Is(err, control.ErrRevokedIdentity):
+		return agent, refuse(ReasonRevoked, "identity is not enrolled or is revoked")
+	case err != nil:
+		s.opts.Logger.Error("secrets state read failed", "tenant", s.opts.Tenant, "error", err)
+		return agent, refuse(ReasonUnavailable, "state unavailable, retry")
+	}
+	return agent, nil
+}
+
+func (s *Service) isAdmin(caller string) bool {
+	return caller == "owner" || (s.opts.OwnerDelegate != "" && caller == s.opts.OwnerDelegate)
+}
+
+func (s *Service) access(ctx context.Context, caller string, now time.Time) (Access, *Refusal) {
+	access, err := s.grants.access(ctx, caller, now)
+	if err != nil {
+		s.opts.Logger.Error("secrets grant read failed", "tenant", s.opts.Tenant, "error", err)
+		return nil, refuse(ReasonUnavailable, "grants unavailable, retry")
+	}
+	return access, nil
+}
+
+func (s *Service) list(ctx context.Context, caller string, now time.Time) any {
+	access, refusal := s.access(ctx, caller, now)
+	if refusal != nil {
+		return refusal
+	}
+	all, loaded := s.index.all()
+	if !loaded {
+		return refuse(ReasonUnavailable, "vault index not loaded yet, retry")
+	}
+	reply := ListReply{V: ProtocolVersion, Secrets: []ListedSecret{}}
+	for _, meta := range all {
+		modes := access.modesFor(meta.Collections)
+		if len(modes) == 0 {
+			continue
+		}
+		var visible []string
+		for _, collection := range meta.Collections {
+			if len(access[collection]) > 0 {
+				visible = append(visible, collection)
+			}
+		}
+		entry := ListedSecret{
+			Name: meta.Name, Type: meta.Type, Provider: meta.Provider, Account: meta.Account,
+			Step: meta.Step, Usage: meta.Usage, Collections: visible, Modes: modes,
+		}
+		if meta.Channel != "" {
+			channel := meta.Channel
+			entry.Channel = &channel
+		}
+		reply.Secrets = append(reply.Secrets, entry)
+	}
+	return reply
+}
+
+// lookup finds a secret the request names and checks the caller's grant.
+func (s *Service) lookup(ctx context.Context, caller string, request Request, now time.Time, need ...string) (SecretMeta, *[32]byte, *Refusal) {
+	pub, err := parsePub(request.Pub)
+	if err != nil {
+		return SecretMeta{}, nil, err.(*Refusal)
+	}
+	meta, found, loaded := s.index.lookup(request.Secret)
+	if !loaded {
+		return meta, nil, refuse(ReasonUnavailable, "vault index not loaded yet, retry")
+	}
+	if !found {
+		return meta, nil, refuse(ReasonUnknownSecret, "no such secret")
+	}
+	access, refusal := s.access(ctx, caller, now)
+	if refusal != nil {
+		return meta, nil, refusal
+	}
+	if refusal := access.authorize(meta, need...); refusal != nil {
+		return meta, nil, refusal
+	}
+	return meta, pub, nil
+}
+
+func (s *Service) get(ctx context.Context, caller string, request Request, now time.Time) any {
+	meta, pub, refusal := s.lookup(ctx, caller, request, now, ModeUse)
+	if refusal != nil {
+		return refusal
+	}
+	if meta.Type != TypeStored {
+		return refuse(ReasonWrongType, "get serves stored secrets; this one is %s", meta.Type)
+	}
+	value, err := s.vault.Get(ctx, meta.Name)
+	if errors.Is(err, ErrVaultNotFound) {
+		return refuse(ReasonUnknownSecret, "no such secret")
+	}
+	if err != nil {
+		s.opts.Logger.Error("secrets vault read failed", "tenant", s.opts.Tenant, "secret", meta.Name, "error", err)
+		return refuse(ReasonUnavailable, "vault unavailable, retry")
+	}
+	return s.sealReply(SealedPlaintext{Secret: meta.Name, Pub: request.Pub, Kind: TypeStored, Value: value}, pub)
+}
+
+func (s *Service) code(ctx context.Context, caller string, request Request, now time.Time) any {
+	meta, pub, refusal := s.lookup(ctx, caller, request, now, ModeCode, ModeUse)
+	if refusal != nil {
+		return refusal
+	}
+	switch meta.Type {
+	case TypeTOTP:
+	case TypeReceived, TypePerson:
+		return refuse(ReasonChannelNotConnected, "the %s channel has no backend yet", meta.Type)
+	default:
+		return refuse(ReasonWrongType, "code serves totp, received or person secrets; this one is %s", meta.Type)
+	}
+	value, err := s.vault.Get(ctx, meta.Name)
+	if errors.Is(err, ErrVaultNotFound) {
+		return refuse(ReasonUnknownSecret, "no such secret")
+	}
+	if err != nil {
+		s.opts.Logger.Error("secrets vault read failed", "tenant", s.opts.Tenant, "secret", meta.Name, "error", err)
+		return refuse(ReasonUnavailable, "vault unavailable, retry")
+	}
+	key, params, err := parseTOTP(value, meta.TOTP)
+	if err != nil {
+		s.opts.Logger.Error("secrets totp seed unusable", "tenant", s.opts.Tenant, "secret", meta.Name, "error", err)
+		return refuse(ReasonUnavailable, "stored seed is unusable; ask the owner to re-enroll it")
+	}
+	code, expires := totpCode(key, params, now)
+	clear(key)
+	return s.sealReply(SealedPlaintext{
+		Secret: meta.Name, Pub: request.Pub, Kind: TypeTOTP, Value: code,
+		ExpiresAt: expires.Format(time.RFC3339),
+	}, pub)
+}
+
+func (s *Service) sealReply(plaintext SealedPlaintext, pub *[32]byte) any {
+	reply, err := seal(s.opts.Random, pub, plaintext)
+	if err != nil {
+		s.opts.Logger.Error("secrets seal failed", "tenant", s.opts.Tenant, "secret", plaintext.Secret, "error", err)
+		return refuse(ReasonUnavailable, "seal failed, retry")
+	}
+	return reply
+}
+
+func (s *Service) adminRole(ctx context.Context, caller string, request Request) any {
+	if !s.isAdmin(caller) {
+		return refuse(ReasonWrongMode, "role management needs the owner or its delegate")
+	}
+	switch request.Op {
+	case "admin.reindex":
+		select {
+		case s.reindex <- struct{}{}:
+		default:
+		}
+		return OK{V: ProtocolVersion, OK: true}
+	case "admin.role.list":
+		names, err := s.grants.roleNames(ctx)
+		if err != nil {
+			return s.unavailable("roles", err)
+		}
+		roles := map[string]Role{}
+		for _, name := range names {
+			role, _, err := s.grants.role(ctx, name)
+			if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+				return s.unavailable("roles", err)
+			}
+			if err == nil {
+				roles[name] = role
+			}
+		}
+		return map[string]any{"v": ProtocolVersion, "roles": roles}
+	case "admin.role.put":
+		role := Role{Grants: request.Grants, CoordinatorAssignable: request.CoordinatorAssignable}
+		if err := validateRole(request.Role, role); err != nil {
+			return err
+		}
+		body, _ := json.Marshal(role)
+		if _, err := s.store.Put(ctx, "role."+request.Role, body); err != nil {
+			return s.unavailable("roles", err)
+		}
+		return OK{V: ProtocolVersion, OK: true}
+	case "admin.role.delete":
+		if !roleName.MatchString(request.Role) {
+			return refuse(ReasonBadRequest, "invalid role name")
+		}
+		if err := s.store.Delete(ctx, "role."+request.Role); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+			return s.unavailable("roles", err)
+		}
+		return OK{V: ProtocolVersion, OK: true}
+	}
+	return refuse(ReasonBadRequest, "unknown op")
+}
+
+func (s *Service) unavailable(what string, err error) *Refusal {
+	s.opts.Logger.Error("secrets store failed", "tenant", s.opts.Tenant, "what", what, "error", err)
+	return refuse(ReasonUnavailable, "%s unavailable, retry", what)
+}
+
+// coordinates reports whether caller is a coordinator of identity.
+func (s *Service) coordinates(ctx context.Context, caller, identity string) (bool, *Refusal) {
+	target, err := control.ActiveIdentity(ctx, s.state, identity)
+	if errors.Is(err, control.ErrUnknownIdentity) || errors.Is(err, control.ErrRevokedIdentity) {
+		return false, nil
+	}
+	if err != nil {
+		return false, s.unavailable("state", err)
+	}
+	return slices.Contains(target.Coordinators, caller), nil
+}
+
+func (s *Service) adminAssign(ctx context.Context, caller string, _ control.Agent, request Request, now time.Time) any {
+	admin := s.isAdmin(caller)
+	if request.Op == "admin.assign.list" {
+		return s.listAssignments(ctx, caller, admin, request.Identity)
+	}
+	if !control.AgentNameValid(request.Identity) || request.Identity == "owner" {
+		return refuse(ReasonBadRequest, "invalid identity")
+	}
+	if !roleName.MatchString(request.Role) {
+		return refuse(ReasonBadRequest, "invalid role name")
+	}
+	if !admin {
+		role, _, err := s.grants.role(ctx, request.Role)
+		if errors.Is(err, jetstream.ErrKeyNotFound) || (err == nil && !role.CoordinatorAssignable) {
+			return refuse(ReasonWrongMode, "role is not coordinator-assignable")
+		}
+		if err != nil {
+			return s.unavailable("roles", err)
+		}
+		ok, refusal := s.coordinates(ctx, caller, request.Identity)
+		if refusal != nil {
+			return refusal
+		}
+		if !ok {
+			return refuse(ReasonWrongMode, "identity is not on the caller's team")
+		}
+	}
+	var until *time.Time
+	if request.Op == "admin.assign.add" {
+		if _, _, err := s.grants.role(ctx, request.Role); errors.Is(err, jetstream.ErrKeyNotFound) {
+			return refuse(ReasonBadRequest, "no such role")
+		} else if err != nil {
+			return s.unavailable("roles", err)
+		}
+		if request.Until != "" {
+			parsed, err := time.Parse(time.RFC3339, request.Until)
+			if err != nil || !parsed.After(now) {
+				return refuse(ReasonBadRequest, "until must be a future RFC 3339 time")
+			}
+			parsed = parsed.UTC()
+			until = &parsed
+		}
+	}
+	for range casWriteAttempts {
+		current, revision, err := s.grants.assignments(ctx, request.Identity)
+		if err != nil {
+			return s.unavailable("assignments", err)
+		}
+		next := Assignments{Roles: []Assignment{}}
+		for _, assignment := range current.Roles {
+			if assignment.Role != request.Role {
+				next.Roles = append(next.Roles, assignment)
+			}
+		}
+		if request.Op == "admin.assign.add" {
+			next.Roles = append(next.Roles, Assignment{Role: request.Role, Until: until})
+		}
+		err = s.grants.write(ctx, "assign."+request.Identity, next, revision)
+		if err == nil {
+			return OK{V: ProtocolVersion, OK: true}
+		}
+		if !errors.Is(err, jetstream.ErrKeyExists) && !isWrongSequence(err) {
+			return s.unavailable("assignments", err)
+		}
+	}
+	return refuse(ReasonUnavailable, "assignments changed concurrently, retry")
+}
+
+func isWrongSequence(err error) bool {
+	var apiErr *jetstream.APIError
+	return errors.As(err, &apiErr) && apiErr.ErrorCode == jetstream.JSErrCodeStreamWrongLastSequence
+}
+
+func (s *Service) listAssignments(ctx context.Context, caller string, admin bool, identity string) any {
+	var identities []string
+	switch {
+	case identity != "":
+		if !control.AgentNameValid(identity) {
+			return refuse(ReasonBadRequest, "invalid identity")
+		}
+		if !admin {
+			ok, refusal := s.coordinates(ctx, caller, identity)
+			if refusal != nil {
+				return refusal
+			}
+			if !ok && identity != caller {
+				return refuse(ReasonWrongMode, "identity is not on the caller's team")
+			}
+		}
+		identities = []string{identity}
+	case admin:
+		names, err := s.grants.assignedIdentities(ctx)
+		if err != nil {
+			return s.unavailable("assignments", err)
+		}
+		identities = names
+	default:
+		return refuse(ReasonWrongMode, "listing every assignment needs the owner or its delegate")
+	}
+	result := map[string]Assignments{}
+	for _, name := range identities {
+		assignments, _, err := s.grants.assignments(ctx, name)
+		if err != nil {
+			return s.unavailable("assignments", err)
+		}
+		if assignments.Roles == nil {
+			assignments.Roles = []Assignment{}
+		}
+		result[name] = assignments
+	}
+	return map[string]any{"v": ProtocolVersion, "assignments": result}
+}
+
+// adminOn checks that the caller may manage secrets in every collection.
+func (s *Service) adminOn(ctx context.Context, caller string, collections []string, now time.Time) *Refusal {
+	if s.isAdmin(caller) {
+		return nil
+	}
+	access, refusal := s.access(ctx, caller, now)
+	if refusal != nil {
+		return refusal
+	}
+	for _, collection := range collections {
+		if !slices.Contains(access[collection], ModeAdmin) {
+			return refuse(ReasonWrongMode, "admin mode is needed on every collection of the secret")
+		}
+	}
+	return nil
+}
+
+func (s *Service) ingestOp(ctx context.Context, caller string, request Request, now time.Time) any {
+	if !secretName.MatchString(request.Secret) {
+		return refuse(ReasonBadRequest, "secret names use lowercase letters, digits and dashes")
+	}
+	existing, found, loaded := s.index.lookup(request.Secret)
+	if !loaded {
+		return refuse(ReasonUnavailable, "vault index not loaded yet, retry")
+	}
+	if request.Op == "admin.put" || request.Op == "admin.rotate" {
+		// A pending ingest key is single use whatever the outcome.
+		defer s.dropIngestKey(caller, request.Secret)
+	}
+	switch request.Op {
+	case "admin.put.key":
+		return s.ingestKey(ctx, caller, request.Secret, now)
+	case "admin.put":
+		if refusal := validateTags(request.Tags); refusal != nil {
+			return refusal
+		}
+		if found {
+			return refuse(ReasonBadRequest, "secret exists; use admin.rotate or admin.tag")
+		}
+		if refusal := s.adminOn(ctx, caller, splitCollections(request.Tags["collections"]), now); refusal != nil {
+			return refusal
+		}
+		return s.write(ctx, caller, request, request.Tags, now)
+	case "admin.rotate":
+		if !found {
+			return refuse(ReasonUnknownSecret, "no such secret")
+		}
+		if refusal := s.adminOn(ctx, caller, existing.Collections, now); refusal != nil {
+			return refusal
+		}
+		return s.write(ctx, caller, request, existing.Tags, now)
+	case "admin.tag":
+		if !found {
+			return refuse(ReasonUnknownSecret, "no such secret")
+		}
+		if refusal := validateTags(request.Tags); refusal != nil {
+			return refusal
+		}
+		collections := append(splitCollections(request.Tags["collections"]), existing.Collections...)
+		if refusal := s.adminOn(ctx, caller, collections, now); refusal != nil {
+			return refusal
+		}
+		if err := s.vault.SetTags(ctx, request.Secret, request.Tags); err != nil {
+			return s.unavailable("vault", err)
+		}
+		s.index.put(request.Secret, request.Tags)
+		return OK{V: ProtocolVersion, OK: true}
+	}
+	return refuse(ReasonBadRequest, "unknown op")
+}
+
+func ingestSlot(caller, secret string) string { return caller + "\x00" + secret }
+
+func (s *Service) ingestKey(ctx context.Context, caller, secret string, now time.Time) any {
+	if !s.isAdmin(caller) {
+		access, refusal := s.access(ctx, caller, now)
+		if refusal != nil {
+			return refusal
+		}
+		hasAdmin := false
+		for _, modes := range access {
+			hasAdmin = hasAdmin || slices.Contains(modes, ModeAdmin)
+		}
+		if !hasAdmin {
+			return refuse(ReasonWrongMode, "ingestion needs admin mode")
+		}
+	}
+	public, private, err := box.GenerateKey(s.opts.Random)
+	if err != nil {
+		return s.unavailable("key generation", err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for slot, key := range s.ingest {
+		if !now.Before(key.expires) {
+			clear(key.private[:])
+			delete(s.ingest, slot)
+		}
+	}
+	if len(s.ingest) >= maxIngestKeys {
+		return refuse(ReasonUnavailable, "too many pending ingestions, retry")
+	}
+	s.ingest[ingestSlot(caller, secret)] = ingestKey{public: *public, private: *private, expires: now.Add(ingestKeyTTL)}
+	clear(private[:])
+	return IngestKeyReply{V: ProtocolVersion, PubIn: base64.StdEncoding.EncodeToString(public[:]), TTL: int(ingestKeyTTL / time.Second)}
+}
+
+// takeIngestKey removes the caller's pending key for the secret: one use only.
+func (s *Service) takeIngestKey(caller, secret string, now time.Time) (ingestKey, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	slot := ingestSlot(caller, secret)
+	key, ok := s.ingest[slot]
+	delete(s.ingest, slot)
+	if ok && !now.Before(key.expires) {
+		clear(key.private[:])
+		return key, false
+	}
+	return key, ok
+}
+
+func (s *Service) dropIngestKey(caller, secret string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if key, ok := s.ingest[ingestSlot(caller, secret)]; ok {
+		clear(key.private[:])
+		delete(s.ingest, ingestSlot(caller, secret))
+	}
+}
+
+func (s *Service) write(ctx context.Context, caller string, request Request, tags map[string]string, now time.Time) any {
+	key, ok := s.takeIngestKey(caller, request.Secret, now)
+	defer clear(key.private[:])
+	if !ok || base64.StdEncoding.EncodeToString(key.public[:]) != request.PubIn {
+		return refuse(ReasonBadRequest, "pub_in is unknown, expired or already used; request a new one")
+	}
+	sealed, err := base64.StdEncoding.DecodeString(request.SealedIn)
+	if err != nil {
+		return refuse(ReasonBadRequest, "sealed_in is not base64")
+	}
+	opened, ok := box.OpenAnonymous(nil, sealed, &key.public, &key.private)
+	if !ok {
+		return refuse(ReasonBadRequest, "sealed_in does not open with pub_in")
+	}
+	defer clear(opened)
+	var plaintext IngestPlaintext
+	if err := json.Unmarshal(opened, &plaintext); err != nil || plaintext.Secret != request.Secret || plaintext.PubIn != request.PubIn {
+		return refuse(ReasonBadRequest, "sealed_in is not bound to this secret and pub_in")
+	}
+	if plaintext.Value == "" {
+		return refuse(ReasonBadRequest, "value is empty")
+	}
+	if tags["type"] == TypeTOTP {
+		meta, _ := metaFromTags(request.Secret, tags)
+		seed, _, err := parseTOTP(plaintext.Value, meta.TOTP)
+		if err != nil {
+			return refuse(ReasonBadRequest, "totp value must be a base32 seed or otpauth URI with supported parameters")
+		}
+		clear(seed)
+	}
+	if err := s.vault.Set(ctx, request.Secret, plaintext.Value, tags); err != nil {
+		return s.unavailable("vault", err)
+	}
+	s.index.put(request.Secret, tags)
+	return OK{V: ProtocolVersion, OK: true}
+}
+
+func (x *index) put(name string, tags map[string]string) {
+	meta, ok := metaFromTags(name, tags)
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if x.secrets == nil {
+		x.secrets = map[string]SecretMeta{}
+	}
+	if ok {
+		x.secrets[name] = meta
+	} else {
+		delete(x.secrets, name)
+	}
+}
+
+type auditRecord struct {
+	At     time.Time `json:"at"`
+	Caller string    `json:"caller"`
+	Op     string    `json:"op"`
+	Secret string    `json:"secret,omitempty"`
+	Mode   string    `json:"mode,omitempty"`
+	Target string    `json:"target,omitempty"`
+	Result string    `json:"result"`
+	Reason string    `json:"reason,omitempty"`
+}
+
+// audit writes one record per request. It never holds a value or a code.
+func (s *Service) audit(ctx context.Context, caller string, out outcome, result, reason string) error {
+	now := s.opts.Clock().UTC()
+	secret := out.secret
+	if len(secret) > 127 {
+		secret = secret[:127]
+	}
+	record := auditRecord{At: now, Caller: caller, Op: out.op, Secret: secret, Mode: out.mode, Target: out.target, Result: result, Reason: reason}
+	body, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
+	var id [6]byte
+	if _, err := io.ReadFull(rand.Reader, id[:]); err != nil {
+		return err
+	}
+	key := "audit." + strconv.FormatInt(now.UnixNano(), 10) + "." + hex.EncodeToString(id[:])
+	_, err = s.store.Create(ctx, key, body, jetstream.KeyTTL(s.opts.AuditTTL))
+	return err
+}
