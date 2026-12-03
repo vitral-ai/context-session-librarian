@@ -10,6 +10,7 @@ _TERMINAL = {
     'standalone_host_binding_required': 'not_paired',
     'workspace_spool_limit': 'limit',
     'sign_in_required': 'not_paired',
+    'device_removed': 'not_paired',
     'writer_device_required': 'not_paired',
     'invalid_workspace_spool': 'invalid_workspace_spool',
     'invalid_workspace_destination': 'invalid_workspace_destination',

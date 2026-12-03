@@ -222,6 +222,28 @@ class WorkspaceWorkerTests(unittest.TestCase):
         self.assertEqual(post['Idempotency-Key'], REQUEST)
         self.assertEqual(post['X-Vitral-Workspace-Request-Sha256'],receipt['request_sha256'])
 
+    def test_http_removed_device_returns_terminal_not_paired(self):
+        import io
+        import urllib.error
+        from csl_workspace_worker import WorkspaceHTTP
+        from csl_workspace_response import failure, validate
+        http = WorkspaceHTTP(attempts=1)
+        http.opener = Mock()
+        http.opener.open.side_effect = urllib.error.HTTPError(
+            'https://fixture.invalid', 403, 'forbidden', {},
+            io.BytesIO(b'{"error":{"code":"device_removed"}}'))
+        with self.assertRaises(SyncError) as raised:
+            http.request('https://fixture.invalid')
+        self.assertEqual(raised.exception.code, 'device_removed')
+        for restoring in (False, True):
+            req = request()
+            if restoring:
+                req.update(manifest_id='b'*64, source_generation=0, action='fetch')
+            receipt = validate(req, failure(req, raised.exception))
+            self.assertEqual(receipt['error'], 'not_paired')
+            self.assertFalse(receipt['retryable'])
+            self.assertEqual(receipt['request_id'], req['request_id'])
+
     def test_http_stale_parent_survives_worker_receipt_codec(self):
         import io
         import urllib.error
