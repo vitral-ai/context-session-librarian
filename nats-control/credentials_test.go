@@ -99,3 +99,9 @@ func TestRuntimeCredentialOnlyMakesControlRequests(t *testing.T) {
 		t.Fatal("machine identity rejected")
 	}
 }
+
+func TestEnrollmentRoleDefaultsToWorker(t *testing.T) {
+	if enrollmentRole(enrollmentRequest{}) != "worker" || enrollmentRole(enrollmentRequest{Role: "orchestrator"}) != "orchestrator" {
+		t.Fatal("enrollment role is worker unless orchestrator is asked for")
+	}
+}

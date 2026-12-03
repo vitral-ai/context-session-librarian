@@ -27,7 +27,10 @@ type enrollmentRequest struct {
 	Thread      string   `json:"thread,omitempty"`
 	Coordinator string   `json:"coordinator,omitempty"`
 	Pairs       []string `json:"pairs,omitempty"`
-	forkedFrom  string
+	// Role is worker (default) or orchestrator, so a team lead can be onboarded
+	// as the coordinator of the agents onboarded after it.
+	Role       string `json:"role,omitempty"`
+	forkedFrom string
 }
 
 type enrollmentResult struct {
@@ -54,6 +57,9 @@ func (s *Service) validateEnrollment(ctx context.Context, request enrollmentRequ
 		!provisionMachineName.MatchString(request.Machine) ||
 		(request.CLI != "codex" && request.CLI != "claude") {
 		return invalid("onboard requires a worker name, supported CLI, machine label and session UUID")
+	}
+	if request.Role != "" && request.Role != "worker" && request.Role != "orchestrator" {
+		return invalid("onboard role is worker or orchestrator")
 	}
 	if err := s.validateCoordinators(ctx, request.Name, []string{request.Coordinator}); err != nil {
 		return err
@@ -426,7 +432,7 @@ func (s *Service) registerEnrollment(ctx context.Context, request enrollmentRequ
 	created := errors.Is(err, jetstream.ErrKeyNotFound)
 	coordinators := []string{request.Coordinator}
 	result, err := s.register(ctx, adminRequest{
-		Name: request.Name, CLI: request.CLI, Machine: request.Machine, Role: "worker", Coordinators: &coordinators,
+		Name: request.Name, CLI: request.CLI, Machine: request.Machine, Role: enrollmentRole(request), Coordinators: &coordinators,
 		forkedFrom: request.forkedFrom,
 	})
 	cred, ok := result.(credentials)
@@ -593,4 +599,11 @@ func (s *Service) releaseSession(ctx context.Context, session, name string) {
 	if err == nil && owner == name {
 		_ = s.state.Delete(ctx, "session."+session, jetstream.LastRevision(revision))
 	}
+}
+
+func enrollmentRole(request enrollmentRequest) string {
+	if request.Role == "" {
+		return "worker"
+	}
+	return request.Role
 }
