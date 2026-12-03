@@ -181,7 +181,14 @@ func (s *Service) advanceHeldPair(ctx context.Context, entry messageEntry, now t
 	}
 	if state.State == "dropped" || !eligible || !now.Before(record.HeldUntil) || !deniedAt.Before(record.AcceptedAt) {
 		if state.State != "dropped" {
-			if _, err := s.writeExpiring(ctx, stateKey, messageState{State: "dropped", At: now}, rev, messageAge); err != nil {
+			state = messageState{State: "dropped", At: now, DropCause: "pair_ineligible"}
+			switch {
+			case !deniedAt.Before(record.AcceptedAt) && deniedAt.Before(record.HeldUntil):
+				state.DropCause = "pair_denied"
+			case !now.Before(record.HeldUntil):
+				state.DropCause = "pair_expired"
+			}
+			if _, err := s.writeExpiring(ctx, stateKey, state, rev, messageAge); err != nil {
 				return err
 			}
 		}
@@ -190,7 +197,7 @@ func (s *Service) advanceHeldPair(ctx context.Context, entry messageEntry, now t
 			return err
 		}
 		if active {
-			if err := s.notifyHeldDrop(ctx, record, state, now); err != nil {
+			if err := s.notifyHeldDrop(ctx, record, state); err != nil {
 				return err
 			}
 		}
@@ -230,7 +237,7 @@ func (s *Service) advanceHeldPair(ctx context.Context, entry messageEntry, now t
 	return s.publishRecord(ctx, record, entry.revision)
 }
 
-func (s *Service) notifyHeldDrop(ctx context.Context, record messageRecord, state messageState, now time.Time) error {
+func (s *Service) notifyHeldDrop(ctx context.Context, record messageRecord, state messageState) error {
 	env := record.Envelope
 	key := "pair-request." + min(env.From, env.To) + "." + max(env.From, env.To)
 	request := record.HeldApproval
@@ -258,20 +265,21 @@ func (s *Service) notifyHeldDrop(ctx context.Context, record messageRecord, stat
 			}
 		}
 	}
-	at := now
-	if state.State == "dropped" {
-		at = state.At
-	}
-	reason := "approval was denied"
-	if !at.Before(record.HeldUntil) {
+	reason := "approval did not complete"
+	switch state.DropCause {
+	case "pair_denied":
+		reason = "approval was denied"
+	case "pair_expired":
 		reason = "approval expired"
+	case "pair_ineligible":
+		reason = "the pair is no longer eligible"
 	}
 	coordinators := strings.Join(asked, ", ")
 	if coordinators == "" {
 		coordinators = "none recorded"
 	}
 	body := fmt.Sprintf("Held message %s for %s -> %s was dropped: %s. Coordinators asked: %s.", env.ID, env.From, env.To, reason, coordinators)
-	notice := serviceEnvelope(stableID("held.dropped."+env.ID), env.From, "system", body, at)
+	notice := serviceEnvelope(stableID("held.dropped."+env.ID), env.From, "system", body, state.At)
 	notice.Urgency = "urgent"
 	return s.recordServiceMessage(ctx, notice)
 }

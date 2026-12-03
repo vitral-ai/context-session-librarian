@@ -1280,6 +1280,35 @@ func TestOperatorMode(t *testing.T) {
 			t.Fatalf("expired hold state=%s err=%v", state.State, err)
 		}
 		readDrop(expiring.ID, "approval expired")
+		ineligible := send(now)
+		endpointKey := "agent.pair-worker-b"
+		endpoint, endpointRevision, err := readState[Agent](ctx, service.state, endpointKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		changedEndpoint := endpoint
+		changedEndpoint.Kind = KindRuntime
+		if err := writeState(ctx, service.state, endpointKey, changedEndpoint, endpointRevision); err != nil {
+			t.Fatal(err)
+		}
+		entries, err = service.messages(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		service.mu.Lock()
+		err = service.advanceHeldPairs(ctx, entries, service.clock(), "", "")
+		service.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		readDrop(ineligible.ID, "the pair is no longer eligible")
+		_, endpointRevision, err = readState[Agent](ctx, service.state, endpointKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writeState(ctx, service.state, endpointKey, endpoint, endpointRevision); err != nil {
+			t.Fatal(err)
+		}
 		call(pairSender, "ctl.settings.pair-worker-a", map[string]string{"delivery": "immediate"}, "")
 
 		call(sender, "ctl.pairs.sender", allow, "")
