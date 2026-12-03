@@ -3,6 +3,7 @@ from pathlib import Path
 import os
 import json
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -17,28 +18,50 @@ from csl_nats import ClaudeInbox, Client, Ledger, delivery_fingerprint, drained,
 from csl_nats_machine import Machine, ReceiverDrain, ReceiverRun, Receivers, provision_loop, read_private, write_private
 
 
-class FakeTmux:
-    """tmux -L <name> as a set of servers: {name: [server_pid, [(session_name, start_command), ...]]}."""
+class FakeProcesses:
+    """Stands in for tmux creation and Linux pidfds: tmux servers by name, live
+    processes by pid with their kernel start time, and every signal sent."""
 
-    def __init__(self, servers=None):
-        self.servers, self.killed = servers or {}, []
+    def __init__(self, servers=(), processes=None):
+        self.servers, self.processes, self.signalled, self.tmux_calls = set(servers), dict(processes or {}), [], []
+        self.descriptors = {}
+        self.next_pid = 4242
 
-    def __call__(self, argv, **_):
+    def run(self, argv, **_):
+        self.tmux_calls.append(argv)
         name, verb = argv[2], argv[3]
-        if verb == 'list-panes':
-            if name not in self.servers:
-                return subprocess.CompletedProcess(argv, 1, stdout='', stderr='no server running')
-            pid, panes = self.servers[name]
-            return subprocess.CompletedProcess(argv, 0, stdout=''.join(f'{pid}\t{s}\t{c}\n' for s, c in panes))
-        if verb == 'kill-server':
-            self.killed.append(name)
-            self.servers.pop(name, None)
-            return subprocess.CompletedProcess(argv, 0)
+        if verb == 'list-sessions':
+            return subprocess.CompletedProcess(argv, 0 if name in self.servers else 1, stdout='', stderr='')
         if verb == 'new-session':
-            command = ' '.join(argv[argv.index('--') + 1:])
-            self.servers[name] = ['4242', [(argv[argv.index('-s') + 1], command)]]
-            return subprocess.CompletedProcess(argv, 0)
-        raise AssertionError(argv)
+            self.servers.add(name)
+            pid, self.next_pid = self.next_pid, self.next_pid + 1
+            self.processes[pid] = '1000'
+            return subprocess.CompletedProcess(argv, 0, stdout=f'%7 {pid}\n')
+        raise AssertionError(f'unexpected tmux call {argv}')
+
+    def start_ticks(self, pid):
+        if pid not in self.processes:
+            raise FileNotFoundError(pid)
+        return self.processes[pid]
+
+    def pidfd_open(self, pid):
+        if pid not in self.processes:
+            raise ProcessLookupError(pid)
+        descriptor = os.open(os.devnull, os.O_RDONLY)  # a real descriptor the code may close
+        self.descriptors[descriptor] = pid
+        return descriptor
+
+    def pidfd_send_signal(self, descriptor, signum):
+        self.signalled.append((self.descriptors[descriptor], signum))
+
+    def patches(self):
+        import contextlib
+        stack = contextlib.ExitStack()
+        stack.enter_context(patch('subprocess.run', self.run))
+        stack.enter_context(patch('csl_bridge_claude_notify.start_ticks', self.start_ticks))
+        stack.enter_context(patch('os.pidfd_open', self.pidfd_open, create=True))
+        stack.enter_context(patch('signal.pidfd_send_signal', self.pidfd_send_signal, create=True))
+        return stack
 
 
 class MachineTests(unittest.TestCase):
@@ -573,11 +596,11 @@ class MachineTests(unittest.TestCase):
         outside.mkdir()
         self.machine.remove_mailbox('worker', outside)
         self.assertTrue(outside.is_dir(), 'a mailbox outside the CSL mailbox directory is untouched')
-        # A tmux server the fork flow did not record is never stopped, even one running this session.
-        tmux = FakeTmux({'worker': ['77', [('worker', f'/usr/bin/claude --resume {self.thread}')]]})
-        with patch('shutil.which', return_value='/usr/bin/tmux'), patch('subprocess.run', tmux):
+        # A session the fork flow did not record is never stopped, even one running claude --resume <session>.
+        fake = FakeProcesses(servers={'worker'}, processes={77: '500'})
+        with fake.patches():
             self.assertEqual(self.apply('offboard', 'claude')['state'], 'ready')
-        self.assertEqual(tmux.killed, [])
+        self.assertEqual((fake.signalled, fake.tmux_calls), ([], []))
         for event, groups in read_private(settings)['hooks'].items():
             self.assertEqual(groups, unrelated['hooks'].get(event, []))
         self.assertFalse(mailbox.exists(), 'offboard removes the CSL mailbox')
@@ -679,15 +702,15 @@ class MachineTests(unittest.TestCase):
         with patch('csl_bridge_claude_notify.endpoint', return_value='1:100'):
             self.assertEqual(install_issued(self.metadata, self.config, 'laptop-fork', 'claude', session, 'j', 's')['state'],
                              'ready')
-        command = f'/usr/bin/claude --resume {session}'
         store = Store(self.root / 'bridge')
         with store.transaction() as db:
-            db.execute('INSERT INTO nats_started_forks VALUES (?,?,?,?)', ('laptop-fork', session, '4242', command))
+            db.execute('INSERT INTO nats_started_fork_processes VALUES (?,?,?,?,?)',
+                       ('laptop-fork', session, '%7', 4242, '1000'))
         store.close()
-        tmux = FakeTmux({'laptop-fork': ['4242', [('laptop-fork', command)]]})
-        with patch('shutil.which', return_value='/usr/bin/tmux'), patch('subprocess.run', tmux):
+        fake = FakeProcesses(processes={4242: '1000'})
+        with fake.patches():
             self.assertEqual(discard_issued(self.metadata, self.config, 'laptop-fork'), [])
-        self.assertEqual(tmux.killed, ['laptop-fork'])
+        self.assertEqual(fake.signalled, [(4242, signal.SIGTERM)])
         self.assertNotIn('laptop-fork', read_private(self.config)['agents'])
 
     def test_failed_issued_install_leaves_nothing_behind(self):
@@ -805,58 +828,60 @@ class MachineTests(unittest.TestCase):
             self.machine.discard_fork('lead-fork', str(uuid.uuid4()))
         self.assertFalse(any(call.args[0][-1] == 'kill-server' for call in run.call_args_list),
                          'a tmux server not running this fork is left alone')
-        command = f'claude --resume {reply["session"]}'
         with self.store.transaction() as db:
-            db.execute('INSERT INTO nats_started_forks VALUES (?,?,?,?)', ('lead-fork', reply['session'], '4242', command))
-        tmux = FakeTmux({'lead-fork': ['4242', [('lead-fork', command)]]})
-        with patch('shutil.which', return_value='/usr/bin/tmux'), patch('subprocess.run', tmux):
+            db.execute('INSERT INTO nats_started_fork_processes VALUES (?,?,?,?,?)',
+                       ('lead-fork', reply['session'], '%7', 4242, '1000'))
+        fake = FakeProcesses(processes={4242: '1000'})
+        with fake.patches():
             self.assertEqual(self.machine.apply(encode({'action': 'fork_discard', 'name': 'lead-fork',
                                                         'session': reply['session']}).encode())['state'], 'ready')
         self.assertFalse(copy.exists())
-        self.assertEqual(tmux.killed, ['lead-fork'])
+        self.assertEqual(fake.signalled, [(4242, signal.SIGTERM)])
         self.assertTrue(source.exists())
 
-    def test_fork_stop_kills_only_the_exact_server_it_started(self):
+    def test_fork_stop_signals_only_the_exact_process_it_started(self):
         claude = str(self.launcher)  # any existing file stands in for the claude binary
         which = lambda tool: '/usr/bin/tmux' if tool == 'tmux' else claude
 
-        def start(name, session, servers=None):
-            tmux = FakeTmux(servers)
-            with patch('shutil.which', which), patch('subprocess.run', tmux):
+        def start(fake, name, session):
+            with patch('shutil.which', which), fake.patches():
                 self.machine.start_claude(name, self.root / '.claude', session, str(self.root))
-            return tmux
 
-        def stop(tmux, name, session):
-            with patch('shutil.which', which), patch('subprocess.run', tmux):
+        def stop(fake, name, session):
+            fake.tmux_calls.clear()
+            with patch('shutil.which', which), fake.patches():
                 self.machine.stop_started_fork(name, session)
-            return tmux.killed
+            self.assertEqual(fake.tmux_calls, [], 'stopping a fork runs no tmux command')
+            return fake.signalled
 
-        owned = str(uuid.uuid4())
-        tmux = start('fork-a', owned)
-        self.assertEqual(stop(tmux, 'fork-a', owned), ['fork-a'], 'the exact started server is stopped')
-        self.assertEqual(stop(FakeTmux({'fork-a': ['4242', [('fork-a', f'{claude} --resume {owned}')]]}), 'fork-a', owned),
-                         [], 'its record is gone after the stop')
+        owned, fake = str(uuid.uuid4()), FakeProcesses()
+        start(fake, 'fork-a', owned)
+        created = next(call for call in fake.tmux_calls if call[3] == 'new-session')
+        self.assertIn('-P', created, 'identity comes from the creation itself')
+        self.assertEqual(stop(fake, 'fork-a', owned), [(4242, signal.SIGTERM)], 'the exact started process is signalled')
+        self.assertEqual(stop(fake, 'fork-a', owned), [(4242, signal.SIGTERM)], 'its record is gone: no second signal')
 
-        def tampered(change):
-            session = str(uuid.uuid4())
-            tmux = start('fork-b', session)
-            change(tmux.servers['fork-b'], session)
-            return stop(tmux, 'fork-b', session)
+        reused, fake = str(uuid.uuid4()), FakeProcesses()
+        start(fake, 'fork-b', reused)
+        fake.processes[4242] = '2000'  # the PID now belongs to another process
+        self.assertEqual(stop(fake, 'fork-b', reused), [], 'a reused PID is not signalled')
 
-        self.assertEqual(tampered(lambda server, _: server[1].append(('fork-b', 'bash'))), [], 'another pane')
-        self.assertEqual(tampered(lambda server, _: server[1].append(('notes', 'vim'))), [], 'another session')
-        self.assertEqual(tampered(lambda server, _: server.__setitem__(0, '9999')), [], 'a restarted server')
-        self.assertEqual(tampered(lambda server, session: server.__setitem__(
-            1, [('fork-b', f'{claude} --resume {session} --extra')])), [], 'a longer argument list')
-        self.assertEqual(tampered(lambda server, session: server.__setitem__(
-            1, [('fork-b', f'/usr/bin/vim --resume {session}')])), [], 'another program')
-        untracked = str(uuid.uuid4())
-        other = FakeTmux({'fork-c': ['55', [('fork-c', f'{claude} --resume {untracked}')]]})
-        self.assertEqual(stop(other, 'fork-c', untracked), [], 'an untracked server, even one running the session')
-        busy = FakeTmux({'fork-d': ['66', [('fork-d', 'bash')]]})
-        with patch('shutil.which', which), patch('subprocess.run', busy), self.assertRaisesRegex(BridgeError, 'already exists'):
+        gone, fake = str(uuid.uuid4()), FakeProcesses()
+        start(fake, 'fork-c', gone)
+        del fake.processes[4242]
+        self.assertEqual(stop(fake, 'fork-c', gone), [], 'an exited process needs nothing')
+
+        fake = FakeProcesses(servers={'fork-d'}, processes={55: '700'})
+        self.assertEqual(stop(fake, 'fork-d', str(uuid.uuid4())), [], 'an untracked fork is left alone')
+        with patch('shutil.which', which), fake.patches(), self.assertRaisesRegex(BridgeError, 'already exists'):
             self.machine.start_claude('fork-d', self.root / '.claude', str(uuid.uuid4()), str(self.root))
-        self.assertEqual(busy.servers['fork-d'], ['66', [('fork-d', 'bash')]], 'nothing is added to an existing server')
+        self.assertFalse(any(call[3] == 'new-session' for call in fake.tmux_calls), 'nothing joins an existing server')
+
+        blind = FakeProcesses()
+        blind.run = lambda argv, **_: subprocess.CompletedProcess(argv, 0 if argv[3] == 'new-session' else 1, stdout='')
+        with patch('shutil.which', which), blind.patches(), self.assertRaisesRegex(BridgeError, 'not tracked'):
+            self.machine.start_claude('fork-e', self.root / '.claude', str(uuid.uuid4()), str(self.root))
+        self.assertEqual(self.store.rows("SELECT name FROM nats_started_fork_processes WHERE name='fork-e'"), [])
 
     def test_fork_local_then_install_issued_onboards_a_laptop_fork(self):
         from csl_nats_machine import fork_local, install_issued
