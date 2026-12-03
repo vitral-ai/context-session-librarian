@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.5.19
+
+- Add a manifest-only workspace retained probe using the running watcher and
+  collector grant. Each check verifies the exact manifest and committed generation
+  without downloading objects or touching a fetch destination or journal.
+- Route an exact current-head move-pin request through the Registry pin operation
+  with its pin commitment, preserving prior move pins and exact lost-ACK replay.
+- Include the optional worker/orchestrator role in agent onboarding and team files
+  merged since v0.5.18.
+- Include the Codex approver service profile and fixed secrets login commands
+  for Codex, Claude and GitHub merged on main; child login credentials remain
+  confined to the child environment.
+
+Workspace handoff requires the paired Host and Registry; the retention probe is
+a point-in-time check and does not create a new pin.
+
 ## 0.5.18
 
 - Treat the workspace store's unsettled move-pin limit as a terminal,
