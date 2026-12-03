@@ -54,6 +54,7 @@ type Service struct {
 	// Only the active primary runs control. Serialize its mutations across
 	// subscriptions, including administration and the scheduled delivery pass.
 	mu                 sync.Mutex
+	readSlots          chan struct{}
 	lastAccepted       time.Time
 	revocationWake     chan struct{}
 	revocationHelperMu sync.Mutex
@@ -89,7 +90,8 @@ func Open(ctx context.Context, conn *nats.Conn, config Config) (*Service, error)
 	if err != nil {
 		return nil, fmt.Errorf("open CSL_FILES: %w", err)
 	}
-	return &Service{config: config, conn: conn, js: js, state: kv, stream: stream, files: files, clock: time.Now, revocationWake: make(chan struct{}, 1)}, nil
+	return &Service{config: config, conn: conn, js: js, state: kv, stream: stream, files: files, clock: time.Now,
+		revocationWake: make(chan struct{}, 1), readSlots: make(chan struct{}, 2)}, nil
 }
 
 type apiError struct {
@@ -182,6 +184,15 @@ func (s *Service) handleControl(msg *nats.Msg) {
 		!strings.HasPrefix(msg.Reply, agentInboxPrefix(s.config.Tenant, caller)+".") {
 		return
 	}
+	if caller != "owner" && (verb == "unread" || verb == "history") {
+		select {
+		case s.readSlots <- struct{}{}:
+			go s.handleConversationRead(msg, caller, verb)
+		default:
+			s.respond(msg, verb, nil, &apiError{"busy", "conversation reads are busy"})
+		}
+		return
+	}
 	timeout := 10 * time.Second
 	if caller == "owner" && verb == "admin" {
 		var request struct {
@@ -228,6 +239,47 @@ func (s *Service) handleControl(msg *nats.Msg) {
 	s.respond(msg, verb, response, err)
 }
 
+func (s *Service) handleConversationRead(msg *nats.Msg, caller, verb string) {
+	defer func() { <-s.readSlots }()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	started := time.Now()
+	defer func() {
+		if elapsed := time.Since(started); elapsed >= time.Second {
+			s.config.Logger.Info("slow conversation read", "tenant", s.config.Tenant, "operation", verb, "elapsed", elapsed)
+		}
+	}()
+	agent, _, err := s.controlAgent(ctx, caller)
+	if err == nil && !agent.conversational() {
+		err = forbidden(agent.kind() + " identities cannot use ctl." + verb)
+	}
+	if err != nil {
+		s.respond(msg, verb, nil, err)
+		return
+	}
+	var response any
+	switch verb {
+	case "unread":
+		response, err = s.unread(ctx, caller, msg.Data)
+	case "history":
+		response, err = s.history(ctx, caller, msg.Data)
+	}
+	if err != nil {
+		s.respond(msg, verb, nil, err)
+		return
+	}
+	// The scans run concurrently with delivery. Serialize only the final
+	// authorization and reply with revocation and identity replacement.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current, _, err := s.controlAgent(ctx, caller)
+	if err == nil && (!current.conversational() || !current.RegisteredAt.Equal(agent.RegisteredAt) ||
+		current.RebindID != agent.RebindID) {
+		err = forbidden("agent identity changed during read")
+	}
+	s.respond(msg, verb, response, err)
+}
+
 func (s *Service) respond(msg *nats.Msg, verb string, response any, err error) {
 	if err != nil {
 		var rejection *apiError
@@ -262,13 +314,7 @@ func (s *Service) control(ctx context.Context, caller, verb string, body []byte)
 		}
 		return nil, forbidden("owner must use ctl.admin.owner")
 	}
-	if err := s.activeAgent(ctx, caller); err != nil {
-		return nil, err
-	}
-	agent, revision, err := readState[Agent](ctx, s.state, "agent."+caller)
-	if errors.Is(err, jetstream.ErrKeyNotFound) {
-		return nil, missing("unknown agent")
-	}
+	agent, revision, err := s.controlAgent(ctx, caller)
 	if err != nil {
 		return nil, err
 	}
@@ -381,6 +427,17 @@ func (s *Service) control(ctx context.Context, caller, verb string, body []byte)
 	default:
 		return nil, missing("unknown control operation")
 	}
+}
+
+func (s *Service) controlAgent(ctx context.Context, caller string) (Agent, uint64, error) {
+	if err := s.activeAgent(ctx, caller); err != nil {
+		return Agent{}, 0, err
+	}
+	agent, revision, err := readState[Agent](ctx, s.state, "agent."+caller)
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		err = missing("unknown agent")
+	}
+	return agent, revision, err
 }
 
 func (s *Service) clientVersion(ctx context.Context, name, verb string, body []byte, agent Agent, revision uint64) (any, error) {
