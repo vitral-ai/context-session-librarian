@@ -7,12 +7,16 @@ import urllib.request
 import ipaddress
 import uuid
 import http.client
+import math
+import random
+import re
+from email.utils import parsedate_to_datetime
 
 from csl_sync_state import SyncError
 from csl_version import __version__ as VERSION
 
 MAX_RESPONSE = 16 * 1024 * 1024
-ERROR_CODES = {'recovery_sign_in_required', 'recovery_unbound',
+ERROR_CODES = {'account_busy', 'recovery_sign_in_required', 'recovery_unbound',
                'unauthenticated', 'session_revoked', 'forbidden', 'not_found', 'invalid_input',
                'prefix_mismatch', 'revision_conflict', 'idempotency_conflict', 'limit_exceeded',
                'writer_device_required', 'writer_fenced', 'writer_in_use', 'writer_snapshot_changed',
@@ -29,6 +33,37 @@ def checked_url(value):
             (parts.scheme != 'https' and not (parts.scheme == 'http' and loopback)) or not parts.hostname or parts.username or parts.password or parts.query or parts.fragment):
         raise SyncError('unsafe_endpoint_url')
     return value.rstrip('/')
+
+
+def retry_after_seconds(value):
+    """Accept Retry-After delta seconds or an HTTP date; never retry early."""
+    if not isinstance(value, str):
+        return None
+    try:
+        if re.fullmatch(r'[0-9]+', value.strip()):
+            seconds = float(value)
+            return seconds if math.isfinite(seconds) else 1e9
+        stamp = parsedate_to_datetime(value)
+        if stamp.tzinfo is not None:
+            return max(0, stamp.timestamp() - time.time())
+    except (ValueError, TypeError, OverflowError):
+        pass
+    return None
+
+
+class WriterRetryBudget:
+    """Registry retry admission, not a deadline for credential rotation.
+
+    Token lookup/refresh keeps its own bounded recovery policy. Its elapsed time
+    consumes this window; no Registry submission is admitted after it closes.
+    """
+    def __init__(self):
+        self.deadline = time.monotonic() + 45
+        self.attempts = 0
+        self.failure = None
+
+    def exhausted(self):
+        return self.attempts >= 8 or time.monotonic() >= self.deadline
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -49,12 +84,21 @@ class HTTP:
     def error_metadata(self, failure, detail):
         """Optional boundary for a subclass to retain validated public metadata."""
 
-    def request(self, url, method='GET', *, data=None, headers=None, retry=False):
-        for attempt in range(self.attempts if retry else 1):
+    def request(self, url, method='GET', *, data=None, headers=None, retry=False, writer_busy=False):
+        budget = (writer_busy if isinstance(writer_busy, WriterRetryBudget) else
+                  WriterRetryBudget() if writer_busy else None)
+        deadline = budget.deadline if budget else None
+        attempt = 0
+        while True:
+            if budget:
+                if budget.exhausted():
+                    raise budget.failure or SyncError('account_busy', status=429, retryable=True)
+                budget.attempts += 1
             try:
                 request = urllib.request.Request(url, data=data, method=method, headers=headers or {})
                 self.request_created(request)
-                with self.opener.open(request, timeout=self.timeout) as response:
+                with self.opener.open(request, timeout=min(self.timeout, max(0.001, deadline - time.monotonic()))
+                                      if deadline is not None else self.timeout) as response:
                     raw = response.read(MAX_RESPONSE + 1)
                     if len(raw) > MAX_RESPONSE:
                         raise SyncError('response_limit_exceeded')
@@ -68,6 +112,7 @@ class HTTP:
                         raise SyncError('invalid_server_response')
                     return result
             except urllib.error.HTTPError as error:
+                retry_header = error.headers.get("Retry-After") if error.headers else None
                 try:
                     value = json.loads(error.read(256 * 1024))
                     detail = value.get('error', {})
@@ -80,14 +125,34 @@ class HTTP:
                 if not isinstance(code, str) or code not in self.error_codes:
                     code = 'http_' + str(error.code)
                 transient = error.code in (408, 429, 500, 502, 503, 504)
-                delay = min(max(float(delay), 0), 30) if type(delay) in (float, int) else None
+                delay = min(max(float(delay), 0), 30) if type(delay) in (float, int) and math.isfinite(delay) else None
+                if writer_busy and error.code == 429 and code == 'account_busy':
+                    parsed = retry_after_seconds(retry_header)
+                    if parsed is not None:
+                        delay = max(delay or 0, parsed)
                 failure = SyncError(code, status=error.code, retryable=transient, retry_after=delay)
                 self.error_metadata(failure, detail)
             except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException):
                 failure = SyncError('registry_unavailable', retryable=True)
-            if not retry or not failure.retryable or attempt + 1 >= self.attempts:
+            if budget:
+                budget.failure = failure
+            if budget and failure.status == 429 and failure.code == 'account_busy':
+                base = failure.retry_after if failure.retry_after is not None else min(2 ** (budget.attempts - 1), 8)
+                wait = base + random.uniform(0.1, 0.5)
+                if budget.exhausted() or time.monotonic() + wait >= deadline:
+                    raise failure from None  # account_busy + retryable: keep the exact intent.
+                self.sleep(wait)
+                if time.monotonic() >= deadline:
+                    raise failure from None
+                continue
+            if (not retry or not failure.retryable or attempt + 1 >= self.attempts or
+                    (budget and budget.exhausted())):
                 raise failure from None
-            self.sleep(failure.retry_after if failure.retry_after is not None else min(2 ** attempt, 8))
+            wait = failure.retry_after if failure.retry_after is not None else min(2 ** attempt, 8)
+            if deadline is not None and time.monotonic() + wait >= deadline:
+                raise failure from None
+            self.sleep(wait)
+            attempt += 1
 
 
     def download(self, url, headers, sink, limit, *, response_headers=None):
@@ -132,7 +197,7 @@ class Registry:
         self.endpoint = checked_url(endpoint)
         self.tokens, self.http = tokens, http or HTTP()
 
-    def call(self, method, path, *, body=None, binary=None, headers=None, key=None):
+    def call(self, method, path, *, body=None, binary=None, headers=None, key=None, writer_busy=False):
         if not path.startswith('/'):
             raise SyncError('invalid_registry_path')
         supplied = dict(headers or {})
@@ -147,16 +212,27 @@ class Registry:
             supplied['Content-Type'] = 'application/json'
         elif binary is not None:
             supplied['Content-Type'] = 'application/octet-stream'
+        writer_busy = writer_busy or (method == 'POST' and re.fullmatch(
+            r'/sessions/[A-Za-z0-9_-]+/writer/(?:release|acquire|handoff/(?:release|acquire))', path))
+        budget = WriterRetryBudget() if writer_busy else None
         for auth_attempt in range(2):
+            if budget and budget.exhausted():
+                raise budget.failure or SyncError('account_busy', status=429, retryable=True)
             supplied['Authorization'] = 'Bearer ' + self.tokens.access_token()
             try:
                 return self.http.request(self.endpoint + path, method, data=binary, headers=supplied,
-                                         retry=(method in ('GET', 'PUT', 'DELETE') or bool(key)))
+                                         retry=(method in ('GET', 'PUT', 'DELETE') or bool(key)),
+                                         **({'writer_busy': budget} if budget else {}))
             except SyncError as error:
                 if error.code == 'session_revoked':
                     self.tokens.revoke_locally()
                     raise
                 if error.status != 401 or auth_attempt:
+                    raise
+                # Do not consume a rotating credential when no Registry retry
+                # can follow. Credential rotation has its own timeout; its time
+                # still consumes this admission window.
+                if budget and budget.exhausted():
                     raise
                 self.tokens.access_token(force_refresh=True)
 

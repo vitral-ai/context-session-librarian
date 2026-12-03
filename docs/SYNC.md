@@ -180,6 +180,17 @@ request ID, snapshot and generation stay unchanged. A different snapshot or
 writer refuses; exhausted contention keeps the local fence and returns retryable
 `revision_conflict`, so only the original intent may resume. Unknown outcomes
 retain the existing exact-request recovery; other errors are not retried here.
+Ordinary writer preflight/readback GETs, release/acquire and target-bound
+handoff POSTs retry definitive
+`429 account_busy` refusals using the same body and request key. The bounded
+retry honors `Retry-After` plus jitter, with eight total Registry submissions
+per call and a 45-second Registry retry-admission window shared across mixed
+errors and credential refresh. Token lookup/rotation retains its own timeout
+and recovery rules: a call can finish later if that credential operation runs
+past the window, but no Registry retry is sent afterward. Refresh is skipped
+when no retry can be admitted. Exhaustion returns retryable `account_busy`: account busy, will retry
+with the original intent. A delay beyond the budget returns immediately without
+retrying early. This does not retry an ambiguous release or create a new request.
 
 If the flush changes the snapshot, inspect the completed session and repeat
 with its new snapshot ID. A missing managed receipt refuses with
