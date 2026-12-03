@@ -2328,6 +2328,9 @@ func TestOperatorMode(t *testing.T) {
 			if allowed, _, _, err := service.pairAllowed(ctx, laptopAgent, "comms-orchestrator"); err != nil || !allowed {
 				t.Fatal("issue did not allow the coordinator pair")
 			}
+			check(issue, "forbidden")
+			check(map[string]any{"action": "issue", "name": "delegated-worker-a", "cli": "codex", "machine": "laptop",
+				"role": "worker", "thread": randomID()}, "forbidden")
 			var pending sendResult
 			if json.Unmarshal(check(map[string]any{"action": "issue-check", "name": laptopAgent, "id": issued.TestID}, ""), &pending) != nil ||
 				pending.State != "pending" {

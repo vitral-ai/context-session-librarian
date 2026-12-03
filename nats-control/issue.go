@@ -75,11 +75,18 @@ func (s *Service) issueDelegated(ctx context.Context, actor string, request issu
 	} else if len(request.Pairs) > 0 {
 		return nil, invalid("pairs require a coordinator")
 	}
+	// New agents only: re-issuing an existing identity to the delegate
+	// would let it act as that agent.
 	_, _, err := readState[Agent](ctx, s.state, "agent."+request.Name)
-	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+	if err == nil {
+		return nil, forbidden("agent " + request.Name + " is already registered; issue creates new agents only")
+	}
+	if !errors.Is(err, jetstream.ErrKeyNotFound) {
 		return nil, err
 	}
-	created := errors.Is(err, jetstream.ErrKeyNotFound)
+	if err := s.activeAgent(ctx, request.Name); err != nil {
+		return nil, err
+	}
 	result, err := s.register(ctx, adminRequest{Name: request.Name, CLI: request.CLI, Machine: request.Machine,
 		Role: request.Role, Coordinators: coordinators})
 	if err != nil {
@@ -90,9 +97,7 @@ func (s *Service) issueDelegated(ctx context.Context, actor string, request issu
 		return nil, errors.New("registration returned no credential")
 	}
 	undo := func(err error) (any, error) {
-		if created {
-			s.removeAgentRecord(ctx, request.Name)
-		}
+		s.removeAgentRecord(ctx, request.Name)
 		return nil, err
 	}
 	if request.Delivery != "" {
