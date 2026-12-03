@@ -8,6 +8,20 @@ The version records below refer to their original published tags, which are unch
 
 ## Version records
 
+### v0.5.20 — safe pre-request collector refresh recovery release candidate
+
+A transport-proven connection failure before any request bytes preserves the
+ready refresh credential and lets the existing watcher backoff retry. Failed
+writes, response loss and prior unresolved attempts keep the current fail-closed
+rotation policy; this release adds no issuer reconciliation. It also includes
+the NATS completion, held-message and status fixes, failed laptop issue-onboarding
+rollback and Claude default settings compatibility listed in CHANGELOG.
+Publish after independent review and exact hosted/native checks. Notify the
+coordinator before publication. For retained installs, fetch tags, switch to
+`v0.5.20` and re-run `./install.sh` with the same prefix (`./install.sh PREFIX`
+for a custom prefix). Verify `csl --version` reports 0.5.20 and `csl sync --help`
+and `csl-resume-action --help` work. Preserve profiles and authentication.
+
 ### v0.5.19 — workspace retention checks and move pins release candidate
 
 The watcher checks current retention of an explicit workspace manifest at its
