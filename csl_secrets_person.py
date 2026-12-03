@@ -9,6 +9,9 @@ signed JWT cross machines (a JWT alone cannot log in).
   laptop:  csl secrets person install person-x --creds PATH < jwt  -> writes PATH (0600) from JWT + local seed
   laptop:  csl secrets person renew person-x --creds PATH --nats-config C
                                                                    -> new local key, ctl.renew signs it, PATH replaced
+
+The credential lives 24 hours: renew while it is still valid. After it expires, start again
+with key, a fresh owner register, and install (remove the expired creds file first).
 """
 import os
 from pathlib import Path
@@ -235,6 +238,7 @@ def add_commands(actions):
     parser.add_argument('--nats-config', type=Path, required=True)
     parser = step('install', cmd_install, 'Laptop: write the credential from the JWT (stdin) and the local key.')
     parser.add_argument('--creds', type=Path, required=True)
-    parser = step('renew', cmd_renew, 'Laptop: renew with a new local key.')
+    parser = step('renew', cmd_renew, 'Laptop: renew with a new local key while the 24h credential is still valid '
+                                      '(after expiry: key, owner register, install).')
     parser.add_argument('--creds', type=Path, required=True)
     parser.add_argument('--nats-config', type=Path, required=True)
