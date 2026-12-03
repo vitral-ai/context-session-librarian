@@ -185,6 +185,15 @@ func (s *Service) handleControl(msg *nats.Msg) {
 			Action string `json:"action"`
 		}
 		if json.Unmarshal(msg.Data, &request) == nil {
+			if isInspection(request.Action) {
+				go func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+					defer cancel()
+					result, err := s.runInspection(ctx, request.Action, msg.Data)
+					s.respond(msg, request.Action, result, err)
+				}()
+				return
+			}
 			if request.Action == "onboard" || request.Action == "offboard" || request.Action == "rebind" {
 				// Delivery receipts must keep flowing while an owner enrollment waits.
 				go func() {

@@ -564,8 +564,136 @@ class Machine:
         except APPLY_ERRORS:
             return {'state': 'failed', 'step': self.step}
 
+    def adapter_state(self, name):
+        receivers = self.receivers
+        with receivers.lock:
+            if name in receivers.retiring and not receivers.retired(name):
+                return 'retiring'
+            if receivers.paused(name):
+                return 'paused'
+            run = receivers.running.get(name)
+            if run is None:
+                return 'stopped'
+            if not run.thread.is_alive():
+                return 'exited'
+            if time.monotonic() - run.drain.beat > STUCK_AFTER:
+                return 'stuck'
+            return 'ready' if run.ready.is_set() else 'connecting'
+
+    def hooks_present(self, profile, home, tenant, name, session):
+        try:
+            hooks = read_private(profile / 'settings.json').get('hooks', {})
+        except FileNotFoundError:
+            return False
+        for event in HOOK_EVENTS:
+            command = shlex.join([sys.executable, str(self.launcher), 'bridge',
+                                  '--home', str(home), 'hook', '--agent', name, '--event', event,
+                                  '--nats-tenant', tenant, '--nats-hook-session', session])
+            handler = {'type': 'command', 'command': command, 'timeout': 10}
+            if not any(handler in group.get('hooks', []) for group in hooks.get(event, [])):
+                return False
+        return True
+
+    def inspect(self, name):
+        """Local facts about one agent: no secrets, no message content."""
+        from csl_bridge_claude_notify import endpoint as live_endpoint, owned_json
+
+        raw = read_private(self.receivers.path)
+        configured = raw['agents'].get(name)
+        if not configured:
+            return {'session': None, 'cwd': None, 'process': 'absent', 'adapter': 'not_configured',
+                    'hooks': 'n/a', 'cross_session': None}
+        session = identifier(configured['session'])
+        result = {'session': session, 'cwd': None, 'process': 'absent',
+                  'adapter': self.adapter_state(name), 'hooks': 'n/a', 'cross_session': None}
+        if configured.get('cli') == 'claude':
+            profile = Path(configured['claude_config']).expanduser()
+            home = Path(configured['mailbox_home']).expanduser()
+            try:
+                live = live_endpoint(profile, session, missing_ok=True)
+            except (BridgeError, OSError, ValueError):
+                live = None
+            if live:
+                record = live[0]
+                result.update(process='live', cwd=record.get('cwd') if isinstance(record.get('cwd'), str) else None)
+            others = []
+            for path in (profile / 'sessions').glob('*.json'):
+                try:
+                    record = owned_json(path)
+                except (BridgeError, OSError, ValueError):
+                    continue
+                if (record.get('name') == name and record.get('kind') == 'interactive'
+                        and record.get('sessionId') != session and isinstance(record.get('sessionId'), str)):
+                    others.append(identifier(record['sessionId']))
+            if others:
+                result['wrong_session'] = sorted(others)
+            result['hooks'] = 'ok' if self.hooks_present(profile, home, raw['tenant'], name, session) else 'missing'
+            try:
+                value = read_private(profile / 'settings.json').get('crossSessionInbound')
+            except FileNotFoundError:
+                value = None
+            result['cross_session'] = value if isinstance(value, str) else None
+        else:
+            try:
+                thread = self.connector.ready().call('thread/read', {'threadId': session, 'includeTurns': False},
+                                                     timeout=1)['thread']
+                status = thread['status']['type']
+                result['process'] = 'live' if status in ('idle', 'active') else 'not_loaded'
+                result['cwd'] = thread.get('cwd') if isinstance(thread.get('cwd'), str) else None
+            except (BridgeError, OSError, KeyError, TypeError, RuntimeRejected, RuntimeUnavailable):
+                result['process'] = 'unknown'
+        return result
+
+    def doctor(self, name):
+        """Fix what is safe for one agent and name what is left for a person."""
+        findings = []
+        facts = self.inspect(name)
+        if facts['adapter'] == 'not_configured':
+            return {'inspect': facts, 'findings': [
+                {'check': 'mapping', 'state': 'needs_person', 'detail': 'no adapter mapping on this machine; onboard it'}]}
+        if facts['adapter'] in ('stopped', 'exited', 'stuck'):
+            self.receivers.supervise_once(set())
+            after = self.adapter_state(name)
+            state = 'fixed' if after in ('ready', 'connecting') else 'needs_person'
+            findings.append({'check': 'adapter', 'state': state, 'detail': facts['adapter'] + ' -> ' + after})
+        elif facts['adapter'] == 'retiring':
+            findings.append({'check': 'adapter', 'state': 'needs_person',
+                             'detail': 'a stuck receiver thread has not exited; restart the connector'})
+        else:
+            findings.append({'check': 'adapter', 'state': 'ok', 'detail': facts['adapter']})
+        configured = read_private(self.receivers.path)['agents'][name]
+        if facts['hooks'] == 'missing':
+            raw = read_private(self.receivers.path)
+            self.hooks(Path(configured['claude_config']).expanduser(), Path(configured['mailbox_home']).expanduser(),
+                       raw['tenant'], name, facts['session'], True)
+            findings.append({'check': 'hooks', 'state': 'fixed', 'detail': 'hook entries added'})
+        elif facts['hooks'] == 'ok':
+            findings.append({'check': 'hooks', 'state': 'ok', 'detail': ''})
+        if facts['process'] != 'live':
+            findings.append({'check': 'session', 'state': 'needs_person',
+                             'detail': f"session {facts['session']} is {facts['process']}; csl agents open {name}"})
+        else:
+            findings.append({'check': 'session', 'state': 'ok', 'detail': 'live'})
+        if facts.get('wrong_session'):
+            findings.append({'check': 'window', 'state': 'needs_person',
+                             'detail': 'a window named ' + name + ' is open on ' + ', '.join(facts['wrong_session'])
+                             + '; close it and csl agents open ' + name})
+        if configured.get('cli') == 'claude':
+            if facts['cross_session'] == 'accept':
+                findings.append({'check': 'cross_session', 'state': 'ok', 'detail': 'accept'})
+            else:
+                findings.append({'check': 'cross_session', 'state': 'needs_person',
+                                 'detail': 'wake-ups wait behind the deliver? prompt; set crossSessionInbound '
+                                           'to accept in ' + str(Path(configured['claude_config']) / 'settings.json')})
+        return {'inspect': self.inspect(name), 'findings': findings}
+
     def apply_request(self, request):
         action, name = request['action'], agent_name(request['name'], registration=True)
+        if action in ('inspect', 'doctor'):
+            if set(request) != {'action', 'name'}:
+                raise BridgeError('Unexpected inspection fields')
+            self.step = action
+            return {'state': 'ready', 'step': action, action: getattr(self, action)(name)}
         if action not in ('onboard', 'offboard'):
             raise BridgeError('Unsupported machine provisioning action')
         if request['cli'] not in ('codex', 'claude'):

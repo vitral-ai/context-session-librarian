@@ -1723,6 +1723,43 @@ func TestOperatorMode(t *testing.T) {
 			}
 			call(worker, "ctl.receipt."+name, testReceipt(payload, testID), "")
 			expectResult(onboard, "onboarded")
+			// inspect and doctor relay the machine's answer without the control lock.
+			for _, action := range []string{"inspect", "doctor"} {
+				reply := sendOwner(map[string]any{"action": action, "name": name})
+				msg, err := requests.NextMsg(5 * time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var asked map[string]string
+				if json.Unmarshal(msg.Data, &asked) != nil || asked["action"] != action || asked["name"] != name || len(asked) != 2 {
+					t.Fatalf("bad machine %s request: %s", action, msg.Data)
+				}
+				call(sender, "ctl.status.sender", map[string]any{}, "")
+				facts := `{"session":"` + input.Thread + `","adapter":"ready","hooks":"ok"}`
+				answer := `{"state":"ready","step":"inspect","inspect":` + facts + `}`
+				if action == "doctor" {
+					answer = `{"state":"ready","step":"doctor","doctor":{"inspect":` + facts +
+						`,"findings":[{"check":"adapter","state":"fixed","detail":"stopped -> ready"}]}}`
+				}
+				if err := msg.Respond([]byte(answer)); err != nil {
+					t.Fatal(err)
+				}
+				var result inspection
+				got := <-reply
+				if got == nil || json.Unmarshal(got.Data, &result) != nil || result.Name != name || result.Machine != "fixture" ||
+					!bytes.Contains(result.Inspect, []byte(input.Thread)) {
+					t.Fatalf("bad %s result: %v", action, got)
+				}
+				if action == "doctor" && (len(result.Findings) != 1 || result.Findings[0].State != "fixed") {
+					t.Fatalf("doctor findings not relayed: %+v", result.Findings)
+				}
+			}
+			var unknown inspection
+			missingReply := <-sendOwner(map[string]any{"action": "inspect", "name": "inspect-nobody"})
+			if missingReply == nil || json.Unmarshal(missingReply.Data, &unknown) != nil {
+				t.Fatal("inspect of an unknown agent did not answer")
+			}
+			assertResponseCode(t, missingReply.Data, "not_found")
 			retry := sendOwner(input)
 			payload = expectProvision(requests, "onboard")
 			retryID := witnessID(payload)
