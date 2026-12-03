@@ -57,7 +57,9 @@ scripts/publish_release.sh vX.Y.Z REVIEWED_SHA MERGED_SHA NOTES_FILE TEST_RUN IM
 
 Use full commit IDs and the exact successful workflow run IDs. The script refuses
 a merge tree that differs from the independently reviewed tree, verifies the
-protected-main ancestry, version and all three workflow identities and SHAs, then
-creates a new annotated tag and release. If main introduced other changes, obtain
+canonical repository main ancestry, version and all three workflow identities and SHAs, then
+pushes a new annotated tag to that same canonical repository and reads back its
+exact tag object and commit through the GitHub API before creating the release.
+Local origin/pushurl settings are not used. If main introduced other changes, obtain
 review and green runs for that exact combined tree first. Existing remote tags are
 never reused. A failed push/publication requires inspection; do not move a tag.

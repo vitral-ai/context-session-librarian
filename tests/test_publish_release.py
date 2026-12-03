@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -31,17 +32,35 @@ class PublishReleaseTests(unittest.TestCase):
         self.log = self.root / 'gh.log'
         bin_dir = self.root / 'bin'
         bin_dir.mkdir()
+        git_wrapper = bin_dir / 'git'
+        git_wrapper.write_text('#!/usr/bin/env python3\n'
+                               'import os,sys\n'
+                               'args=sys.argv[1:]\n'
+                               'url="https://github.com/vitral-ai/context-session-librarian.git"\n'
+                               'if args[0] in ("fetch","push","ls-remote") and url not in args:\n'
+                               ' sys.exit("not the canonical remote")\n'
+                               'args=[os.environ["CANONICAL_FIXTURE"] if a==url else a for a in args]\n'
+                               'os.execv(os.environ["REAL_GIT"],[os.environ["REAL_GIT"],*args])\n')
+        git_wrapper.chmod(0o755)
         gh = bin_dir / 'gh'
         gh.write_text('#!/usr/bin/env python3\n'
-                      'import json,os,sys\n'
+                      'import json,os,sys,subprocess\n'
                       'with open(os.environ["GH_LOG"],"a") as f: f.write(json.dumps(sys.argv[1:])+"\\n")\n'
                       'if sys.argv[1:3]==["run","view"]:\n'
                       ' names={"1":"Tests","2":"Workload image source","3":"Isolated native validation"}\n'
                       ' print(json.dumps({"headSha":os.environ["RUN_SHA"],"name":names[sys.argv[3]],'
-                      '"status":"completed","conclusion":os.environ.get("RUN_CONCLUSION","success")}))\n')
+                      '"status":"completed","conclusion":os.environ.get("RUN_CONCLUSION","success")}))\n'
+                      'elif sys.argv[1]=="api":\n'
+                      ' ref="refs/tags/v0.5.22"\n'
+                      ' kind="tag" if "/git/ref/" in sys.argv[2] else "commit"\n'
+                      ' if kind=="commit": ref+="^{}"\n'
+                      ' sha=subprocess.check_output([os.environ["REAL_GIT"],"--git-dir",os.environ["CANONICAL_FIXTURE"],"rev-parse",ref],text=True).strip()\n'
+                      ' if kind=="commit" and os.environ.get("WRONG_TARGET"): sha="0"*40\n'
+                      ' print(json.dumps({"object":{"type":kind,"sha":sha}}))\n')
         gh.chmod(0o755)
         self.env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ['PATH'],
-                        GH_LOG=str(self.log), RUN_SHA=self.reviewed)
+                        GH_LOG=str(self.log), RUN_SHA=self.reviewed,
+                        CANONICAL_FIXTURE=str(self.remote), REAL_GIT=shutil.which('git'))
 
     def git(self, *args, cwd=None):
         return subprocess.check_output(['git', *args], cwd=cwd or self.repo,
@@ -95,3 +114,21 @@ class PublishReleaseTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('tag already exists', result.stderr)
         self.assert_no_tag()
+
+    def test_wrong_origin_and_pushurl_cannot_redirect_publication(self):
+        wrong = self.root / 'wrong.git'
+        self.git('init', '--bare', str(wrong))
+        self.git('remote', 'set-url', 'origin', str(wrong))
+        self.git('config', 'remote.origin.pushurl', str(wrong))
+        result = self.publish()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git('--git-dir', str(wrong), 'tag', '-l'), '')
+        self.assertEqual(self.git('--git-dir', str(self.remote), 'rev-parse',
+                                  'v0.5.22^{}').strip(), self.reviewed)
+
+    def test_canonical_tag_target_mismatch_refuses_release(self):
+        self.env['WRONG_TARGET'] = '1'
+        result = self.publish()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('annotated tag target mismatch', result.stderr)
+        self.assertNotIn('release', self.log.read_text())
