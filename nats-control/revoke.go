@@ -53,13 +53,26 @@ func (s *Service) activeAgent(ctx context.Context, name string) error {
 	return nil
 }
 
+// deliveryAgent reports whether name takes part in messaging: active and a
+// conversation agent. Runtime and machine identities are skipped by delivery,
+// pairs, digests and team status.
 func (s *Service) deliveryAgent(ctx context.Context, name string) (bool, error) {
 	var failure *apiError
 	err := s.activeAgent(ctx, name)
 	if errors.As(err, &failure) {
 		return false, nil
 	}
-	return err == nil, err
+	if err != nil {
+		return false, err
+	}
+	agent, _, err := readState[Agent](ctx, s.state, "agent."+name)
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return agent.conversational(), nil
 }
 
 func (s *Service) revoke(ctx context.Context, name string) (any, error) {

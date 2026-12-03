@@ -39,8 +39,38 @@ type Agent struct {
 	RebindID      string    `json:"rebind_id,omitempty"`
 	HistoryPins   []string  `json:"history_pins,omitempty"`
 	RegisteredAt  time.Time `json:"registered_at,omitzero"`
-	Kind          string    `json:"kind,omitempty"`
-	ForkedFrom    string    `json:"forked_from,omitempty"`
+	// Kind is conversation (stored empty), runtime or machine. Runtime and
+	// machine identities have no conversation: cli none, no delivery, no pairs.
+	Kind string `json:"kind,omitempty"`
+	// ForkedFrom names the source agent of a fork; forks get no secret roles.
+	ForkedFrom string `json:"forked_from,omitempty"`
+}
+
+const (
+	KindConversation = "conversation"
+	KindRuntime      = "runtime"
+	KindMachine      = "machine"
+)
+
+// kind is the agent's effective kind; an empty Kind is a conversation agent.
+func (agent Agent) kind() string {
+	if agent.Kind == "" {
+		return KindConversation
+	}
+	return agent.Kind
+}
+
+// conversational agents have a session, delivery, pairs and a mailbox consumer.
+func (agent Agent) conversational() bool {
+	return agent.kind() == KindConversation
+}
+
+// storedKind maps a requested kind to the stored value (conversation is empty).
+func storedKind(kind string) string {
+	if kind == KindConversation {
+		return ""
+	}
+	return kind
 }
 
 func defaultDelivery(role string) string {

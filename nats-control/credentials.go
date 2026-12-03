@@ -31,8 +31,16 @@ func isRegisteredName(name string) bool {
 }
 
 func validAgent(agent Agent) bool {
-	return (agent.Role == "worker" || agent.Role == "orchestrator") &&
-		(agent.CLI == "claude" || agent.CLI == "codex") && machineName.MatchString(agent.Machine)
+	if !machineName.MatchString(agent.Machine) || (agent.ForkedFrom != "" && !isRegisteredName(agent.ForkedFrom)) {
+		return false
+	}
+	switch agent.Kind {
+	case "":
+		return (agent.Role == "worker" || agent.Role == "orchestrator") && (agent.CLI == "claude" || agent.CLI == "codex")
+	case KindRuntime, KindMachine:
+		return agent.Role == "worker" && agent.CLI == "none" && agent.Delivery == ""
+	}
+	return false
 }
 
 func issueCredentials(signer nkeys.KeyPair, account, tenant, name string, agent Agent, now time.Time, domains ...string) (credentials, string, error) {
@@ -68,7 +76,18 @@ func issueCredentials(signer nkeys.KeyPair, account, tenant, name string, agent 
 		claims.IssuerAccount = account
 	}
 	claims.Expires = now.Add(credentialLifetime).Unix()
-	claims.Tags = jwt.TagList{"role:" + agent.Role, "cli:" + agent.CLI, "machine:" + agent.Machine}
+	claims.Tags = jwt.TagList{"role:" + agent.Role, "cli:" + agent.CLI, "machine:" + agent.Machine, "kind:" + agent.kind()}
+	if !agent.conversational() {
+		// A runtime or machine identity only makes control requests as itself:
+		// no send, no mailbox consumer, no wake subject.
+		claims.Pub.Allow = jwt.StringList{root + ".ctl.*." + name}
+		claims.Sub.Allow = jwt.StringList{agentInboxPrefix(tenant, name) + ".>"}
+		token, err := claims.Encode(signer)
+		if err != nil {
+			return credentials{}, "", err
+		}
+		return credentials{JWT: token, Seed: string(seed), ExpiresAt: time.Unix(claims.Expires, 0).UTC(), IssuedAt: time.Unix(claims.IssuedAt, 0).UTC()}, publicKey, nil
+	}
 	claims.Pub.Allow = jwt.StringList{
 		root + ".send." + name,
 		root + ".ctl.*." + name,
