@@ -228,7 +228,8 @@ class Approver:
                     await self.keep_evidence(page, request_id, kind)
                     return 'failed', f'{kind}_repeated'
                 if kind in coded:
-                    # One code per page: the same page back after a code means it was rejected (one short re-read).
+                    # One value per page (password or code): the same page back means it was rejected (one short
+                    # re-read). Never typed twice: repeated wrong passwords lead to lockouts.
                     if kind not in graced:
                         graced.add(kind)
                         seen.pop()
@@ -244,8 +245,12 @@ class Approver:
                 if secret_specs(rule) and spec is None:
                     # No stored secret for this page (e.g. 2FA on an account without a totp row): a person decides.
                     return 'person_needed', f'{kind}_no_secret'
+                if spec:
+                    # Which tagged secret went into which page (never the value): shows the right tag on first runs.
+                    self.log({'event': 'codex_fill', 'request_id': request_id, 'page': kind,
+                              'secret': f'{spec[0]}:{spec[1]}'})
                 await self.act(page, rule, code, spec)
-                if rule['action'] == 'fill_code':
+                if rule['action'] in ('fill_code', 'fill_secret'):
                     coded.add(kind)
                 await page.settle(PAGE_SETTLE)
             return 'failed', 'too_many_steps'

@@ -16,7 +16,7 @@
     "Secrets: a rule's secret_any lists [provider, step] pairs from the approver's codex-plan secrets; the first that exists is used. The email comes from the password secret's account tag.",
     "Accounts that sign in to OpenAI with Google (dev7@bizglo.com): OpenAI hands the email to accounts.google.com; the Google identifier, password and 2-Step (authenticator) pages are filled, the account chooser and the 'signing back in to OpenAI' page are clicked, then OpenAI continues. Google phone, device, passkey, recaptcha and 'couldn't sign you in' checks are person-only.",
     "Approval counts only on approved_hosts (auth.openai.com).",
-    "Code pages (Google 2-Step, OpenAI MFA) get one code each; if the same page comes back after the code (after one short re-read), the run goes to the person path as <page>_rejected."
+    "Password and code pages get one value each; if the same page comes back after the code (after one short re-read), the run goes to the person path as <page>_rejected."
   ],
   "pages": [
     {
@@ -209,7 +209,7 @@
       "kind": "device_code",
       "action": "fill_device_code",
       "url_any": [
-        "/codex/device"
+        "https://auth.openai.com/codex/device"
       ],
       "selector_any": [
         "input[name='code']",

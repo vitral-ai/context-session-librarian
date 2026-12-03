@@ -309,6 +309,18 @@ class GoogleSignInTests(unittest.TestCase):
         self.assertEqual(asked, ['password', 'totp'])  # one code only
         self.assertFalse(any(entry[0] == 'screenshot' for entry in log))  # never on a code page
 
+    def test_rejected_password_is_never_typed_twice(self):
+        wrong = ('https://accounts.google.com/v3/signin/challenge/pwd', 'Wrong password. Try again.',
+                 {"input[type='password']"})
+        result, log, asked, records = run([G_PWD, wrong, wrong, wrong])
+        self.assertEqual(result['state'], 'person_needed')
+        self.assertIn('google_password_rejected', result['message'])
+        self.assertEqual(asked, ['password'])
+        self.assertEqual(len([e for e in log if e[0] == 'fill']), 1)
+        fill = next(r for r in records if r['event'] == 'codex_fill')
+        self.assertEqual((fill['page'], fill['secret']), ('google_password', 'openai:password'))
+        self.assertNotIn(CANARY_PASSWORD, str(records))
+
     def test_slow_code_page_gets_one_re_read(self):
         result, _, asked, _ = run([G_TOTP, G_TOTP, DEVICE, CONSENT, DONE])
         self.assertEqual(result['state'], 'approved')
