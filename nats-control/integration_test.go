@@ -2782,6 +2782,61 @@ func TestOperatorMode(t *testing.T) {
 				t.Fatalf("ACK not reported: %+v", acked)
 			}
 			check(map[string]any{"action": "issue-check", "name": "delegated-worker-a", "id": issued.TestID}, "not_found")
+			// A failed laptop install aborts its never-ACKed issue: no registration,
+			// pair, session claim or usable key is left, and the name can be issued again.
+			check(map[string]any{"action": "issue-abort", "name": laptopAgent, "session": thread, "id": issued.TestID}, "forbidden")
+			// Replied after the ACK: still live, still reported acked, still not abortable.
+			testRecord, _, err := readState[messageRecord](ctx, service.state, "message."+issued.TestID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if receipt, err := service.recordMessageProgress(ctx, testRecord, "replied", time.Now().UTC()); err != nil || receipt.State != "replied" {
+				t.Fatalf("could not mark the test replied: %+v %v", receipt, err)
+			}
+			var replied sendResult
+			if json.Unmarshal(check(map[string]any{"action": "issue-check", "name": laptopAgent, "id": issued.TestID}, ""), &replied) != nil ||
+				replied.State != "acked" {
+				t.Fatalf("replied test not reported acked: %+v", replied)
+			}
+			check(map[string]any{"action": "issue-abort", "name": laptopAgent, "session": thread, "id": issued.TestID}, "forbidden")
+			if _, _, err := readState[Agent](ctx, service.state, "agent."+laptopAgent); err != nil {
+				t.Fatalf("refused abort removed the live agent: %v", err)
+			}
+			const abortedAgent = "laptop-aborted-worker"
+			abortThread := randomID()
+			abortIssue := map[string]any{"action": "issue", "name": abortedAgent, "cli": "claude", "machine": "laptop",
+				"role": "worker", "thread": abortThread, "coordinator": "comms-orchestrator"}
+			var dropped issueResult
+			if err := json.Unmarshal(check(abortIssue, ""), &dropped); err != nil || dropped.TestID == "" {
+				t.Fatalf("second issue failed: %v", err)
+			}
+			check(map[string]any{"action": "issue-abort", "name": abortedAgent, "session": randomID(), "id": dropped.TestID}, "not_found")
+			var aborted enrollmentResult
+			if err := json.Unmarshal(check(map[string]any{"action": "issue-abort", "name": abortedAgent, "session": abortThread,
+				"id": dropped.TestID}, ""), &aborted); err != nil || aborted.State != "aborted" {
+				t.Fatalf("issue-abort failed: %+v %v", aborted, err)
+			}
+			if _, _, err := readState[Agent](ctx, service.state, "agent."+abortedAgent); !errors.Is(err, jetstream.ErrKeyNotFound) {
+				t.Fatalf("aborted issue left its agent record: %v", err)
+			}
+			if _, _, err := readState[string](ctx, service.state, "session."+abortThread); !errors.Is(err, jetstream.ErrKeyNotFound) {
+				t.Fatalf("aborted issue left its session claim: %v", err)
+			}
+			if keys, err := stateKeys(ctx, service.state, "pair."+abortedAgent+".*"); err != nil || len(keys) != 0 {
+				t.Fatalf("aborted issue left pairs: %v %v", keys, err)
+			}
+			if _, _, err := readState[revocation](ctx, service.state, "revoked."+abortedAgent); !errors.Is(err, jetstream.ErrKeyNotFound) {
+				t.Fatalf("aborted issue blocked the name: %v", err)
+			}
+			if conn, err := nats.Connect(url, nats.UserJWTAndSeed(dropped.JWT, dropped.Seed)); err == nil {
+				conn.Close()
+				t.Fatal("aborted issue key still connects")
+			}
+			var again issueResult
+			if err := json.Unmarshal(check(abortIssue, ""), &again); err != nil || again.TestID == "" {
+				t.Fatalf("name not reusable after abort: %v", err)
+			}
+			check(map[string]any{"action": "issue-abort", "name": abortedAgent, "session": abortThread, "id": again.TestID}, "")
 			logged, err := os.ReadFile(auditPath)
 			if err != nil {
 				t.Fatal(err)

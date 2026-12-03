@@ -509,8 +509,13 @@ func (s *Service) abandonEnrollment(ctx context.Context, request enrollmentReque
 	if err != nil {
 		return false
 	}
-	key := issued.Subject
-	cutoff := time.Unix(issued.IssuedAt, 0).UTC()
+	return s.abandonKey(ctx, request, issued.Subject, time.Unix(issued.IssuedAt, 0).UTC()) && complete
+}
+
+// abandonKey revokes key (credentials issued before cutoff), then removes the
+// delivery test, pairs, credential records and agent record of request.
+func (s *Service) abandonKey(ctx context.Context, request enrollmentRequest, key string, cutoff time.Time) bool {
+	complete := true
 	if s.config.RevokeUsers == nil || s.revokeBatch(ctx, []string{key}, cutoff) != nil {
 		// Keep the credential records so the owner can still revoke the key.
 		s.config.Logger.Warn("abandoned enrollment credential not revoked", "tenant", s.config.Tenant, "agent", request.Name)
@@ -522,6 +527,9 @@ func (s *Service) abandonEnrollment(ctx context.Context, request enrollmentReque
 		complete = false
 	}
 	for _, peer := range enrollmentPeers(request) {
+		if peer == "" {
+			continue
+		}
 		for _, pair := range []string{"pair." + request.Name + "." + peer, "pair." + peer + "." + request.Name, pairWriteKey(request.Name, peer)} {
 			if err := s.state.Delete(ctx, pair); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
 				complete = false

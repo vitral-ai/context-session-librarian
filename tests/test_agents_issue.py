@@ -29,7 +29,7 @@ class IssueTests(unittest.TestCase):
     def run_issue(self, checks, install=None, cli=('--cli', 'claude', '--session', SESSION)):
         sent, installs = [], []
         replies = iter([{'jwt': FAKE_JWT, 'seed': FAKE_SEED, 'test_id': 't-1', 'expires_at': 'x', 'issued_at': 'y'},
-                        *({'id': 't-1', 'state': state} for state in checks)])
+                        *(state if isinstance(state, dict) else {'id': 't-1', 'state': state} for state in checks)])
 
         async def session(path, creds, operation):
             client = SimpleNamespace()
@@ -102,6 +102,20 @@ class IssueTests(unittest.TestCase):
         self.assertIn('hook_entries', str(status))
         self.assertEqual(len(sent), 1)
         self.assertNotIn('CANARY', out)
+
+    def test_rolled_back_install_aborts_the_issue(self):
+        status, out, sent, _ = self.run_issue([{'state': 'aborted', 'step': 'complete'}],
+                                              install={'state': 'failed', 'step': 'local_binding', 'rolled_back': True})
+        self.assertIn('local_binding', str(status))
+        self.assertEqual(sent[1], ('delegated', {'action': 'issue-abort', 'name': 'lap1', 'session': SESSION, 'id': 't-1'}))
+        self.assertIn('nothing left behind', json.loads(out)['detail'])
+        self.assertNotIn('CANARY', out)
+
+    def test_refused_abort_still_names_owner_cleanup(self):
+        status, out, sent, _ = self.run_issue([{'state': 'failed', 'step': 'validate'}],
+                                              install={'state': 'failed', 'step': 'local_binding', 'rolled_back': True})
+        self.assertEqual(len(sent), 2)
+        self.assertIn('owner cleanup needed', json.loads(out)['detail'])
 
     def test_missing_metadata_refused_before_issue(self):
         with mock.patch.dict(os.environ, {}, clear=False):

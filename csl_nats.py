@@ -1520,7 +1520,8 @@ def start(connector, config_path):
     for agent, endpoint in healthy.items():
         receivers.start(settings, agent, endpoint)
     connector.spawn(receivers.supervise)
-    if machine:
+    if machine and machine.credentials:
+        # Metadata without machine credentials (a laptop) has no provisioning route.
         connector.spawn(lambda: asyncio.run(provision_loop(machine, settings)))
 
 

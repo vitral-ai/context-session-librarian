@@ -9,6 +9,7 @@ import re
 import shlex
 import ssl
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -35,8 +36,44 @@ def read_private(path):
     return json.loads(private_file(path).read_text(encoding='utf-8'))
 
 
-def write_private(path, text):
-    private_directory(path.parent, create=True)
+def claude_settings(path):
+    """Read a Claude settings.json, or {} if there is none.
+
+    Claude itself writes it 0644; an owned file no one else can write is
+    tightened to 0600 before use. A symlink, another owner's file or one
+    others can write is still refused."""
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        return read_private(path)
+    try:
+        info = os.fstat(descriptor)
+        if (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                and info.st_mode & 0o077 and not info.st_mode & 0o022):
+            os.fchmod(descriptor, info.st_mode & 0o700)
+    finally:
+        os.close(descriptor)
+    return read_private(path)
+
+
+def owned_directory(path):
+    """A Claude profile directory: owned by you and writable by no one else.
+
+    Claude creates ~/.claude 0755, so it need not be 0700 like a CSL home."""
+    path = Path(path).expanduser().absolute()
+    path.mkdir(parents=True, mode=0o700, exist_ok=True)
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        raise BridgeError('Claude profile directory must be owned by you and not writable by others')
+    return path
+
+
+def write_private(path, text, *, profile=False):
+    """Atomically write a 0600 file; its directory must be a private CSL home,
+    or with profile=True a Claude profile directory (see owned_directory)."""
+    owned_directory(path.parent) if profile else private_directory(path.parent, create=True)
     if path.exists() or path.is_symlink():
         private_file(path)
     temporary = None
@@ -421,11 +458,13 @@ class Machine:
         self.receivers = receivers
         self.connector = receivers.connector
         metadata = read_private(path)
-        if set(metadata) != {'machine', 'credentials', 'credentials_dir', 'mailbox_dir',
-                             'claude_configs', 'sender_routes', 'launcher'}:
+        # credentials (the machine's provisioning creds) is checked when given;
+        # a laptop without provisioning has none.
+        if set(metadata) - {'credentials'} != {'machine', 'credentials_dir', 'mailbox_dir',
+                                               'claude_configs', 'sender_routes', 'launcher'}:
             raise BridgeError('Invalid NATS machine provisioning configuration')
         self.label = machine(metadata['machine'])
-        self.credentials = private_file(metadata['credentials'])
+        self.credentials = private_file(metadata['credentials']) if 'credentials' in metadata else None
         self.credentials_dir = Path(metadata['credentials_dir']).expanduser().absolute()
         self.mailbox_dir = Path(metadata['mailbox_dir']).expanduser().absolute()
         self.claude_configs = tuple(Path(path).expanduser().absolute() for path in metadata['claude_configs'])
@@ -458,10 +497,7 @@ class Machine:
 
     def hooks(self, profile, home, tenant, name, session, enabled):
         path = profile / 'settings.json'
-        try:
-            settings = read_private(path)
-        except FileNotFoundError:
-            settings = {}
+        settings = claude_settings(path)
         original = encode(settings)
         hooks = settings.setdefault('hooks', {})
         for event in HOOK_EVENTS:
@@ -476,7 +512,7 @@ class Machine:
                 hooks[event] = [group for group in existing if group != {'hooks': [handler]}]
         updated = encode(settings)
         if updated != original:
-            write_private(path, updated)
+            write_private(path, updated, profile=True)
 
     def sender(self, name, enabled):
         try:
@@ -577,6 +613,45 @@ class Machine:
         if credentials.absolute() != self.credentials_dir / (name + '.creds') or credentials.is_symlink():
             return
         credentials.unlink(missing_ok=True)
+
+    def discard_local(self, name):
+        """Undo whatever a failed local onboard of name left: hook entries, mailbox,
+        sender route, mapping, credential and the pending change. Each piece is
+        tried on its own; returns the steps that could not be undone."""
+        rows = self.connector.store.rows('SELECT endpoint FROM nats_provisioning WHERE name=?', (name,))
+        raw = read_private(self.receivers.path)
+        endpoint = (decode(rows[0]['endpoint']) if rows else None) or raw['agents'].get(name)
+        if not endpoint:
+            return []
+        left = []
+
+        def undo(step, action):
+            try:
+                action()
+            except FileNotFoundError:
+                pass
+            except APPLY_ERRORS:
+                left.append(step)
+
+        session = endpoint.get('session')
+        if endpoint.get('cli') == 'claude' and endpoint.get('mailbox_home'):
+            home = Path(endpoint['mailbox_home']).expanduser()
+            profile = Path(endpoint['claude_config']).expanduser()
+            undo('hook_entries', lambda: self.hooks(profile, home, raw['tenant'], name, session, False))
+            undo('mailbox_removal', lambda: self.remove_mailbox(name, home))
+        undo('sender_routes', lambda: self.sender(name, False))
+
+        def unmap():
+            current = read_private(self.receivers.path)
+            if current['agents'].pop(name, None) is not None:
+                write_private(self.receivers.path, encode(current))
+        undo('adapter_config', unmap)
+        if endpoint.get('credentials'):
+            undo('credential_removal', lambda: self.remove_credentials(name, Path(endpoint['credentials']).expanduser()))
+        if not left:
+            with self.connector.store.transaction() as db:
+                db.execute('DELETE FROM nats_provisioning WHERE name=?', (name,))
+        return left
 
     def resume_pending(self):
         failed = set()
@@ -730,10 +805,7 @@ class Machine:
             return 'ready' if run.ready.is_set() else 'connecting'
 
     def hooks_present(self, profile, home, tenant, name, session):
-        try:
-            hooks = read_private(profile / 'settings.json').get('hooks', {})
-        except FileNotFoundError:
-            return False
+        hooks = claude_settings(profile / 'settings.json').get('hooks', {})
         for event in HOOK_EVENTS:
             command = shlex.join([sys.executable, str(self.launcher), 'bridge',
                                   '--home', str(home), 'hook', '--agent', name, '--event', event,
@@ -777,10 +849,7 @@ class Machine:
             if others:
                 result['wrong_session'] = sorted(others)
             result['hooks'] = 'ok' if self.hooks_present(profile, home, raw['tenant'], name, session) else 'missing'
-            try:
-                value = read_private(profile / 'settings.json').get('crossSessionInbound')
-            except FileNotFoundError:
-                value = None
+            value = claude_settings(profile / 'settings.json').get('crossSessionInbound')
             result['cross_session'] = value if isinstance(value, str) else None
         else:
             try:
@@ -964,8 +1033,53 @@ def install_issued(metadata_path, config_path, name, cli, session, jwt, seed):
             machine = Machine(_OfflineReceivers(connector, config_path), metadata_path)
         except (BridgeError, OSError, KeyError, TypeError, ValueError, sqlite3.Error):
             return {'state': 'failed', 'step': 'machine_config'}
-        return machine.apply(encode({'action': 'onboard', 'name': name, 'cli': cli, 'thread': session,
-                                     'jwt': jwt, 'seed': seed}).encode())
+        existed = (name in read_private(config_path)['agents']
+                   or bool(store.rows('SELECT 1 FROM nats_provisioning WHERE name=?', (name,))))
+        result = machine.apply(encode({'action': 'onboard', 'name': name, 'cli': cli, 'thread': session,
+                                       'jwt': jwt, 'seed': seed}).encode())
+        if result.get('state') == 'failed' and existed:
+            # Not ours to remove: an earlier local binding of this name.
+            result = dict(result, rolled_back=False, left=['earlier_local_binding'])
+        elif result.get('state') == 'failed':
+            left = discard_issued_local(machine, name)
+            result = dict(result, rolled_back=not left, **({'left': left} if left else {}))
+        return result
+    finally:
+        store.close()
+
+
+def discard_issued_local(machine, name):
+    """Roll back a failed issued install of name on this machine (under the adapter lock)."""
+    import fcntl
+
+    lock = os.open(str(machine.receivers.path) + '.lock', os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            return machine.discard_local(name)
+        except APPLY_ERRORS:
+            return ['discard']
+    finally:
+        os.close(lock)
+
+
+def discard_issued(metadata_path, config_path, name):
+    """Roll back an issued install of name outside the connector; returns the steps left."""
+    from types import SimpleNamespace
+
+    config_path = Path(config_path).expanduser().absolute()
+    try:
+        settings = config(config_path, load_agents=False)
+        store = Store(settings['connector_home'])
+    except (BridgeError, OSError, sqlite3.Error):
+        return ['adapter_config']
+    try:
+        connector = SimpleNamespace(store=store, agents={}, locks={}, waiters={}, nats_turn_routes={})
+        try:
+            machine = Machine(_OfflineReceivers(connector, config_path), metadata_path)
+        except (BridgeError, OSError, KeyError, TypeError, ValueError, sqlite3.Error):
+            return ['machine_config']
+        return discard_issued_local(machine, name)
     finally:
         store.close()
 

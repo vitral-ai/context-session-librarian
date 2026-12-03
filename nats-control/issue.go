@@ -150,12 +150,92 @@ func (s *Service) issueCheck(ctx context.Context, request issueRequest) (any, er
 		return nil, err
 	}
 	result := "pending"
-	if state.State == "acked" {
+	if state.ackedOrLater() {
 		result = "acked"
 	} else if record.OnboardAbandoned || state.State == "dropped" {
 		result = "abandoned"
 	}
 	return sendResult{ID: request.ID, State: result}, nil
+}
+
+// issueAbort undoes an issued agent whose install failed before it ACKed its
+// delivery test: it revokes the issued key and removes the registration,
+// pairs and session claim, so the name and session are free for a retry.
+// An agent that ACKed its test is live and needs offboard instead.
+func (s *Service) issueAbort(ctx context.Context, body []byte, actor string) (enrollmentResult, error) {
+	var request issueRequest
+	if err := decode(body, &request); err != nil {
+		return enrollmentResult{}, err
+	}
+	session := request.Session
+	if session == "" {
+		session = request.Thread
+	}
+	if !isRegisteredName(request.Name) || !messageID.MatchString(request.ID) || !messageID.MatchString(session) {
+		return enrollmentResult{}, invalid("issue-abort requires an agent, its session and its test ID")
+	}
+	if !s.lockEnrollment(ctx) {
+		return enrollmentResult{State: "failed", Step: "enrollment_in_progress"}, nil
+	}
+	defer s.enrollmentMu.Unlock()
+	s.mu.Lock()
+	enrollment, key, err := s.abortableIssue(ctx, request.Name, session, request.ID)
+	s.mu.Unlock()
+	if err != nil {
+		return enrollmentResult{}, err
+	}
+	complete := s.abandonKey(ctx, enrollment, key, s.clock().UTC())
+	if complete {
+		s.mu.Lock()
+		s.releaseSession(ctx, session, request.Name)
+		s.mu.Unlock()
+	}
+	s.config.Logger.Info("control issue aborted", "tenant", s.config.Tenant, "actor", actor,
+		"agent", request.Name, "complete", complete)
+	if !complete {
+		return enrollmentResult{State: "failed", Step: "abandon"}, nil
+	}
+	return enrollmentResult{State: "aborted", Step: "complete"}, nil
+}
+
+// abortableIssue checks that name was issued to a machine without
+// provisioning with test id for session, and has not ACKed it. Runs with
+// the control lock held.
+func (s *Service) abortableIssue(ctx context.Context, name, session, id string) (enrollmentRequest, string, error) {
+	agent, _, err := readState[Agent](ctx, s.state, "agent."+name)
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		return enrollmentRequest{}, "", missing("unknown agent")
+	}
+	if err != nil {
+		return enrollmentRequest{}, "", err
+	}
+	if !s.unprovisioned(agent.Machine) {
+		return enrollmentRequest{}, "", forbidden("issue-abort is only for agents issued to a machine without provisioning")
+	}
+	record, _, err := readState[messageRecord](ctx, s.state, "message."+id)
+	if errors.Is(err, jetstream.ErrKeyNotFound) || (err == nil && (record.OnboardKey == "" ||
+		record.Envelope.To != name || enrollmentTestID(name, session, record.OnboardKey) != id)) {
+		return enrollmentRequest{}, "", missing("unknown delivery test")
+	}
+	if err != nil {
+		return enrollmentRequest{}, "", err
+	}
+	state, _, err := readState[messageState](ctx, s.state, "msg."+id)
+	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+		return enrollmentRequest{}, "", err
+	}
+	if state.ackedOrLater() {
+		return enrollmentRequest{}, "", forbidden("agent " + name + " ACKed its delivery test; use offboard")
+	}
+	keys, err := stateKeys(ctx, s.state, "pair."+name+".*")
+	if err != nil {
+		return enrollmentRequest{}, "", err
+	}
+	request := enrollmentRequest{Name: name, CLI: agent.CLI, Machine: agent.Machine, Thread: session}
+	for _, key := range keys {
+		request.Pairs = append(request.Pairs, strings.TrimPrefix(key, "pair."+name+"."))
+	}
+	return request, record.OnboardKey, nil
 }
 
 func issueAuditMachine(action string, body []byte) string {
