@@ -816,7 +816,7 @@ class Machine:
         bindings = self.connector.store.rows('SELECT name,endpoint FROM nats_provisioning WHERE name!=?', (name,))
         others = [value for other, value in raw['agents'].items() if other != name]
         others.extend(decode(row['endpoint']) for row in bindings)
-        if any(value and value['session'] == session for value in others):
+        if any(value and value.get('session') == session for value in others):
             raise BridgeError('This native session already belongs to another local agent')
         if cli == 'codex':
             with self.connector.store.transaction() as db:

@@ -684,6 +684,28 @@ class MachineTests(unittest.TestCase):
                          {'state': 'failed', 'step': 'unsupported_cli', 'session': None})
         self.assertEqual(fork_local(self.metadata, self.config, 'nobody', 'x')['state'], 'failed')
 
+    def test_runtime_entry_has_no_session_and_no_receiver(self):
+        from csl_nats import config, local_receivers
+
+        creds = self.root / 'runtime.creds'
+        creds.write_text('fixture')
+        creds.chmod(0o600)
+        raw = read_private(self.config)
+        raw['agents']['uxv-runtime'] = {'cli': 'none', 'credentials': str(creds)}
+        write_private(self.config, encode(raw))
+        settings = config(self.config)
+        self.assertEqual(settings['agents']['uxv-runtime']['cli'], 'none')
+        self.assertNotIn('uxv-runtime', local_receivers(self.connector, settings))
+        raw['agents']['uxv-runtime']['session'] = str(uuid.uuid4())
+        write_private(self.config, encode(raw))
+        with self.assertRaises(BridgeError):
+            config(self.config)
+        del raw['agents']['uxv-runtime']['session']
+        write_private(self.config, encode(raw))
+        # Installing a conversation agent next to it still works.
+        with patch('csl_bridge_claude_notify.endpoint', return_value='1:100'):
+            self.assertEqual(self.apply('onboard', 'claude')['state'], 'ready')
+
     def test_interrupted_change_recovers_on_connector_restart(self):
         with patch.object(self.machine, 'sender', side_effect=OSError):
             self.assertEqual(self.apply('onboard', 'codex'), {'state': 'failed', 'step': 'sender_routes'})

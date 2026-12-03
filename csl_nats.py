@@ -130,6 +130,13 @@ def config(path, *, load_agents=True, excluded_agents=(), quarantine=False):
 
 def validate_endpoint(agent, endpoint):
     agent_name(agent, registration=True)
+    if endpoint.get('cli') == 'none':
+        # A runtime or machine identity: a credential to make control requests
+        # with, and no native session, mailbox or receiver.
+        if set(endpoint) != {'cli', 'credentials'}:
+            raise ValueError
+        endpoint['credentials'] = private_file(endpoint['credentials'])
+        return
     fields = {'credentials', 'session'}
     if endpoint.get('cli', 'codex') == 'claude':
         fields |= {'cli', 'mailbox_home', 'claude_config'}
@@ -1459,6 +1466,8 @@ def local_receivers(connector, settings, *, quiet=()):
     """Configured receivers whose local binding is valid; others are quarantined."""
     healthy = {}
     for agent, endpoint in settings['agents'].items():
+        if endpoint.get('cli') == 'none':
+            continue  # no conversation, so no receiver
         try:
             if endpoint.get('cli') == 'claude':
                 store = Store(endpoint['mailbox_home'])
