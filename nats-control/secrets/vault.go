@@ -37,7 +37,7 @@ var ErrVaultNotFound = errors.New("secret not found in vault")
 var allowedTags = map[string]bool{
 	"type": true, "provider": true, "account": true, "step": true, "usage": true,
 	"channel": true, "collections": true, "digits": true, "period": true, "algorithm": true,
-	"rotate": true,
+	"rotate": true, "migrated-from": true,
 }
 
 // rotateLocked is the "rotate" tag value of a credential shared with another
