@@ -143,6 +143,14 @@ class ForkTests(unittest.TestCase):
                                      issue=lambda *a: self.fail('issued'))
         self.assertIn('Fork failed at transcript_fork', str(status))
 
+    def test_real_fork_local_signature(self):
+        import inspect
+
+        import csl_nats_machine
+
+        self.assertEqual(list(inspect.signature(csl_nats_machine.fork_local).parameters),
+                         ['metadata_path', 'config_path', 'source', 'new_name'])
+
     def test_same_name_refused(self):
         out = io.StringIO()
         with redirect_stdout(out), self.assertRaisesRegex(SystemExit, 'new name'):
