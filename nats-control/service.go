@@ -165,9 +165,16 @@ func (s *Service) Subscribe() ([]*nats.Subscription, error) {
 	return subscriptions, nil
 }
 
+// secretsVerb is served by the separate csl-secrets process. nats-control
+// subscribes ctl.*.* without a queue group, so it must stay silent on this verb.
+const secretsVerb = "secrets"
+
 func (s *Service) handleControl(msg *nats.Msg) {
 	tokens := strings.Split(msg.Subject, ".")
 	caller, verb := tokens[4], tokens[3]
+	if verb == secretsVerb {
+		return
+	}
 	if !agentName.MatchString(caller) ||
 		!strings.HasPrefix(msg.Reply, agentInboxPrefix(s.config.Tenant, caller)+".") {
 		return

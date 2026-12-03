@@ -137,6 +137,14 @@ func TestOperatorMode(t *testing.T) {
 	call(sender, "ctl.hello.sender", map[string]string{"client_version": "1.1.0+abc", "status": "working"}, "outdated_client")
 	call(sender, "ctl.hello.sender", map[string]string{"client_version": "1.3.0+abc", "status": "working"}, "")
 	call(peer, "ctl.status.worker-a", map[string]string{}, "forbidden")
+	// The secrets verb belongs to csl-secrets: nats-control must not answer it.
+	secretsCtx, secretsCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	if reply, err := peer.RequestWithContext(secretsCtx, "csl.vi.ctl.secrets.worker-a", []byte(`{"verb":"list"}`)); err == nil {
+		t.Fatalf("nats-control answered the secrets verb: %s", reply.Data)
+	} else if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, nats.ErrNoResponders) {
+		t.Fatalf("secrets verb request: %v", err)
+	}
+	secretsCancel()
 	call(peer, "ctl.admin.worker-a", map[string]string{"action": "register"}, "forbidden")
 
 	t.Run("HubHistoryImport", func(t *testing.T) {
