@@ -14,6 +14,8 @@ import sys
 import tempfile
 import time
 import unittest
+import types
+import uuid
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -489,3 +491,84 @@ class SealingTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class RuntimeIdentityTests(unittest.TestCase):
+    """A runtime identity's config entry has credentials only (no session, no mailbox)."""
+
+    def setUp(self):
+        import tempfile
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.dir = Path(directory.name)
+        self.creds = self.dir / 'rt.creds'
+        self.creds.write_text('fake')
+        os.chmod(self.creds, 0o600)
+
+    def config(self, agents):
+        path = self.dir / 'nats.json'
+        path.write_text(json.dumps({'tenant': 'vi', 'servers': ['tls://x:4222'], 'cafile': '/ca',
+                                    'connector_home': '/h', 'agents': agents}))
+        os.chmod(path, 0o600)
+        return path
+
+    def test_runtime_entry_detected_and_routed_without_from(self):
+        path = self.config({'rt-one': {'credentials': str(self.creds), 'cli': 'none'}})
+        self.assertEqual(kit.runtime_entries(path), {'rt-one': str(self.creds)})
+        args = types.SimpleNamespace(nats_config=path, source=None)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('CSL_AGENT', None)
+            self.assertEqual(kit.resolve_route(args), (path, 'rt-one'))
+
+    def test_runtime_beside_session_agents_needs_from(self):
+        path = self.config({'rt-one': {'credentials': str(self.creds), 'cli': 'none'},
+                            'agent-a': {'credentials': str(self.creds), 'session': str(uuid.uuid4())}})
+        args = types.SimpleNamespace(nats_config=path, source=None)
+        with mock.patch.dict(os.environ, {}, clear=False), \
+                mock.patch('csl_agents.nats_source', lambda source, path: source or 'from-nats-source'):
+            os.environ.pop('CSL_AGENT', None)
+            self.assertEqual(kit.resolve_route(args), (path, 'from-nats-source'))
+        args.source = 'rt-one'
+        self.assertEqual(kit.resolve_route(args), (path, 'rt-one'))
+
+    def test_registered_runtime_entry_with_cli_none(self):
+        path = self.config({'rt-one': {'credentials': str(self.creds), 'cli': 'none'},
+                            'cx-one': {'credentials': str(self.creds), 'cli': 'codex'},
+                            'bare': {'credentials': str(self.creds)}})
+        self.assertEqual(kit.runtime_entries(path), {'rt-one': str(self.creds)})
+
+    def test_session_entries_are_not_runtime(self):
+        path = self.config({'agent-a': {'credentials': str(self.creds), 'session': str(uuid.uuid4())}})
+        self.assertEqual(kit.runtime_entries(path), {})
+
+    def test_runtime_request_uses_ctl_secrets_without_hello(self):
+        path = self.config({'rt-one': {'credentials': str(self.creds), 'cli': 'none'}})
+        sent = []
+
+        class Client:
+            @classmethod
+            async def connect(cls, settings, agent, **_):
+                sent.append(('connect', agent, settings['agents'][agent]['credentials']))
+                client = cls()
+                client.connection = None
+                return client
+
+            async def request(self, operation, body):
+                sent.append((operation, body))
+                return {'v': 1, 'secrets': []}
+
+        async def close(connection):
+            return None
+        errors = types.ModuleType('nats.errors')
+        errors.Error = type('Error', (Exception,), {})
+        stub = {} if 'nats.errors' in sys.modules else {'nats': types.ModuleType('nats'), 'nats.errors': errors}
+        args = types.SimpleNamespace(nats_config=path, source='rt-one', owner_creds=None, delegate_creds=None)
+        with mock.patch.dict(sys.modules, stub), mock.patch('csl_nats.Client', Client), \
+                mock.patch('csl_nats.close_best_effort', close), \
+                mock.patch('csl_nats_tools.call', side_effect=AssertionError('agent path used')):
+            result = kit.Session(args).request({'op': 'list'})
+        self.assertEqual(result, {'v': 1, 'secrets': []})
+        self.assertEqual(sent[0][:2], ('connect', 'rt-one'))
+        self.assertEqual(sent[1], ('ctl.secrets', {'v': 1, 'op': 'list'}))
+        self.assertNotIn('ctl.hello', [entry[0] for entry in sent])

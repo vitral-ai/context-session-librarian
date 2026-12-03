@@ -152,9 +152,56 @@ def resolve_route(args):
             path = Path(os.environ['CSL_NATS_CONFIG'])
     if path is None:
         raise KitError('No NATS enrollment for this agent; use --from or --nats-config')
+    if not source and not os.environ.get('CSL_AGENT'):
+        # Implicit only when the runtime is the config's sole agent; otherwise --from decides.
+        agents, runtimes = raw_agents(path), runtime_entries(path)
+        if len(agents) == 1 and len(runtimes) == 1:
+            return path, next(iter(runtimes))
     from csl_agents import nats_source
 
     return path, nats_source(source, path)
+
+
+def raw_agents(path):
+    import json as _json
+
+    from csl_nats import private_file
+
+    try:
+        agents = _json.loads(private_file(path).read_text(encoding='utf-8')).get('agents')
+    except (OSError, ValueError, AttributeError):
+        return {}
+    return agents if isinstance(agents, dict) else {}
+
+
+def runtime_entries(path):
+    """{name: credentials} for runtime/machine entries, exactly {cli: none, credentials} (as in PR 286)."""
+    return {name: entry['credentials'] for name, entry in raw_agents(path).items()
+            if isinstance(entry, dict) and isinstance(entry.get('credentials'), str)
+            and set(entry) == {'credentials', 'cli'} and entry['cli'] == 'none'}
+
+
+async def runtime_requests(path, agent, credentials, operation):
+    """Run operation on a connection as a runtime identity: its own inbox, no ctl.hello (runtimes have no ctl verbs)."""
+    from nats.errors import Error
+
+    from csl_bridge_store import BridgeError
+    from csl_nats import Client, agent_name, close_best_effort, config, private_file
+
+    settings = config(path, load_agents=False)
+    settings['agents'][agent_name(agent, registration=True)] = {'credentials': private_file(credentials)}
+    for server in settings['servers']:
+        try:
+            client = await Client.connect(settings, agent, server=server)
+        except (Error, OSError):
+            continue
+        try:
+            return await operation(client)
+        except Error:
+            raise BridgeError('Secrets outcome unconfirmed') from None
+        finally:
+            await close_best_effort(client.connection)
+    raise BridgeError('Could not connect to NATS')
 
 
 class Session:
@@ -193,6 +240,9 @@ class Session:
             from csl_nats_tools import call
 
             path, agent = resolve_route(self.args)
+            runtime = runtime_entries(path).get(agent)
+            if runtime is not None:
+                return run_cli(runtime_requests(path, agent, runtime, operation))
             return call(path, agent, operation)
         except ControlRejected as error:
             raise KitError(refusal_text(error.code, str(error)), error.code) from None
