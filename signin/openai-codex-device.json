@@ -3,38 +3,160 @@
   "procedure": "codex-device-approval",
   "version": 1,
   "start_url": "https://auth.openai.com/codex/device",
+  "allowed_hosts": [
+    "auth.openai.com"
+  ],
   "notes": [
     "L6 sign-in behaviour for the Codex approver (spec section 10). The UXV lane takes ownership later.",
     "Pages are matched in order; the first match decides. Challenge pages are never solved: they end the run as person_needed.",
-    "Secret steps map to the approver's codex-plan secrets by their step tag: email comes from the password secret's account tag."
+    "Secret steps map to the approver's codex-plan secrets by their step tag: email comes from the password secret's account tag.",
+    "Nothing is filled or clicked unless the page is https on an exact allowed_hosts entry; other hosts stop the run."
   ],
   "pages": [
-    {"kind": "captcha", "outcome": "person_needed",
-     "url_any": ["challenges.cloudflare.com", "hcaptcha.com", "recaptcha", "arkoselabs.com", "funcaptcha"],
-     "text_any": ["verify you are human", "are you a robot", "complete the security check", "press and hold"]},
-    {"kind": "phone_check", "outcome": "person_needed",
-     "text_any": ["verify your phone", "phone number", "send code to your phone", "text message"]},
-    {"kind": "identity_check", "outcome": "person_needed",
-     "text_any": ["unusual activity", "verify your identity", "suspicious", "we need to confirm it's you", "try again later"]},
-    {"kind": "email_code", "outcome": "person_needed",
-     "text_any": ["check your inbox", "check your email", "we emailed a code", "enter the code we sent"]},
-    {"kind": "done", "outcome": "approved",
-     "text_any": ["you're all set", "signed in to codex", "device connected", "you can close this", "return to your terminal"]},
-    {"kind": "device_code", "action": "fill_device_code",
-     "url_any": ["/codex/device"], "selector_any": ["input[name='code']", "input[autocomplete='one-time-code']", "input[type='text']"],
-     "submit_text": ["Continue", "Submit", "Next"]},
-    {"kind": "consent", "action": "click",
-     "text_all": ["codex"], "text_any": ["allow", "authorize", "approve", "connect"],
-     "submit_text": ["Allow", "Authorize", "Approve", "Continue", "Connect"]},
-    {"kind": "login_password", "action": "fill_secret", "step": "password",
-     "selector_any": ["input[type='password']"], "submit_text": ["Continue", "Log in", "Next"]},
-    {"kind": "login_totp", "action": "fill_code", "step": "totp",
-     "text_any": ["authenticator", "one-time code", "verification code", "2-step", "two-factor"],
-     "selector_any": ["input[autocomplete='one-time-code']", "input[inputmode='numeric']", "input[name='code']"],
-     "submit_text": ["Continue", "Verify", "Next"]},
-    {"kind": "login_email", "action": "fill_account",
-     "selector_any": ["input[type='email']", "input[name='email']", "input[name='username']"],
-     "submit_text": ["Continue", "Next"]}
+    {
+      "kind": "captcha",
+      "outcome": "person_needed",
+      "url_any": [
+        "challenges.cloudflare.com",
+        "hcaptcha.com",
+        "recaptcha",
+        "arkoselabs.com",
+        "funcaptcha"
+      ],
+      "text_any": [
+        "verify you are human",
+        "are you a robot",
+        "complete the security check",
+        "press and hold"
+      ]
+    },
+    {
+      "kind": "phone_check",
+      "outcome": "person_needed",
+      "text_any": [
+        "verify your phone",
+        "phone number",
+        "send code to your phone",
+        "text message"
+      ]
+    },
+    {
+      "kind": "identity_check",
+      "outcome": "person_needed",
+      "text_any": [
+        "unusual activity",
+        "verify your identity",
+        "suspicious",
+        "we need to confirm it's you",
+        "try again later"
+      ]
+    },
+    {
+      "kind": "email_code",
+      "outcome": "person_needed",
+      "text_any": [
+        "check your inbox",
+        "check your email",
+        "we emailed a code",
+        "enter the code we sent"
+      ]
+    },
+    {
+      "kind": "done",
+      "outcome": "approved",
+      "text_any": [
+        "you're all set",
+        "signed in to codex",
+        "device connected",
+        "you can close this",
+        "return to your terminal"
+      ]
+    },
+    {
+      "kind": "device_code",
+      "action": "fill_device_code",
+      "url_any": [
+        "/codex/device"
+      ],
+      "selector_any": [
+        "input[name='code']",
+        "input[autocomplete='one-time-code']",
+        "input[type='text']"
+      ],
+      "submit_text": [
+        "Continue",
+        "Submit",
+        "Next"
+      ]
+    },
+    {
+      "kind": "consent",
+      "action": "click",
+      "text_all": [
+        "codex"
+      ],
+      "text_any": [
+        "allow",
+        "authorize",
+        "approve",
+        "connect"
+      ],
+      "submit_text": [
+        "Allow",
+        "Authorize",
+        "Approve",
+        "Continue",
+        "Connect"
+      ]
+    },
+    {
+      "kind": "login_password",
+      "action": "fill_secret",
+      "step": "password",
+      "selector_any": [
+        "input[type='password']"
+      ],
+      "submit_text": [
+        "Continue",
+        "Log in",
+        "Next"
+      ]
+    },
+    {
+      "kind": "login_totp",
+      "action": "fill_code",
+      "step": "totp",
+      "text_any": [
+        "authenticator",
+        "one-time code",
+        "verification code",
+        "2-step",
+        "two-factor"
+      ],
+      "selector_any": [
+        "input[autocomplete='one-time-code']",
+        "input[inputmode='numeric']",
+        "input[name='code']"
+      ],
+      "submit_text": [
+        "Continue",
+        "Verify",
+        "Next"
+      ]
+    },
+    {
+      "kind": "login_email",
+      "action": "fill_account",
+      "selector_any": [
+        "input[type='email']",
+        "input[name='email']",
+        "input[name='username']"
+      ],
+      "submit_text": [
+        "Continue",
+        "Next"
+      ]
+    }
   ],
   "known_issues": []
 }

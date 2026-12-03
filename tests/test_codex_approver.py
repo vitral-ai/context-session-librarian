@@ -137,6 +137,20 @@ class ApproverTests(unittest.TestCase):
         result = asyncio.run(subject.handle({'target': 'cx', 'code': CODE, 'request_id': 'r'}))
         self.assertEqual(result, {'state': 'failed', 'message': 'approver error'})
 
+    def test_foreign_host_gets_nothing_typed(self):
+        fake = ('https://auth.openai.com.evil.test/log-in/password', 'Enter your password', {"input[type='password']"})
+        for page in (fake, ('http://auth.openai.com/log-in/password', 'Enter your password', {"input[type='password']"}),
+                     ('https://user@auth.openai.com/x', 'Enter your password', {"input[type='password']"})):
+            result, log, asked, _ = run([page])
+            self.assertEqual(result, {'state': 'failed', 'message': 'stopped at foreign_host'})
+            self.assertEqual([e for e in log if e[0] in ('fill', 'click')], [])
+            self.assertEqual(asked, [])
+
+    def test_no_screenshot_of_password_or_code_pages(self):
+        result, log, _, _ = run([PASSWORD, PASSWORD, PASSWORD, PASSWORD])
+        self.assertIn('login_password_repeated', result['message'])
+        self.assertFalse(any(entry[0] == 'screenshot' for entry in log))
+
     def test_procedure_file_is_valid(self):
         kinds = [page['kind'] for page in PROCEDURE['pages']]
         self.assertEqual(len(kinds), len(set(kinds)))

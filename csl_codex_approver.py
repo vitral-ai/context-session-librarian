@@ -34,9 +34,21 @@ def code_tag(code):
 
 def load_procedure(path=PROCEDURE):
     procedure = json.loads(Path(path).read_text(encoding='utf-8'))
-    if procedure.get('procedure') != 'codex-device-approval' or not isinstance(procedure.get('pages'), list):
+    if (procedure.get('procedure') != 'codex-device-approval' or not isinstance(procedure.get('pages'), list)
+            or not procedure.get('allowed_hosts')):
         raise BridgeError('Invalid sign-in procedure file')
     return procedure
+
+
+def allowed(procedure, url):
+    """True only for https on an exact allowed host: nothing is typed or clicked anywhere else."""
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit(url or '')
+    except ValueError:
+        return False
+    return parts.scheme == 'https' and parts.hostname in procedure['allowed_hosts'] and not parts.username
 
 
 def classify(procedure, url, text, present):
@@ -140,6 +152,9 @@ class Approver:
                     if rule is None or rule['outcome'] != 'approved':
                         await self.keep_evidence(page, request_id, kind)
                     return (rule['outcome'] if rule else 'failed'), kind
+                if not allowed(self.procedure, await page.url()):
+                    await self.keep_evidence(page, request_id, 'foreign_host')
+                    return 'failed', 'foreign_host'
                 if seen.count(kind) > 2:
                     await self.keep_evidence(page, request_id, kind)
                     return 'failed', f'{kind}_repeated'
@@ -171,7 +186,8 @@ class Approver:
         await page.click_text(rule['submit_text'])
 
     async def keep_evidence(self, page, request_id, kind):
-        if self.evidence:
+        # Never screenshot the pages where the password or code is typed.
+        if self.evidence and not kind.startswith(('login_password', 'login_totp')):
             try:
                 await page.screenshot(Path(self.evidence) / f'{request_id}-{kind}.png')
             except Exception:
