@@ -399,6 +399,17 @@ class RefusalAndHygieneTests(unittest.TestCase):
         run(parse('tag', 'n1', '--usage', ''), session, stdout=io.StringIO())
         self.assertEqual(session.sent, [{'op': 'admin.tag', 'secret': 'n1', 'tags': {'usage': ''}}])
 
+    def test_rotate_locked_refused_before_reading_value(self):
+        session = FakeSession([{'secrets': [{'name': 'n1', 'rotate': 'locked'}]}])
+        stdin = io.StringIO(CANARY)
+        stdin.isatty = lambda: False
+        with mock.patch.object(sys, 'stdin', stdin):
+            status, err = run(parse('rotate', 'n1'), session)
+        self.assertEqual(status, 1)
+        self.assertIn('rotate-locked', err)
+        self.assertEqual(stdin.read(), CANARY)  # value never read
+        self.assertEqual(session.sent, [{'op': 'list'}])
+
     def test_bad_secret_name(self):
         status, err = run(parse('use', '../x', '--env', 'X', '--', 'true'), FakeSession())
         self.assertEqual(status, 1)

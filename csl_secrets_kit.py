@@ -368,6 +368,8 @@ def cmd_list(args, session):
         return 0
     for row in rows:
         modes = ','.join(row.get('modes') or [])
+        if row.get('rotate') == 'locked':
+            modes += ',rotate-locked'
         print(f"{row.get('name')}  [{row.get('type')}/{modes}]  {row.get('provider')} {row.get('account')} "
               f"step={row.get('step')}  collections={','.join(row.get('collections') or [])}")
         if row.get('usage'):
@@ -491,6 +493,11 @@ def cmd_put(args, session):
 
 
 def cmd_rotate(args, session):
+    # Owner-locked secrets are refused by the service for anyone else; say so before reading a value.
+    if not args.owner_creds:
+        rows = session.request({'op': 'list'}).get('secrets') or []
+        if any(row.get('name') == args.secret and row.get('rotate') == 'locked' for row in rows):
+            raise KitError(f'refused: {args.secret} is rotate-locked; only the owner rotates it', 'wrong_mode')
     return ingest(session, 'admin.rotate', secret_name(args.secret), {})
 
 

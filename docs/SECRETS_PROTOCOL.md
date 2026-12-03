@@ -143,8 +143,13 @@ The service computes the code (RFC 6238); the seed never leaves it.
 ```json
 {"v": 1, "secrets": [{"name": "...", "type": "stored", "provider": "google",
   "account": "...", "step": "password", "usage": "...", "channel": null,
-  "collections": ["..."], "modes": ["use"]}]}
+  "collections": ["..."], "modes": ["use"], "rotate": "locked"}]}
 ```
+
+`rotate` is optional. `"locked"` (the vault tag `rotate=locked`) means the
+value is rotated by the owner only: `admin.rotate` is refused with
+`wrong_mode` for anyone else, the kit does not offer rotation for it, and only
+the owner sets or clears the tag.
 
 ## Test vector
 
