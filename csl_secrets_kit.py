@@ -666,3 +666,5 @@ def add_commands(sub):
     parser.add_argument('role')
     parser = command('assignments', cmd_assignments, 'Admin: list assignments.', owner=True, delegate=True)
     parser.add_argument('--identity')
+    from csl_secrets_person import add_commands as add_person
+    add_person(actions)
