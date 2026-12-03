@@ -628,7 +628,7 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.client.receipt = AsyncMock()
         self.message.ack_sync.side_effect = None
         self.assertTrue(await receive_one(self.client, self.ledger, self.message, self.deliver))
-        self.client.request.assert_awaited_once_with('ctl.enrollment_witness', {'id': self.id}, timeout=2)
+        self.client.request.assert_awaited_once_with('ctl.enrollment_witness', {'id': self.id}, timeout=10)
         self.deliver.assert_not_called()
         self.client.receipt.assert_not_awaited()
         self.message.ack_sync.assert_awaited_once()

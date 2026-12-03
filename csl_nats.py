@@ -1012,7 +1012,8 @@ async def report_woken(client, ids):
 
 async def abandoned_enrollment_witness(client, message_id):
     try:
-        result = await client.request('ctl.enrollment_witness', {'id': message_id}, timeout=2)
+        # Read-only; control may queue it behind other requests for a few seconds.
+        result = await client.request('ctl.enrollment_witness', {'id': message_id}, timeout=10)
     except ControlRejected as error:
         if error.code == 'not_found' and str(error) == 'unknown control operation':
             return False
