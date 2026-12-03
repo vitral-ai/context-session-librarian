@@ -279,8 +279,10 @@ func (s *Service) control(ctx context.Context, caller, verb string, body []byte)
 		if agent.Kind != KindMachine || verb != "renew" {
 			return nil, forbidden(agent.kind() + " identities cannot use ctl." + verb)
 		}
+		// The standard client renewal (csl_nats_renewal) sends client_version.
 		var renewal struct {
-			PublicKey string `json:"public_key,omitempty"`
+			PublicKey     string `json:"public_key,omitempty"`
+			ClientVersion string `json:"client_version,omitempty"`
 		}
 		if err := decode(body, &renewal); err != nil {
 			return nil, err

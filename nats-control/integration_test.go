@@ -254,7 +254,13 @@ func TestOperatorMode(t *testing.T) {
 	}
 	nextKey, _ := nkeys.CreateUser()
 	nextPublic, _ := nextKey.PublicKey()
-	if renewed, err := service.control(ctx, "person-luis", "renew", []byte(`{"public_key":"`+nextPublic+`"}`)); err != nil {
+	// The real client body (csl_nats_renewal) carries client_version.
+	if renewed, err := service.control(ctx, "person-luis", "renew", []byte(`{"client_version":"1.4.0"}`)); err != nil {
+		t.Fatalf("standard client renewal of a machine identity refused: %v", err)
+	} else if cred, ok := renewed.(credentials); !ok || cred.JWT == "" {
+		t.Fatalf("standard renewal returned %T", renewed)
+	}
+	if renewed, err := service.control(ctx, "person-luis", "renew", []byte(`{"client_version":"1.4.0","public_key":"`+nextPublic+`"}`)); err != nil {
 		t.Fatalf("person renew with its own key failed: %v", err)
 	} else if cred, ok := renewed.(credentials); !ok || cred.Seed != "" {
 		t.Fatalf("person renew returned a seed")
