@@ -661,6 +661,9 @@ class Machine:
             profile = Path(endpoint['claude_config']).expanduser()
             undo('hook_entries', lambda: self.hooks(profile, home, raw['tenant'], name, session, False))
             undo('mailbox_removal', lambda: self.remove_mailbox(name, home))
+            if session:
+                # A fork this machine started (tmux -L <name> running claude --resume <session>).
+                undo('fork_session_stop', lambda: self.stop_started_fork(name, identifier(session)))
         undo('sender_routes', lambda: self.sender(name, False))
 
         def unmap():
