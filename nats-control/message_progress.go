@@ -114,7 +114,7 @@ func (s *Service) markReplyReceived(ctx context.Context, reply Envelope) error {
 	return err
 }
 
-func (s *Service) noticeQueued(ctx context.Context, entries []messageEntry, now time.Time) error {
+func (s *Service) noticeQueued(ctx context.Context, entries []messageEntry, now time.Time, snapshot *deliverySnapshot) error {
 	const delay = 10 * time.Minute
 	candidates := make(map[string]messageRecord)
 	existing := make(map[string]bool)
@@ -135,12 +135,10 @@ func (s *Service) noticeQueued(ctx context.Context, entries []messageEntry, now 
 	if len(candidates) == 0 {
 		return nil
 	}
-	// Read the receipts in one finite snapshot to avoid a broker RPC per
-	// retained message under the scheduling lock.
 	enabled := make(map[string]bool)
 	published := make(map[uint64]time.Time)
 	sessions := make(map[string]PairSession)
-	return s.visitSnapshot(ctx, "msg.*", func(entry jetstream.KeyValueEntry) error {
+	return s.visitQueuedReceipts(ctx, snapshot, candidates, func(entry jetstream.KeyValueEntry) error {
 		id := strings.TrimPrefix(entry.Key(), "msg.")
 		record, found := candidates[id]
 		if !found {
