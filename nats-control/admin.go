@@ -84,7 +84,15 @@ func (s *Service) adminAs(ctx context.Context, body []byte, actor string) (respo
 		if request.Coordinators == nil {
 			return nil, invalid("coordinators array is required")
 		}
-		return s.setCoordinators(ctx, request.Name, *request.Coordinators)
+		updated, err := s.setCoordinators(ctx, request.Name, *request.Coordinators)
+		if err != nil {
+			return nil, err
+		}
+		// Like onboard: a worker and its coordinator can always talk.
+		if err := s.coordinatorPairs(ctx, request.Name, *request.Coordinators, actor); err != nil {
+			return nil, err
+		}
+		return updated, nil
 	case "status":
 		return s.fleet(ctx, "status", []byte("{}"))
 	case "plan-hub-history", "import-hub-history":

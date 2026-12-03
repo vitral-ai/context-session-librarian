@@ -2516,6 +2516,12 @@ func TestOperatorMode(t *testing.T) {
 			}
 			// The same identity can now coordinate: its existing credential works.
 			admin(map[string]any{"action": "set-coordinators", "name": member, "coordinators": []string{lead}})
+			// A coordinator change allows the coordinator pair, like onboard.
+			for _, key := range []string{"pair." + member + "." + lead, "pair." + lead + "." + member} {
+				if value, _, err := readState[bool](ctx, service.state, key); err != nil || !value {
+					t.Fatalf("coordinator change did not allow %s: %v", key, err)
+				}
+			}
 			call(leadConn, "ctl.status."+lead, map[string]any{}, "")
 			check(map[string]any{"action": "role", "name": lead, "role": "worker"}, "forbidden")
 			admin(map[string]any{"action": "set-coordinators", "name": member, "coordinators": []string{}})

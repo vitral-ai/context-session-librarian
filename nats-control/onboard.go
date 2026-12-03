@@ -465,6 +465,23 @@ func (s *Service) missingPairs(ctx context.Context, request enrollmentRequest) [
 	return missing
 }
 
+// coordinatorPairs allows each coordinator pair that is missing after a
+// coordinator change; the caller holds s.mu. Without pair mirror verification
+// no pair can be allowed, so the coordinator change stands on its own.
+func (s *Service) coordinatorPairs(ctx context.Context, name string, coordinators []string, actor string) error {
+	if s.config.VerifyPairs == nil {
+		return nil
+	}
+	for _, coordinator := range coordinators {
+		for _, peer := range s.missingPairs(ctx, enrollmentRequest{Name: name, Coordinator: coordinator}) {
+			if _, err := s.pairsAs(ctx, "owner", "", actor, pairRequest{Action: "allow", A: name, B: peer}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // enrollmentPairs runs after the delivery ACK, so a failed install or test
 // never leaves pairs for an agent that does not exist.
 func (s *Service) enrollmentPairs(ctx context.Context, request enrollmentRequest, actor string) string {
