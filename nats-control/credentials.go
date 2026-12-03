@@ -80,8 +80,7 @@ func issueCredentials(signer nkeys.KeyPair, account, tenant, name string, agent 
 	if !agent.conversational() {
 		// A runtime or machine identity only makes control requests as itself:
 		// no send, no mailbox consumer, no wake subject.
-		claims.Pub.Allow = jwt.StringList{root + ".ctl.*." + name}
-		claims.Sub.Allow = jwt.StringList{agentInboxPrefix(tenant, name) + ".>"}
+		claims.Pub.Allow, claims.Sub.Allow = runtimePermissions(tenant, name)
 		token, err := claims.Encode(signer)
 		if err != nil {
 			return credentials{}, "", err

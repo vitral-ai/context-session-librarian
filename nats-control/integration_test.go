@@ -126,6 +126,86 @@ func TestOperatorMode(t *testing.T) {
 	if _, err := service.stream.Consumer(ctx, "agent-uxv-slot-1"); !errors.Is(err, jetstream.ErrConsumerNotFound) {
 		t.Fatalf("runtime got a mailbox consumer: %v", err)
 	}
+	t.Run("RuntimeOIDCExchange", func(t *testing.T) {
+		now := time.Now().Truncate(time.Second)
+		issuer := newFakeIssuer(t)
+		authAccount, _ := nkeys.CreateAccount()
+		defer authAccount.Wipe()
+		callout := CalloutConfig{Issuer: authAccount, Verifier: issuer.verifier(now)}
+		binding := map[string]any{"repository": "vitral-ai/uxv", "environment": "dev",
+			"job_workflow_ref": "vitral-ai/uxv/.github/workflows/slot.yml@refs/heads/main", "audience": "csl-vi"}
+		exchange := func(token string) (*jwt.AuthorizationResponseClaims, string) {
+			t.Helper()
+			client, _ := nkeys.CreateUser()
+			defer client.Wipe()
+			clientKey, _ := client.PublicKey()
+			request := jwt.NewAuthorizationRequestClaims("server-key")
+			request.UserNkey = clientKey
+			request.Server = jwt.ServerID{ID: "server-id", Name: "fixture"}
+			request.ConnectOptions.Token = token
+			server, _ := nkeys.CreateServer()
+			defer server.Wipe()
+			encoded, err := request.Encode(server)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := service.authorize(ctx, callout, []byte(encoded))
+			if err != nil {
+				t.Fatal(err)
+			}
+			response, err := jwt.DecodeAuthorizationResponseClaims(string(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			authKey, _ := authAccount.PublicKey()
+			if response.Issuer != authKey || response.Subject != clientKey || response.Audience != "server-id" {
+				t.Fatalf("response is not addressed to this client and server: %+v", response)
+			}
+			return response, clientKey
+		}
+		refused := func(label, token string) {
+			t.Helper()
+			if response, _ := exchange(token); response.Jwt != "" || response.Error == "" {
+				t.Fatalf("%s was exchanged for a credential", label)
+			}
+		}
+		good := issuer.sign(t, issuer.kid, githubTokenClaims(now))
+		refused("no binding", "uxv-slot-1:"+good)
+		assertResponseCode(t, fixtureRequest(t, ctx, owner, "csl.vi.ctl.admin.owner",
+			map[string]any{"action": "runtime-binding", "name": "worker-a", "binding": binding}), "invalid")
+		bad := maps.Clone(binding)
+		bad["job_workflow_ref"] = "other/repo/.github/workflows/x.yml@refs/heads/main"
+		assertResponseCode(t, fixtureRequest(t, ctx, owner, "csl.vi.ctl.admin.owner",
+			map[string]any{"action": "runtime-binding", "name": "uxv-slot-1", "binding": bad}), "invalid")
+		admin(map[string]any{"action": "runtime-binding", "name": "uxv-slot-1", "binding": binding})
+
+		response, clientKey := exchange("uxv-slot-1:" + good)
+		if response.Error != "" || response.Jwt == "" {
+			t.Fatalf("bound workflow was refused: %q", response.Error)
+		}
+		user, err := jwt.DecodeUserClaims(response.Jwt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if user.Subject != clientKey || user.Name != "uxv-slot-1" || user.Audience != public ||
+			user.Expires != now.Add(time.Hour).Unix() ||
+			!slices.Equal(user.Tags, jwt.TagList{"role:worker", "cli:none", "machine:github", "kind:runtime"}) ||
+			!slices.Equal(user.Pub.Allow, jwt.StringList{"csl.vi.ctl.*.uxv-slot-1"}) ||
+			!slices.Equal(user.Sub.Allow, jwt.StringList{"_INBOX.csl.vi.uxv-slot-1.>"}) {
+			t.Fatalf("runtime credential: %+v", user)
+		}
+		other := githubTokenClaims(now)
+		other["environment"] = "prod"
+		refused("other environment", "uxv-slot-1:"+issuer.sign(t, issuer.kid, other))
+		other = githubTokenClaims(now)
+		other["aud"] = "something-else"
+		refused("other audience", "uxv-slot-1:"+issuer.sign(t, issuer.kid, other))
+		refused("conversation agent", "worker-a:"+good)
+		refused("no runtime name", good)
+		refused("unknown runtime", "uxv-slot-9:"+good)
+		admin(map[string]any{"action": "runtime-binding", "name": "uxv-slot-1"})
+		refused("deleted binding", "uxv-slot-1:"+good)
+	})
 	for _, request := range []map[string]any{
 		{"action": "register", "name": "uxv-slot-2", "role": "worker", "cli": "codex", "machine": "github", "kind": "runtime"},
 		{"action": "register", "name": "uxv-slot-1", "role": "worker", "cli": "none", "machine": "github", "kind": "machine"},

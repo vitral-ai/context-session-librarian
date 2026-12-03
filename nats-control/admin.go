@@ -13,32 +13,33 @@ import (
 type adminRequest struct {
 	Delegations *hierarchyPolicy `json:"delegations,omitempty"`
 
-	Coordinators *[]string      `json:"coordinators,omitempty"`
-	PairAction   string         `json:"pair_action,omitempty"`
-	A            string         `json:"a,omitempty"`
-	B            string         `json:"b,omitempty"`
-	Pending      bool           `json:"pending,omitempty"`
-	History      *hubHistoryRow `json:"history,omitempty"`
-	ID           string         `json:"id,omitempty"`
-	FromMachine  string         `json:"from_machine,omitempty"`
-	Thread       string         `json:"thread,omitempty"`
-	Transcript   string         `json:"transcript,omitempty"`
-	Mode         string         `json:"mode,omitempty"`
-	Until        time.Time      `json:"until,omitzero"`
-	Force        bool           `json:"force,omitempty"`
-	Offset       int64          `json:"offset,omitempty"`
-	Allowed      []string       `json:"allowed,omitempty"`
-	From         string         `json:"from,omitempty"`
-	To           string         `json:"to,omitempty"`
-	Action       string         `json:"action"`
-	Tenant       string         `json:"tenant,omitempty"`
-	After        string         `json:"after,omitempty"`
-	NoticesTo    string         `json:"notices_to,omitempty"`
-	Name         string         `json:"name,omitempty"`
-	Machine      string         `json:"machine,omitempty"`
-	CLI          string         `json:"cli,omitempty"`
-	Role         string         `json:"role,omitempty"`
-	Kind         string         `json:"kind,omitempty"`
+	Coordinators *[]string       `json:"coordinators,omitempty"`
+	PairAction   string          `json:"pair_action,omitempty"`
+	A            string          `json:"a,omitempty"`
+	B            string          `json:"b,omitempty"`
+	Pending      bool            `json:"pending,omitempty"`
+	History      *hubHistoryRow  `json:"history,omitempty"`
+	ID           string          `json:"id,omitempty"`
+	FromMachine  string          `json:"from_machine,omitempty"`
+	Thread       string          `json:"thread,omitempty"`
+	Transcript   string          `json:"transcript,omitempty"`
+	Mode         string          `json:"mode,omitempty"`
+	Until        time.Time       `json:"until,omitzero"`
+	Force        bool            `json:"force,omitempty"`
+	Offset       int64           `json:"offset,omitempty"`
+	Allowed      []string        `json:"allowed,omitempty"`
+	From         string          `json:"from,omitempty"`
+	To           string          `json:"to,omitempty"`
+	Action       string          `json:"action"`
+	Tenant       string          `json:"tenant,omitempty"`
+	After        string          `json:"after,omitempty"`
+	NoticesTo    string          `json:"notices_to,omitempty"`
+	Name         string          `json:"name,omitempty"`
+	Machine      string          `json:"machine,omitempty"`
+	CLI          string          `json:"cli,omitempty"`
+	Role         string          `json:"role,omitempty"`
+	Kind         string          `json:"kind,omitempty"`
+	Binding      *RuntimeBinding `json:"binding,omitempty"`
 	// forkedFrom is set only by fork and the delegated issue of a fork, never from the wire.
 	forkedFrom    string
 	Delivery      string `json:"delivery,omitempty"`
@@ -104,6 +105,8 @@ func (s *Service) adminAs(ctx context.Context, body []byte, actor string) (respo
 		return s.eraseTenant(ctx, request.Tenant, request.Confirm)
 	case "revoke":
 		return s.revoke(ctx, request.Name)
+	case "runtime-binding":
+		return s.runtimeBinding(ctx, request)
 	case "role":
 		return s.changeRole(ctx, request.Name, request.Role)
 	case "register":
