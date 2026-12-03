@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.20
+
+- Preserve the current collector refresh credential when connection setup proves
+  that no HTTP request bytes were sent, allowing the existing watcher backoff to
+  recover after DNS, connection or TLS-handshake failures without browser approval.
+  Failed writes, lost responses and earlier unresolved attempts remain fail-closed.
+- Include the NATS team-status fixes merged since v0.5.19: exact Codex completion
+  evidence on its originating route, held-message drop notices, suppression of
+  bare-ack reminders, and proven not-acting turn reporting.
+- Include laptop issue-onboarding rollback after a failed installation, acceptance
+  of Claude's default settings permissions, and already-acknowledged test handling.
+
 ## 0.5.19
 
 - Add a manifest-only workspace retained probe using the running watcher and
