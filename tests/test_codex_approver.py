@@ -1,5 +1,6 @@
 """Codex approver: L6 procedure classification and the approval flow with a scripted fake browser."""
 import asyncio
+from pathlib import Path
 import unittest
 import unittest.mock
 
@@ -304,6 +305,37 @@ class PersonCheckTests(unittest.TestCase):
         subject = approver.Approver(FakeBrowser([CHECKBOX, DEVICE, CONSENT, DONE], clock), FakeSecrets(), PROCEDURE,
                                     log=lambda record: None, clock=clock, person_wait=600, notify=broken)
         self.assertEqual(asyncio.run(subject.handle(DEFAULT))['state'], 'approved')
+
+    def test_person_flag_exists_only_during_the_wait(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            flag = Path(directory) / 'person-wait'
+            clock, seen = FakeClock(), []
+
+            def notify(notice):
+                seen.append(flag.read_text())  # present while waiting
+            for pages, state in (([CHECKBOX, DEVICE, CONSENT, DONE], 'approved'), ([CHECKBOX] * 400, 'person_needed')):
+                subject = approver.Approver(FakeBrowser(pages, clock), FakeSecrets(), PROCEDURE,
+                                            log=lambda record: None, clock=clock, person_wait=60, notify=notify,
+                                            person_flag=flag)
+                self.assertEqual(asyncio.run(subject.handle(DEFAULT))['state'], state)
+                self.assertFalse(flag.exists())
+            self.assertEqual(seen, [f'{ATTEMPT}\n'] * 2)
+
+    def test_flag_removed_even_when_the_wait_raises(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            flag = Path(directory) / 'person-wait'
+            subject = approver.Approver(FakeBrowser([CHECKBOX]), FakeSecrets(), PROCEDURE, log=lambda r: None,
+                                        clock=FakeClock(), person_wait=60, person_flag=flag)
+
+            async def boom(*args):
+                raise RuntimeError('x')
+            subject.wait_for_person = boom
+            self.assertEqual(asyncio.run(subject.handle(DEFAULT))['message'], 'approver error')
+            self.assertFalse(flag.exists())
 
     def test_refused_notice_is_logged_not_hidden(self):
         clock, records = FakeClock(), []
