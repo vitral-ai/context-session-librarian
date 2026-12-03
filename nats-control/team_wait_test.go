@@ -44,3 +44,16 @@ func TestTeamWaitingUsesOnlyQuestionSuffixOrApprovedFirstWord(t *testing.T) {
 		}
 	}
 }
+
+func TestBareAcknowledgementsAndRequests(t *testing.T) {
+	for _, body := range []string{"ok", "Closed, no reply needed.", "ACK. Thanks!", "Need no reply."} {
+		if !acknowledgementOnly(body) || teamNeedsAnswer(body) {
+			t.Errorf("bare acknowledgement could trigger a reminder: %q", body)
+		}
+	}
+	for _, body := range []string{"OK, can you deploy?", "NOTED; NEED you to deploy?", "DONE. Is this ready?", "OK?"} {
+		if acknowledgementOnly(body) || !teamNeedsAnswer(body) {
+			t.Errorf("substantive message was suppressed: %q", body)
+		}
+	}
+}
