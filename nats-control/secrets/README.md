@@ -1,0 +1,69 @@
+# csl-secrets
+
+The agent secrets service. It alone holds Azure Key Vault access, answers
+`csl.<tenant>.ctl.secrets.<caller>` (wire format: `docs/SECRETS_PROTOCOL.md`),
+checks the caller in `CSL_STATE` and its grants in `CSL_SECRETS` on every
+request, seals values and codes to the caller's key, and writes one audit
+record per request (never a value or code). nats-control ignores this verb.
+
+Stop it with `systemctl stop csl-secrets`.
+
+## Config (`/etc/csl-secrets/config.json`, `-config` to override)
+
+```json
+{
+  "tenant": "vi",
+  "nats_url": "tls://<east-broker>:4222",
+  "credentials": "/etc/csl-secrets/csl-secrets.creds",
+  "ca": "/etc/csl-secrets/ca.pem",
+  "jetstream_domain": "",
+  "vault_url": "https://kv-vitral-agentsec-5297.vault.azure.net/",
+  "managed_identity_client_id": "<client id of the user-assigned identity>",
+  "owner_delegate": "comms-orchestrator",
+  "reindex_interval": "5m",
+  "audit_ttl": "2160h"
+}
+```
+
+`dev_credential_fallback: true` with no client ID uses DefaultAzureCredential
+(DEV workstation only). Optional: `state_bucket`, `secrets_bucket`, `max_in_flight`.
+
+## Azure
+
+The user-assigned managed identity needs Key Vault Secrets Officer on the vault
+(put, rotate and tag go through the service's admin ops).
+
+## NATS user `csl-secrets`
+
+- subscribe `csl.<tenant>.ctl.secrets.*` and `csl.<tenant>.ctl.secrets.delegated.<owner_delegate>`
+  (queue group `csl-secrets`), and `_INBOX.csl.<tenant>.csl-secrets.>`
+- respond to requests: response permission (`allow_responses`, max 1)
+- JetStream API (prefix `$JS.<domain>.API` when a domain is set):
+  - `CSL_STATE`, read only: `$JS.API.STREAM.INFO.KV_CSL_STATE`,
+    `$JS.API.DIRECT.GET.KV_CSL_STATE.$KV.CSL_STATE.agent.>`,
+    `$JS.API.DIRECT.GET.KV_CSL_STATE.$KV.CSL_STATE.revoked.>`
+  - `CSL_SECRETS`, read and write: `$JS.API.STREAM.INFO.KV_CSL_SECRETS`,
+    `$JS.API.DIRECT.GET.KV_CSL_SECRETS.>`, `$KV.CSL_SECRETS.>`,
+    `$JS.API.CONSUMER.CREATE.KV_CSL_SECRETS.>`, `$JS.API.CONSUMER.DELETE.KV_CSL_SECRETS.>`
+    (key listing for `admin.role.list` / `admin.assign.list`)
+- `csl-secrets` is a reserved name: nats-control refuses to enroll an agent with it.
+
+## Delegate route
+
+The owner delegate's delegated credential (not its ordinary agent credential)
+publishes `csl.<tenant>.ctl.secrets.delegated.<owner_delegate>` with replies on
+`_INBOX.csl.<tenant>.delegated.<owner_delegate>.*`. There it may list roles and
+assignments, reindex, and assign or remove existing roles for other identities.
+
+## Bucket `CSL_SECRETS`
+
+History 1, no bucket TTL, per-key TTL enabled (`LimitMarkerTTL` set): audit
+keys `audit.<unix-nanos>.<id>` carry their own TTL (`audit_ttl`, default 90 days).
+Keys: `role.<name>`, `assign.<identity>`, `audit.*`.
+
+## Vault tags
+
+`type` (`stored|totp|received|person`), `provider`, `account`, `step`, `usage`,
+`channel`, `collections` (comma list, required), and for TOTP optional
+`digits`, `period`, `algorithm` (default 6, 30, SHA1). A TOTP value is a base32
+seed or an `otpauth://totp/` URI; URI parameters win over tags.
