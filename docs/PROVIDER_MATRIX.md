@@ -361,4 +361,6 @@ Matched NATS clients and servers support [dialog and agreement history](COMMANDS
 The experimental owner-local `csl-resume-action --json-stdin` adapter supports
 managed Codex/Claude same-ID handoff and typed Linux keeper launch; see [sync](SYNC.md).
 
+Manifest-only `workspace-fetch` action `retained` checks current retention and committed generation without downloading objects or writing a restore destination.
+
 Workspace transfer through `sync workspace-push` / `workspace-fetch --json-stdin` is experimental for Codex and Claude. It requires an installed Host spool, the signed-in collector profile and its verified running watcher. CSL owns Registry requests; credentials never appear in receipts. See [SYNC.md](SYNC.md#workspace-spools-with-a-running-watcher) for bounds and retry semantics.

@@ -33,3 +33,10 @@ def operation_digest(action, binding):
         return digest.hexdigest()
     except (ValueError, TypeError, KeyError, UnicodeError, OverflowError):
         raise SyncError('invalid_workspace_request') from None
+
+
+def publish_action(publish):
+    """Only an exact, object-free current-head move request is a pin."""
+    return ('pin' if publish.get('pin') == 'move' and
+            publish['parent'] == publish['manifest_id'] and
+            publish['spooled'] == [] else 'commit')

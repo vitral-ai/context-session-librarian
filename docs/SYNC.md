@@ -391,7 +391,7 @@ acquire or adopt a session writer.
 Both closed envelopes contain `schema_version: 1`, `expected_watch_pid`, the
 unchanged `expected_watch_birth` tuple, `provider`, canonical `native_id` and
 `request_id` UUIDs, `request_sha256` and `action`. Push accepts `publish` or
-`readback`. Fetch accepts `fetch` or `readback` and also requires an explicit
+`readback`. Fetch accepts `fetch`, `readback` or `retained` and also requires an explicit
 `manifest_id` and non-negative integer `source_generation`. The codec is in
 `csl_workspace.py`. Unknown fields are refused.
 
@@ -415,6 +415,11 @@ prefixed by its uint32 big-endian byte length: `vitral-workspace-operation/1`,
 `commit`, account ID, Registry session ID, device ID, canonical decimal generation,
 request UUID, parent, `move` or `none`, and exact manifest-byte SHA-256. Registry
 recomputes this commitment; Host receipts retain the original spool digest.
+A move request with parent equal to its manifest and an empty `spooled` list
+uses `POST /pin` and the `pin` operation commitment instead of a same-head
+manifest commit. It uploads no objects and does not settle previous move pins.
+Its durable `pinned` receipt is returned to the Host as `result: committed` with
+`pin: true`; exact lost-ACK readback preserves that same operation.
 Registry JSON replies may include ambient `server_time`; CSL discards only that
 documented field before validating closed object and durable receipt payloads.
 Generation zero omits the writer header: Registry must check
@@ -434,9 +439,21 @@ The Host verifies the workspace format before placing files or launching an agen
 CSL never launches anything. Fetch digest covers `{v:1, request_id, provider,
 native_id, manifest_id, source_generation}` with the same canonical codec.
 
+Before releasing a writer, the Host can use `action: retained` with the same
+fetch envelope and digest codec. Each call freshly reads the explicit retained
+manifest, verifies its exact byte digest and committed `source_generation`, and
+returns `result: retained`. It uses the same watcher and native locks but never
+reads or resolves a fetch journal, accesses a destination, or downloads objects.
+A missing retained manifest or mismatched bytes/generation returns terminal
+`manifest_mismatch`; transient failures remain retryable. This is a point-in-time
+retention check, not a new pin or a guarantee against later retention changes.
+`workspace_transfer.retained_manifest_probe` in capabilities advertises support.
+Older releases reject the action with `invalid_workspace_request` on stderr;
+that means unsupported, not that the manifest is absent.
+
 Success is request-bound JSON: `request_id`, `manifest_id`, the request hash
 (`digest` for push, `request_sha256` for fetch) and
-`result: committed|fetched`; push also returns `generation` and `committed_at`.
+`result: committed|fetched|retained`; push also returns `generation` and `committed_at`.
 Failures retain the same request identity (`manifest_id` and `request_sha256`
 for fetch; `digest` for push), plus `error` and `retryable`. A push
 `workspace_head_moved` reply includes the validated current `head`; an absent or

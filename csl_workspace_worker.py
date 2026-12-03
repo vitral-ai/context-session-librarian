@@ -6,7 +6,7 @@ from csl_sync_http import HTTP, ERROR_CODES
 from csl_sync_state import SyncError, read_private_json
 from csl_workspace_spool import Spool, MAX_MANIFEST
 from csl_workspace_upload import workspace_path
-from csl_workspace_commitment import operation_digest
+from csl_workspace_commitment import operation_digest, publish_action
 
 
 def resolved_session_id(registry, publish, expected=None):
@@ -57,7 +57,10 @@ def local_binding(state, registry, publish, account):
                 request_id=publish['request_id'], host_sha256=publish['digest'],
                 manifest_id=publish['manifest_id'], parent=publish['parent'],
                 pin=publish.get('pin') == 'move')
-    binding['request_sha256'] = operation_digest('commit', binding)
+    action = publish_action(publish)
+    if action == 'pin':
+        binding['action'] = action
+    binding['request_sha256'] = operation_digest(action, binding)
     return binding
 
 
@@ -83,7 +86,7 @@ def execute(state, request):
     from csl_sync_writer import Writer, native_lock
     from csl_workspace import check_spool
     from csl_workspace_publish import advance as push
-    from csl_workspace_fetch import Destination, advance as fetch
+    from csl_workspace_fetch import Destination, advance as fetch, retained
 
     settings = state.get('settings', {})
     if not settings.get('enabled'):
@@ -104,6 +107,8 @@ def execute(state, request):
                        ('provider', 'native_id', 'request_id', 'request_sha256',
                         'manifest_id', 'source_generation')}
             binding.update(account_id=account, endpoint=registry.endpoint)
+            if request['action'] == 'retained':
+                return retained(binding, lambda: manifest_loader(registry, binding))
             return fetch(registry, Destination(host_home, request['native_id'], request['request_id']),
                          binding, journal, lambda: manifest_loader(registry, binding),
                          readback=request['action'] == 'readback')
