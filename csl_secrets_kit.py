@@ -162,7 +162,7 @@ def resolve_route(args):
 
 
 def runtime_entries(path):
-    """{name: credentials} for credentials-only agent entries (runtime identities: no session, no mailbox)."""
+    """{name: credentials} for runtime identity entries: {credentials} or {credentials, cli: none}; no session."""
     import json as _json
 
     from csl_nats import private_file
@@ -174,7 +174,8 @@ def runtime_entries(path):
     if not isinstance(agents, dict):
         return {}
     return {name: entry['credentials'] for name, entry in agents.items()
-            if isinstance(entry, dict) and set(entry) == {'credentials'} and isinstance(entry['credentials'], str)}
+            if isinstance(entry, dict) and isinstance(entry.get('credentials'), str)
+            and (set(entry) == {'credentials'} or (set(entry) == {'credentials', 'cli'} and entry['cli'] == 'none'))}
 
 
 async def runtime_requests(path, agent, credentials, operation):

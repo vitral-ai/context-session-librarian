@@ -521,6 +521,11 @@ class RuntimeIdentityTests(unittest.TestCase):
             os.environ.pop('CSL_AGENT', None)
             self.assertEqual(kit.resolve_route(args), (path, 'rt-one'))
 
+    def test_registered_runtime_entry_with_cli_none(self):
+        path = self.config({'rt-one': {'credentials': str(self.creds), 'cli': 'none'},
+                            'cx-one': {'credentials': str(self.creds), 'cli': 'codex'}})
+        self.assertEqual(kit.runtime_entries(path), {'rt-one': str(self.creds)})
+
     def test_session_entries_are_not_runtime(self):
         path = self.config({'agent-a': {'credentials': str(self.creds), 'session': str(uuid.uuid4())}})
         self.assertEqual(kit.runtime_entries(path), {})
