@@ -132,7 +132,7 @@ class ApproverTests(unittest.TestCase):
         self.assertEqual([entry[2] for entry in fills], ['plan@example.test', CANARY_PASSWORD, '123456', CODE])
         self.assertEqual(asked, ['password', 'totp'])
         self.assertEqual(log[-1], ('close',))
-        self.assertEqual(records[0]['code_sha8'], approver.code_tag(CODE))
+        self.assertEqual(records[-1]['code_sha8'], approver.code_tag(CODE))
         self.assertNotIn(CODE, str(records) + str(result))
         self.assertNotIn(CANARY_PASSWORD, str(records) + str(result))
 
@@ -207,9 +207,9 @@ class ApproverTests(unittest.TestCase):
         self.assertEqual(len([e for e in log if e[0] == 'pause']), approver.REREADS)
 
     def test_repeated_page_stops(self):
-        result, _, _, _ = run([PASSWORD, PASSWORD, PASSWORD, PASSWORD])
+        result, _, _, _ = run([EMAIL, EMAIL, EMAIL, EMAIL])
         self.assertEqual(result['state'], 'failed')
-        self.assertIn('login_password_repeated', result['message'])
+        self.assertIn('login_email_repeated', result['message'])
 
     def test_attempt_id_is_required_and_checked(self):
         for request, echoed in (({**DEFAULT, 'attempt_id': None}, None),
@@ -251,7 +251,7 @@ class ApproverTests(unittest.TestCase):
 
     def test_no_screenshot_of_password_or_code_pages(self):
         result, log, _, _ = run([PASSWORD, PASSWORD, PASSWORD, PASSWORD])
-        self.assertIn('login_password_repeated', result['message'])
+        self.assertIn('login_password_rejected', result['message'])
         self.assertFalse(any(entry[0] == 'screenshot' for entry in log))
 
     def test_procedure_file_is_valid(self):
