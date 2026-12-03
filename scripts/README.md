@@ -46,3 +46,20 @@ always makes its own fresh homes. `--output /path/to/new-results` preserves resu
 at a chosen location and refuses to overwrite an existing directory. Read the log
 to distinguish executed checks, skips and failures; passing structural/native
 tests does not establish real-model recall or cross-machine compatibility.
+
+## Protected release publication
+
+From the repository root, after independent review and protected merge, run:
+
+```sh
+scripts/publish_release.sh vX.Y.Z REVIEWED_SHA MERGED_SHA NOTES_FILE TEST_RUN IMAGE_RUN NATIVE_RUN
+```
+
+Use full commit IDs and the exact successful workflow run IDs. The script refuses
+a merge tree that differs from the independently reviewed tree, verifies the
+canonical repository main ancestry, version and all three workflow identities and SHAs, then
+pushes a new annotated tag to that same canonical repository and reads back its
+exact tag object and commit through the GitHub API before creating the release.
+Local origin/pushurl settings are not used. If main introduced other changes, obtain
+review and green runs for that exact combined tree first. Existing remote tags are
+never reused. A failed push/publication requires inspection; do not move a tag.
