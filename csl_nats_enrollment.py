@@ -221,6 +221,9 @@ def issue_onboard(args, request):
         raise BridgeError('This CSL build cannot install issued credentials; update CSL first') from None
     if args.owner_creds or not args.nats_config:
         raise BridgeError('Issue onboarding needs --nats-config and --delegate-creds, without --owner-creds')
+    if request['cli'] != 'claude':
+        # install_issued supports Claude only; refusing here avoids issuing an agent that cannot be installed.
+        raise BridgeError('Issue onboarding supports --cli claude only for now')
     metadata = args.metadata or (Path(os.environ['CSL_NATS_MACHINE_CONFIG'])
                                  if os.environ.get('CSL_NATS_MACHINE_CONFIG') else None)
     if metadata is None or not Path(metadata).expanduser().is_file():

@@ -42,7 +42,7 @@ class IssueTests(unittest.TestCase):
 
         def install_issued(*arguments):
             installs.append(arguments)
-            return install or {'state': 'installed'}
+            return install or {'state': 'ready', 'step': 'onboarded'}
 
         out = io.StringIO()
         argv = ['agents', 'onboard', 'lap1', '--machine', 'laptop', *cli,
@@ -106,13 +106,18 @@ class IssueTests(unittest.TestCase):
                 main(argv)
         session.assert_not_called()
 
-    def test_codex_uses_thread_field(self):
+    def test_codex_refused_before_issue(self):
         status, _, sent, installs = self.run_issue(['acked'], cli=('--cli', 'codex', '--thread', SESSION))
-        self.assertEqual(status, 0)
-        self.assertEqual(sent[0][1]['thread'], SESSION)
-        self.assertNotIn('session', sent[0][1])
-        self.assertEqual(installs[0][3], 'codex')
+        self.assertIn('claude only', str(status))
+        self.assertEqual((sent, installs), ([], []))
 
+    def test_real_installer_signature(self):
+        import inspect
+
+        import csl_nats_machine
+
+        self.assertEqual(list(inspect.signature(csl_nats_machine.install_issued).parameters),
+                         ['metadata_path', 'config_path', 'name', 'cli', 'session', 'jwt', 'seed'])
 
 if __name__ == '__main__':
     unittest.main()
