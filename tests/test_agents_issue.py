@@ -21,7 +21,8 @@ SESSION = str(uuid.uuid4())
 class IssueTests(unittest.TestCase):
     def setUp(self):
         handle = tempfile.NamedTemporaryFile('w', suffix='.json', delete=False)
-        handle.write('{}')
+        launcher = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'csl')
+        handle.write(json.dumps({'launcher': launcher}))
         handle.close()
         self.metadata = handle.name
         self.addCleanup(os.unlink, handle.name)
@@ -116,6 +117,40 @@ class IssueTests(unittest.TestCase):
                                               install={'state': 'failed', 'step': 'local_binding', 'rolled_back': True})
         self.assertEqual(len(sent), 2)
         self.assertIn('owner cleanup needed', json.loads(out)['detail'])
+
+    def test_shell_launcher_refused_before_issue(self):
+        wrapper = tempfile.NamedTemporaryFile('w', delete=False)
+        wrapper.write('#!/bin/sh\nexec python3 csl "$@"\n')
+        wrapper.close()
+        self.addCleanup(os.unlink, wrapper.name)
+        with open(self.metadata, 'w') as handle:
+            handle.write(json.dumps({'launcher': wrapper.name}))
+        status, _, sent, installs = self.run_issue(['acked'])
+        self.assertIn('not a Python script', str(status))
+        self.assertEqual((sent, installs), ([], []))
+
+    def test_laptop_offboard_removes_local_pieces(self):
+        sent, removed = [], []
+
+        async def session(path, creds, operation):
+            async def request(op, body, **_):
+                sent.append((op, body))
+                return {'state': 'offboarded', 'step': 'complete'}
+            return await operation(SimpleNamespace(request=request))
+
+        out = io.StringIO()
+        argv = ['agents', 'offboard', 'lap1', '--delegate-creds', '/d', '--nats-config', '/c', '--metadata', self.metadata]
+        with mock.patch('csl_agents_ops.delegate_session', session), \
+                mock.patch('csl_nats_machine.discard_issued', lambda *a: removed.append(a) or []), redirect_stdout(out):
+            main(argv)
+        self.assertEqual(sent, [('delegated', {'action': 'offboard', 'name': 'lap1'})])
+        self.assertEqual(removed[0][2], 'lap1')
+        self.assertEqual(json.loads(out.getvalue())['local'], 'removed')
+
+    def test_offboard_needs_one_route(self):
+        argv = ['agents', 'offboard', 'lap1', '--nats-config', '/c', '--metadata', self.metadata]
+        with redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, 'one of --owner-creds or --delegate-creds'):
+            main(argv)
 
     def test_missing_metadata_refused_before_issue(self):
         with mock.patch.dict(os.environ, {}, clear=False):

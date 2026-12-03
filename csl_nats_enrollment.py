@@ -24,7 +24,7 @@ def add_commands(sub):
             command.add_argument('name')
         command.add_argument('--from', dest='source')
         command.add_argument('--nats-config', type=Path)
-        command.add_argument('--owner-creds', type=Path, required=action != 'onboard',
+        command.add_argument('--owner-creds', type=Path, required=action == 'rebind',
                              help='Path to the machine-local owner credential.')
         if action in ('onboard', 'rebind'):
             command.add_argument('--machine', required=action == 'rebind')
@@ -40,6 +40,12 @@ def add_commands(sub):
                                  help="Use comms-orchestrator's delegated route; on a machine without provisioning "
                                       'this issues the credential and installs it here.')
             command.add_argument('--metadata', type=Path, help='Machine metadata for the local install (issue path).')
+        if action == 'offboard':
+            command.add_argument('--delegate-creds', type=Path,
+                                 help="Use comms-orchestrator's delegated route instead of --owner-creds.")
+            command.add_argument('--metadata', type=Path,
+                                 help='Machine metadata of a machine without provisioning (a laptop): '
+                                      'also remove the agent\'s local mapping, hooks, mailbox and credential here.')
         if action == 'rebind':
             command.add_argument('--from-machine', required=True)
             command.add_argument('--id', required=True, help='Operation UUID. Reuse it on an interrupted move.')
@@ -235,6 +241,16 @@ def issue_onboard(args, request):
     if metadata is None or not Path(metadata).expanduser().is_file():
         # Checked before issuing: an issued agent that cannot be installed needs owner cleanup.
         raise BridgeError('Set CSL_NATS_MACHINE_CONFIG or --metadata to this machine\'s metadata file')
+    try:
+        from csl_nats_machine import check_launcher, read_private
+
+        check_launcher(read_private(Path(metadata).expanduser()).get('launcher', ''))
+    except ImportError:
+        pass
+    except BridgeError:
+        raise
+    except (OSError, ValueError, AttributeError) as error:
+        raise BridgeError(f'Unreadable machine metadata ({type(error).__name__})') from None
     cleanup = f"owner cleanup needed: csl agents offboard {request['name']} --owner-creds <owner.creds>"
     body = {'action': 'issue', 'name': request['name'], 'cli': request['cli'], 'machine': request['machine'],
             'role': getattr(args, 'role', None) or 'worker', 'coordinator': request['coordinator'],
@@ -305,9 +321,46 @@ def issue_onboard(args, request):
         time.sleep(ISSUE_POLL_SECONDS)
 
 
+def offboard_here(args, request):
+    """Offboard on control (owner or delegated route), then, on a machine without
+    provisioning, remove the agent's local pieces: control cannot reach them."""
+    import os
+
+    from csl_nats_machine import discard_issued, machine_without_provisioning
+
+    if not args.nats_config or bool(args.owner_creds) == bool(getattr(args, 'delegate_creds', None)):
+        raise BridgeError('Offboard needs --nats-config and one of --owner-creds or --delegate-creds')
+    metadata = getattr(args, 'metadata', None) or (Path(os.environ['CSL_NATS_MACHINE_CONFIG'])
+                                                   if os.environ.get('CSL_NATS_MACHINE_CONFIG') else None)
+    local = metadata is not None and machine_without_provisioning(metadata)
+    if args.owner_creds:
+        result = run_cli(call_owner(args.nats_config, args.owner_creds, request))
+    else:
+        from csl_agents_ops import delegate_session
+
+        async def offboard(client):
+            return await client.request('delegated', request, timeout=OWNER_TIMEOUT)
+        result = run_cli(delegate_session(args.nats_config, args.delegate_creds, offboard))
+    if not isinstance(result, dict) or result.get('state') != 'offboarded':
+        return result if isinstance(result, dict) else {'state': 'failed', 'step': 'offboard'}
+    if local:
+        left = discard_issued(metadata, args.nats_config, request['name'])
+        result = dict(result, local='removed' if not left else 'left: ' + ','.join(left))
+    return result
+
+
 def execute_one(args, request):
     from csl_agents import local_enrollment, nats_source, sender_routes
     from csl_nats_tools import call
+
+    if request['action'] == 'offboard' and not args.owner_creds and not getattr(args, 'delegate_creds', None):
+        raise BridgeError('Offboard needs --nats-config and one of --owner-creds or --delegate-creds')
+    if request['action'] == 'offboard' and (getattr(args, 'delegate_creds', None) or getattr(args, 'metadata', None)):
+        result = offboard_here(args, request)
+        print(encode(result))
+        if result.get('state') != 'offboarded' or str(result.get('local', 'removed')) != 'removed':
+            raise BridgeError('Offboard failed at ' + str(result.get('step') or result.get('local', 'unknown')))
+        return 0
 
     if request['action'] == 'onboard' and getattr(args, 'delegate_creds', None):
         result = issue_onboard(args, request)

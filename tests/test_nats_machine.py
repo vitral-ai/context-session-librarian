@@ -610,6 +610,20 @@ class MachineTests(unittest.TestCase):
             refused = install_issued(self.metadata, self.config, 'laptop-other', 'claude', str(uuid.uuid4()), 'j', 's')
         self.assertEqual(refused['state'], 'failed')
 
+    def test_launcher_must_be_the_python_entry(self):
+        from csl_nats_machine import check_launcher
+
+        self.assertEqual(check_launcher(self.launcher), self.launcher)
+        wrapper = self.root / 'csl-wrapper'
+        wrapper.write_text('#!/bin/sh\nexec python3 /opt/csl/csl "$@"\n')
+        with self.assertRaisesRegex(BridgeError, 'not a Python script'):
+            check_launcher(wrapper)
+        laptop = read_private(self.metadata)
+        laptop['launcher'] = str(wrapper)
+        write_private(self.metadata, encode(laptop))
+        with self.assertRaisesRegex(BridgeError, 'not a Python script'):
+            Machine(self.receivers, self.metadata)
+
     def test_install_issued_accepts_a_default_config_csl_directory(self):
         from csl_nats_machine import install_issued
 
