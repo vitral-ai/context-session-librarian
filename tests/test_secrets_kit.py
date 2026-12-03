@@ -514,7 +514,7 @@ class RuntimeIdentityTests(unittest.TestCase):
         return path
 
     def test_runtime_entry_detected_and_routed_without_from(self):
-        path = self.config({'rt-one': {'credentials': str(self.creds)}})
+        path = self.config({'rt-one': {'credentials': str(self.creds), 'cli': 'none'}})
         self.assertEqual(kit.runtime_entries(path), {'rt-one': str(self.creds)})
         args = types.SimpleNamespace(nats_config=path, source=None)
         with mock.patch.dict(os.environ, {}, clear=False):
@@ -523,7 +523,8 @@ class RuntimeIdentityTests(unittest.TestCase):
 
     def test_registered_runtime_entry_with_cli_none(self):
         path = self.config({'rt-one': {'credentials': str(self.creds), 'cli': 'none'},
-                            'cx-one': {'credentials': str(self.creds), 'cli': 'codex'}})
+                            'cx-one': {'credentials': str(self.creds), 'cli': 'codex'},
+                            'bare': {'credentials': str(self.creds)}})
         self.assertEqual(kit.runtime_entries(path), {'rt-one': str(self.creds)})
 
     def test_session_entries_are_not_runtime(self):
@@ -531,7 +532,7 @@ class RuntimeIdentityTests(unittest.TestCase):
         self.assertEqual(kit.runtime_entries(path), {})
 
     def test_runtime_request_uses_ctl_secrets_without_hello(self):
-        path = self.config({'rt-one': {'credentials': str(self.creds)}})
+        path = self.config({'rt-one': {'credentials': str(self.creds), 'cli': 'none'}})
         sent = []
 
         class Client:
