@@ -369,67 +369,50 @@ class RefusalAndHygieneTests(unittest.TestCase):
                          ['admin.role.put', 'admin.assign.add', 'admin.assign.list'])
         self.assertEqual(session.sent[0]['grants'][1], {'collection': 'dev-google', 'mode': 'code'})
 
-    def test_role_is_owner_only(self):
+    def test_role_changes_are_owner_only_list_is_not(self):
         session = FakeSession([{}])
-        status, err = run(parse('role', 'list'), session)
-        self.assertEqual((status, session.sent), (1, []))
-        self.assertIn('--owner-creds or --delegate-creds', err)
         status, err = run(parse('role', 'put', 'r1', '--grant', 'c1:use'), session)
         self.assertEqual((status, session.sent), (1, []))
         self.assertIn('owner only', err)
-        out = io.StringIO()
-        status, _ = run(parse('role', '--owner-creds', '/o', '--nats-config', '/c', 'list'), session, stdout=out)
-        self.assertEqual(session.sent, [{'op': 'admin.role.list'}])
+        status, _ = run(parse('role', 'list'), session, stdout=io.StringIO())
+        self.assertEqual((status, session.sent), (0, [{'op': 'admin.role.list'}]))
 
-    def test_delegate_flag_not_on_assignments(self):
-        args = parse('reindex', '--delegate-creds', '/d', '--nats-config', '/c')
-        self.assertEqual(str(args.delegate_creds), '/d')
-        for argv in (('put', 'n1', '--delegate-creds', '/d'),
-                     ('assign', 'a1', 'r1', '--delegate-creds', '/d'),
-                     ('unassign', 'a1', 'r1', '--delegate-creds', '/d'),
-                     ('assignments', '--delegate-creds', '/d')):
+    def test_assigner_role_put(self):
+        session = FakeSession([{}])
+        run(parse('role', '--owner-creds', '/o', 'put', 'secrets-role-assigner', '--assigns-roles'), session,
+            stdout=io.StringIO())
+        self.assertEqual(session.sent, [{'op': 'admin.role.put', 'role': 'secrets-role-assigner', 'grants': [],
+                                         'coordinator_assignable': False, 'assigns_roles': True}])
+        status, err = run(parse('role', '--owner-creds', '/o', 'put', 'empty'), FakeSession())
+        self.assertEqual(status, 1)
+        self.assertIn('--grant or --assigns-roles', err)
+
+    def test_no_delegate_flag_anywhere(self):
+        for argv in (('put', 'n1', '--delegate-creds', '/d'), ('reindex', '--delegate-creds', '/d'),
+                     ('role', '--delegate-creds', '/d', 'list'), ('assign', 'a1', 'r1', '--delegate-creds', '/d'),
+                     ('unassign', 'a1', 'r1', '--delegate-creds', '/d'), ('assignments', '--delegate-creds', '/d')):
             with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                 parse(*argv)
+        self.assertFalse(hasattr(kit, 'delegate_requests'))
 
-    def test_assign_uses_the_callers_own_credential(self):
+    def test_admin_reads_use_the_callers_own_credential(self):
         calls = []
 
         def fake_call(path, agent, operation):
             calls.append((str(path), agent))
             return [{'ok': True}]
 
-        args = parse('assign', 'cx-uxv-runner', 'uxv-runner-dev', '--from', 'comms-orchestrator',
-                     '--nats-config', '/c')
-        out = io.StringIO()
         with mock.patch.object(kit, 'resolve_route', lambda a: ('/c', 'comms-orchestrator')), \
                 mock.patch.object(kit, 'runtime_entries', lambda path: {}), \
-                mock.patch('csl_nats_tools.call', fake_call), \
-                mock.patch.object(kit, 'delegate_requests', side_effect=AssertionError('delegated route')), \
-                contextlib.redirect_stdout(out), self_exit() as box:
-            kit.execute(args)
-        self.assertEqual(box['status'], 0)
-        self.assertEqual(calls, [('/c', 'comms-orchestrator')])
-
-    def test_delegated_subject_exact(self):
-        self.assertEqual(kit.delegated_subject('vi'), 'csl.vi.ctl.secrets.delegated.comms-orchestrator')
-
-    def test_role_list_and_reindex_allow_delegate(self):
-        calls = []
-
-        async def fake(path, credentials, bodies):
-            calls.append(bodies)
-            return [{}]
-
-        out = io.StringIO()
-        with mock.patch.object(kit, 'delegate_requests', fake), contextlib.redirect_stdout(out):
-            for argv in (('role', '--delegate-creds', '/d', '--nats-config', '/c', 'list'),
-                         ('reindex', '--delegate-creds', '/d', '--nats-config', '/c')):
+                mock.patch('csl_nats_tools.call', fake_call), contextlib.redirect_stdout(io.StringIO()):
+            for argv in (('assign', 'cx-uxv-runner', 'uxv-runner-dev'), ('role', 'list'), ('reindex',),
+                         ('assignments',)):
                 with self_exit() as box:
-                    kit.execute(parse(*argv))
-                self.assertEqual(box['status'], 0)
-        self.assertEqual(calls, [[{'op': 'admin.role.list'}], [{'op': 'admin.reindex'}]])
-        status, err = run(parse('role', '--delegate-creds', '/d', '--nats-config', '/c', 'delete', 'r1'), FakeSession())
-        self.assertIn('owner only', err)
+                    kit.execute(parse(*argv, '--from', 'comms-orchestrator', '--nats-config', '/c')
+                                if argv[0] != 'role' else parse('role', '--from', 'comms-orchestrator',
+                                                                '--nats-config', '/c', 'list'))
+                self.assertEqual(box['status'], 0, argv)
+        self.assertEqual(calls, [('/c', 'comms-orchestrator')] * 4)
 
     def test_tag_refuses_type_change_and_sends_only_changes(self):
         status, err = run(parse('tag', 'n1', '--type', 'totp'), FakeSession())
@@ -585,7 +568,7 @@ class RuntimeIdentityTests(unittest.TestCase):
         errors = types.ModuleType('nats.errors')
         errors.Error = type('Error', (Exception,), {})
         stub = {} if 'nats.errors' in sys.modules else {'nats': types.ModuleType('nats'), 'nats.errors': errors}
-        args = types.SimpleNamespace(nats_config=path, source='rt-one', owner_creds=None, delegate_creds=None)
+        args = types.SimpleNamespace(nats_config=path, source='rt-one', owner_creds=None)
         with mock.patch.dict(sys.modules, stub), mock.patch('csl_nats.Client', Client), \
                 mock.patch('csl_nats.close_best_effort', close), \
                 mock.patch('csl_nats_tools.call', side_effect=AssertionError('agent path used')):

@@ -258,12 +258,7 @@ class Session:
         from csl_nats import ControlRejected, run_cli
 
         owner = getattr(self.args, 'owner_creds', None)
-        delegate = getattr(self.args, 'delegate_creds', None)
         try:
-            if delegate:
-                if self.args.nats_config is None:
-                    raise KitError('--delegate-creds requires --nats-config')
-                return run_cli(delegate_requests(self.args.nats_config, delegate, bodies))
             if owner:
                 from csl_nats_enrollment import with_owner
 
@@ -287,53 +282,6 @@ class Session:
 
     def request(self, body, timeout=12):
         return self.requests([body], timeout=timeout)[0]
-
-
-DELEGATE = 'comms-orchestrator'
-
-
-def delegated_subject(tenant, delegate=DELEGATE):
-    return f'csl.{tenant}.ctl.secrets.delegated.{delegate}'
-
-
-async def delegate_requests(path, credentials, bodies):
-    """Admin requests on the delegated credential's own secrets subject (not the agent's ctl.secrets)."""
-    import json as _json
-
-    from nats.errors import Error
-
-    from csl_bridge_store import BridgeError, encode
-    from csl_nats import Client, ControlRejected, close_best_effort, config, private_file
-
-    settings = config(path, load_agents=False)
-    settings['agents'][DELEGATE] = {'credentials': private_file(credentials)}
-    tenant = settings['tenant']
-    subject = delegated_subject(tenant)
-    prefix = f'_INBOX.csl.{tenant}.delegated.{DELEGATE}'
-    for server in settings['servers']:
-        try:
-            client = await Client.connect(settings, DELEGATE, server=server, inbox_prefix=prefix)
-        except (Error, OSError):
-            continue
-        try:
-            results = []
-            for body in bodies:
-                if callable(body):
-                    body = body(results[-1] if results else None)
-                message = await client.connection.request(
-                    subject, encode({'v': PROTOCOL, **body}).encode('utf-8'), timeout=30)
-                result = _json.loads(message.data)
-                if not isinstance(result, dict):
-                    raise BridgeError('Invalid response from the secrets service')
-                if 'error' in result:
-                    raise ControlRejected(result['error'], str(result.get('message') or result['error']))
-                results.append(result)
-            return results
-        except Error:
-            raise BridgeError('Delegated secrets outcome unconfirmed') from None
-        finally:
-            await close_best_effort(client.connection)
-    raise BridgeError('Could not connect to the delegated secrets route')
 
 
 def service_message(message, code):
@@ -739,19 +687,20 @@ def admin(session, body):
 def cmd_role(args, session):
     if args.role_action != 'list' and not args.owner_creds:
         raise KitError('Role changes are owner only; use --owner-creds', 'wrong_mode')
-    if args.role_action == 'list' and not (args.owner_creds or getattr(args, 'delegate_creds', None)):
-        raise KitError('Listing roles needs --owner-creds or --delegate-creds', 'wrong_mode')
     if args.role_action == 'put':
-        return admin(session, {'op': 'admin.role.put', 'role': secret_name(args.role), 'grants': args.grant,
-                               'coordinator_assignable': args.coordinator_assignable})
+        if not (args.grant or args.assigns_roles):
+            raise KitError('A role needs --grant or --assigns-roles', 'bad_request')
+        body = {'op': 'admin.role.put', 'role': secret_name(args.role), 'grants': args.grant or [],
+                'coordinator_assignable': args.coordinator_assignable}
+        if args.assigns_roles:
+            body['assigns_roles'] = True
+        return admin(session, body)
     if args.role_action == 'delete':
         return admin(session, {'op': 'admin.role.delete', 'role': secret_name(args.role)})
     return admin(session, {'op': 'admin.role.list'})
 
 
 def cmd_reindex(args, session):
-    if not (args.owner_creds or args.delegate_creds):
-        raise KitError('reindex needs --owner-creds or --delegate-creds', 'wrong_mode')
     return admin(session, {'op': 'admin.reindex'})
 
 
@@ -810,16 +759,13 @@ def add_commands(sub):
     secrets = sub.add_parser('secrets', help='Use secrets granted to this agent by the csl-secrets service.')
     actions = secrets.add_subparsers(dest='secrets_action', required=True)
 
-    def command(name, handler, help_text, *, owner=False, delegate=False):
+    def command(name, handler, help_text, *, owner=False):
         parser = actions.add_parser(name, help=help_text)
         parser.add_argument('--nats-config', type=Path)
         parser.add_argument('--from', dest='source')
         authority = parser.add_mutually_exclusive_group()
         if owner:
             authority.add_argument('--owner-creds', type=Path, help='Act with the owner credential.')
-        if delegate:
-            authority.add_argument('--delegate-creds', type=Path,
-                                   help="Act with comms-orchestrator's delegated credential.")
         parser.set_defaults(func=execute, handler=handler)
         return parser
 
@@ -859,19 +805,21 @@ def add_commands(sub):
     parser.add_argument('secret')
     tag_options(parser)
 
-    parser = command('reindex', cmd_reindex, 'Admin: rebuild the collection index now.', owner=True, delegate=True)
-    parser = command('role', cmd_role, 'Admin: manage roles (put/delete owner only; list also delegate).',
-                     owner=True, delegate=True)
+    # role list, reindex and assignments: the owner, or the caller's own credential when it holds a role
+    # with assigns_roles (the service decides); there is no delegated route.
+    parser = command('reindex', cmd_reindex, 'Admin: rebuild the collection index now.', owner=True)
+    parser = command('role', cmd_role, 'Admin: manage roles (put/delete owner only).', owner=True)
     role_actions = parser.add_subparsers(dest='role_action', required=True)
     put = role_actions.add_parser('put')
     put.add_argument('role')
-    put.add_argument('--grant', type=grant, action='append', required=True, metavar='COLLECTION:MODE')
+    put.add_argument('--grant', type=grant, action='append', metavar='COLLECTION:MODE')
     put.add_argument('--coordinator-assignable', action='store_true')
+    put.add_argument('--assigns-roles', action='store_true',
+                     help='Holders assign and remove existing roles for others (never this kind of role).')
     delete = role_actions.add_parser('delete')
     delete.add_argument('role')
     role_actions.add_parser('list')
 
-    # Assignments use the caller's own credential (role secrets-role-assigner) or the owner's; no delegated route.
     parser = command('assign', cmd_assign, 'Admin: assign an existing role to another identity.', owner=True)
     parser.add_argument('identity')
     parser.add_argument('role')
