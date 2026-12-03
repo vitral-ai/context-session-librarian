@@ -3264,11 +3264,17 @@ func TestOperatorMode(t *testing.T) {
 			return record, record.Envelope.Body
 		}
 		turn(codex, "team-codex", "idle", now)
-		turn(claude, "team-claude", "idle", now)
+		turn(claude, "team-claude", "running", now)
 		turn(codex, "team-codex", "running", now.Add(-time.Second))
 		tick()
-		read("team-group", false)
+		initial, body := read("team-group", true)
+		if !strings.Contains(body, "idle  team-codex") || !initial.TeamSlot.Before(now) {
+			t.Fatalf("idle recorded inside the slot was omitted: %s", body)
+		}
 		advance(15 * time.Minute)
+		turn(codex, "team-codex", "running", now)
+		turn(claude, "team-claude", "running", now)
+		advance(time.Nanosecond)
 		turn(codex, "team-codex", "idle", now)
 		turn(claude, "team-claude", "idle", now)
 		tick()
@@ -3333,6 +3339,10 @@ func TestOperatorMode(t *testing.T) {
 		if err != nil || wait.Sequence == 0 || !strings.Contains(wait.Envelope.Body, teamQuote(question.Body, question.ID)) {
 			t.Fatalf("idle event did not publish its waiting notice immediately: %v", err)
 		}
+		admin(map[string]any{"action": "pairs", "pair_action": "allow", "a": "team-codex", "b": "team-live"})
+		newest := dialog
+		newest.ID, newest.To, newest.Body = randomID(), "team-live", "Newer outgoing to a different coordinator."
+		call(codex, "send.team-codex", newest, "")
 		unrelated := question
 		unrelated.ID, unrelated.To, unrelated.Body = randomID(), "team-codex", "An unrelated update."
 		call(group, "send.team-group", unrelated, "")
@@ -3386,8 +3396,19 @@ func TestOperatorMode(t *testing.T) {
 		tick()
 		_, body = read("team-group", true)
 		if strings.Contains(body, "waiting on you") || strings.Contains(body, "offline  team-claude") ||
-			!strings.Contains(body, "still idle: team-codex") || !strings.Contains(body, teamQuote(question.Body, question.ID)) {
+			!strings.Contains(body, "still idle: team-codex") || !strings.Contains(body, teamQuote(newest.Body, newest.ID)) {
 			t.Fatalf("expected a quoted hourly still-idle line only: %s", body)
+		}
+		advance(time.Hour)
+		turn(codex, "team-codex", "idle", now)
+		tick()
+		read("team-group", false)
+		newest.ID, newest.Body = randomID(), "Updated quote after the unchanged slot."
+		call(codex, "send.team-codex", newest, "")
+		tick()
+		_, body = read("team-group", true)
+		if !strings.Contains(body, teamQuote(newest.Body, newest.ID)) {
+			t.Fatalf("expected changed still-idle quote: %s", body)
 		}
 		turn(claude, "team-claude", "running", futureOrder.Add(3*time.Microsecond))
 		call(claude, "ctl.complete.team-claude", completion, "")
