@@ -645,8 +645,15 @@ class MachineTests(unittest.TestCase):
         source.write_text(''.join(json.dumps(record) + '\n' for record in records))
         with patch('csl_bridge_claude_notify.endpoint', return_value='1:100'):
             self.assertEqual(self.apply('onboard', 'claude', name='lead', thread=claude_session)['state'], 'ready')
-        reply = self.machine.apply(encode({'action': 'fork', 'name': 'lead', 'as': 'lead-fork'}).encode())
+        with patch.object(self.machine, 'start_claude', side_effect=BridgeError('no tmux')):
+            failed = self.machine.apply(encode({'action': 'fork', 'name': 'lead', 'as': 'lead-fork'}).encode())
+        self.assertEqual(failed, {'state': 'failed', 'step': 'fork_start'})
+        self.assertEqual(sorted(path.name for path in project.iterdir()), [claude_session + '.jsonl'],
+                         'a fork that could not start leaves no transcript')
+        with patch.object(self.machine, 'start_claude') as start:
+            reply = self.machine.apply(encode({'action': 'fork', 'name': 'lead', 'as': 'lead-fork'}).encode())
         self.assertEqual(reply['state'], 'ready')
+        start.assert_called_once_with('lead-fork', self.profile, reply['session'], '/work')
         copy = project / (reply['session'] + '.jsonl')
         self.assertEqual(copy.stat().st_mode & 0o777, 0o600)
         copied = [json.loads(line) for line in copy.read_text().splitlines()]
@@ -657,6 +664,19 @@ class MachineTests(unittest.TestCase):
         with patch('csl_bridge_claude_notify.endpoint', side_effect=BridgeError('not live')):
             self.assertEqual(self.apply('onboard', 'claude', name='lead-fork', thread=reply['session'])['state'], 'ready')
         self.assertEqual(read_private(self.config)['agents']['lead-fork']['claude_config'], str(self.profile))
+        # A fork whose enrollment failed is discarded: session stopped, transcript removed.
+        unrelated = subprocess.CompletedProcess([], 0, stdout='/usr/bin/vim notes.txt\n')
+        with patch('subprocess.run', return_value=unrelated) as run:
+            self.machine.discard_fork('lead-fork', str(uuid.uuid4()))
+        self.assertFalse(any(call.args[0][-1] == 'kill-server' for call in run.call_args_list),
+                         'a tmux server not running this fork is left alone')
+        ours = subprocess.CompletedProcess([], 0, stdout=f'claude --resume {reply["session"]}\n')
+        with patch('subprocess.run', return_value=ours) as run:
+            self.assertEqual(self.machine.apply(encode({'action': 'fork_discard', 'name': 'lead-fork',
+                                                        'session': reply['session']}).encode())['state'], 'ready')
+        self.assertFalse(copy.exists())
+        self.assertTrue(any(call.args[0][-1] == 'kill-server' and 'lead-fork' in call.args[0] for call in run.call_args_list))
+        self.assertTrue(source.exists())
 
     def test_fork_local_then_install_issued_onboards_a_laptop_fork(self):
         from csl_nats_machine import fork_local, install_issued
@@ -672,7 +692,8 @@ class MachineTests(unittest.TestCase):
             self.assertEqual(self.apply('onboard', 'claude', name='lead', thread=session)['state'], 'ready')
         self.assertEqual(self.apply('onboard', 'codex')['state'], 'ready')
         self.store.close()
-        forked = fork_local(self.metadata, self.config, 'lead', 'lead-fork')
+        with patch('csl_nats_machine.Machine.start_claude'):
+            forked = fork_local(self.metadata, self.config, 'lead', 'lead-fork')
         self.assertEqual((forked['state'], forked['step']), ('ready', 'forked'))
         self.assertTrue((project / (forked['session'] + '.jsonl')).is_file())
         # A separate process installs the issued credential; the fork is not live yet.

@@ -9,6 +9,7 @@ import re
 import shlex
 import ssl
 import sqlite3
+import subprocess
 import sys
 import time
 from tempfile import NamedTemporaryFile
@@ -27,7 +28,7 @@ STUCK_AFTER = 180
 SUBSCRIBE_RETRY_DELAY = 2
 LOG = logging.getLogger(__name__)
 APPLY_ERRORS = (BridgeError, OSError, ValueError, KeyError, TypeError, sqlite3.Error,
-                RuntimeRejected, RuntimeUnavailable)
+                RuntimeRejected, RuntimeUnavailable, subprocess.SubprocessError)
 
 
 def read_private(path):
@@ -640,9 +641,52 @@ class Machine:
         descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:
             stream.write(''.join(lines))
+        cwd = next((record['cwd'] for record in reversed(records) if record.get('cwd')), str(Path.home()))
+        try:
+            # The fork must be live to take its delivery test; open it like the
+            # source, in its own tmux server named after the new agent.
+            self.step = 'fork_start'
+            self.start_claude(new_name, profile, forked, cwd)
+        except (BridgeError, OSError, subprocess.SubprocessError):
+            target.unlink(missing_ok=True)
+            raise
         with self.connector.store.transaction() as db:
             db.execute('INSERT INTO nats_forked_profiles (session, profile) VALUES (?, ?)', (forked, str(profile)))
         return forked
+
+    def start_claude(self, name, profile, session, cwd):
+        import shutil
+
+        tmux = shutil.which('tmux')
+        claude = shutil.which('claude') or str(Path.home() / '.local' / 'bin' / 'claude')
+        if not tmux or not Path(claude).is_file():
+            raise BridgeError('Starting a Claude fork needs tmux and claude on this machine')
+        if not Path(cwd).is_dir():
+            cwd = str(Path.home())
+        command = [claude, '--resume', session]
+        if Path(profile).absolute() != (Path.home() / '.claude').absolute():
+            command = ['env', f'CLAUDE_CONFIG_DIR={profile}'] + command
+        subprocess.run([tmux, '-L', name, 'new-session', '-d', '-s', name, '-c', cwd, '--'] + command,
+                       check=True, timeout=10, capture_output=True)
+
+    def discard_fork(self, name, session):
+        """Undo a fork whose enrollment failed: stop its session, remove its transcript."""
+        import shutil
+
+        session = identifier(session)
+        tmux = shutil.which('tmux')
+        if tmux:
+            # Only stop the server this fork started: its pane runs claude --resume <session>.
+            panes = subprocess.run([tmux, '-L', name, 'list-panes', '-a', '-F', '#{pane_start_command}'],
+                                   timeout=10, capture_output=True, text=True)
+            if panes.returncode == 0 and session in panes.stdout:
+                subprocess.run([tmux, '-L', name, 'kill-server'], timeout=10, capture_output=True)
+        rows = self.connector.store.rows('SELECT profile FROM nats_forked_profiles WHERE session=?', (session,))
+        if rows and Path(rows[0]['profile']) in self.claude_configs:
+            for transcript in (Path(rows[0]['profile']) / 'projects').glob(f'*/{session}.jsonl'):
+                transcript.unlink(missing_ok=True)
+        with self.connector.store.transaction() as db:
+            db.execute('DELETE FROM nats_forked_profiles WHERE session=?', (session,))
 
     def forked_profile(self, session):
         rows = self.connector.store.rows('SELECT profile FROM nats_forked_profiles WHERE session=?', (session,))
@@ -789,6 +833,12 @@ class Machine:
                 raise BridgeError('Unexpected fork fields')
             agent_name(request['as'], registration=True)
             return {'state': 'ready', 'step': 'forked', 'session': self.fork(name, request['as'])}
+        if action == 'fork_discard':
+            if set(request) != {'action', 'name', 'session'}:
+                raise BridgeError('Unexpected fork discard fields')
+            self.step = 'fork_discard'
+            self.discard_fork(name, request['session'])
+            return {'state': 'ready', 'step': 'discarded'}
         if action not in ('onboard', 'offboard'):
             raise BridgeError('Unsupported machine provisioning action')
         if request['cli'] not in ('codex', 'claude'):

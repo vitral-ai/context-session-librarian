@@ -85,6 +85,9 @@ func (s *Service) forkAgent(ctx context.Context, body []byte, actor string) (enr
 	enrollment.Thread = session
 	result, err := s.enrollLocked(ctx, enrollment, actor)
 	if err != nil || result.State != "onboarded" {
+		// The enrollment rolled back; drop the native fork too (its session and transcript).
+		s.machineCall(context.WithoutCancel(ctx), source.Machine, map[string]string{
+			"action": "fork_discard", "name": request.Name, "session": session})
 		return result, err
 	}
 	result.State, result.ID = "forked", session
