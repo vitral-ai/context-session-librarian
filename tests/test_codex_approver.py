@@ -97,7 +97,8 @@ CF_PAGE = ('https://auth.openai.com/codex/device', 'This website uses a security
 DONE = ('https://auth.openai.com/codex/device/done', "You're all set. Return to your terminal.", set())
 
 
-DEFAULT = {'target': 'cx-one', 'code': CODE, 'request_id': 'r-1'}
+ATTEMPT = '0123456789abcdef0123456789abcdef'
+DEFAULT = {'target': 'cx-one', 'code': CODE, 'request_id': 'r-1', 'attempt_id': ATTEMPT}
 
 
 def run(pages, request=DEFAULT, evidence='/ev', steps=('password', 'totp')):
@@ -110,7 +111,7 @@ def run(pages, request=DEFAULT, evidence='/ev', steps=('password', 'totp')):
 class ApproverTests(unittest.TestCase):
     def test_full_sign_in_then_approve(self):
         result, log, asked, records = run([EMAIL, PASSWORD, TOTP, DEVICE, CONSENT, DONE])
-        self.assertEqual(result, {'state': 'approved', 'message': 'approved'})
+        self.assertEqual(result, {'state': 'approved', 'message': 'approved', 'attempt_id': ATTEMPT})
         fills = [entry for entry in log if entry[0] == 'fill']
         self.assertEqual([entry[2] for entry in fills], ['plan@example.test', CANARY_PASSWORD, '123456', CODE])
         self.assertEqual(asked, ['password', 'totp'])
@@ -134,7 +135,7 @@ class ApproverTests(unittest.TestCase):
             self.assertEqual(result['state'], 'person_needed', kind)
             self.assertIn(kind, result['message'])
             self.assertEqual([e[0] for e in log if e[0] == 'fill'], ['fill'])  # only the email before it
-            self.assertIn(('screenshot', f'/ev/r-1-{kind}.png'), log)
+            self.assertIn(('screenshot', f'/ev/{ATTEMPT}-{kind}.png'), log)
             self.assertEqual(asked, [])
 
     def test_password_only_account(self):
@@ -161,7 +162,7 @@ class ApproverTests(unittest.TestCase):
         self.assertIn('security_wait', result['message'])
         self.assertEqual([e[0] for e in log if e[0] in ('fill', 'click')], [])
         self.assertEqual(len([e for e in log if e[0] == 'pause']), 6)
-        self.assertIn(('screenshot', '/ev/r-1-security_wait.png'), log)
+        self.assertIn(('screenshot', f'/ev/{ATTEMPT}-security_wait.png'), log)
 
     def test_check_with_checkbox_is_captcha_not_waited(self):
         page = ('https://auth.openai.com/codex/device', 'Verify you are human by completing the action below', set())
@@ -184,7 +185,7 @@ class ApproverTests(unittest.TestCase):
 
     def test_unknown_page_fails_with_evidence(self):
         result, log, _, records = run([('https://auth.openai.com/new', 'Something new', set())])
-        self.assertEqual(result, {'state': 'failed', 'message': 'stopped at unknown_page'})
+        self.assertEqual(result, {'state': 'failed', 'message': 'stopped at unknown_page', 'attempt_id': ATTEMPT})
         self.assertEqual(records[0]['page'], 'unknown_page')
         self.assertTrue(any(entry[0] == 'screenshot' for entry in log))
         self.assertEqual(len([e for e in log if e[0] == 'pause']), approver.REREADS)
@@ -193,6 +194,16 @@ class ApproverTests(unittest.TestCase):
         result, _, _, _ = run([PASSWORD, PASSWORD, PASSWORD, PASSWORD])
         self.assertEqual(result['state'], 'failed')
         self.assertIn('login_password_repeated', result['message'])
+
+    def test_attempt_id_is_required_and_checked(self):
+        for request, echoed in (({**DEFAULT, 'attempt_id': None}, None),
+                                ({**DEFAULT, 'attempt_id': 'ABC'}, None),
+                                ({**DEFAULT, 'attempt_id': ATTEMPT, 'request_id': '../../etc/x'}, ATTEMPT)):
+            result, log, _, records = run([DEVICE], request)
+            self.assertEqual(result['message'], 'bad request')
+            self.assertEqual(result.get('attempt_id'), echoed)
+            self.assertEqual(log, [])
+            self.assertIsNone(records[0]['request_id'] if request['request_id'] != 'r-1' else None)
 
     def test_bad_request_never_opens_browser(self):
         for request in ({'target': 'cx', 'code': 'abc', 'request_id': 'r'}, {'code': CODE}, None):
@@ -205,21 +216,21 @@ class ApproverTests(unittest.TestCase):
             def value(self, step):
                 raise RuntimeError('page text ' + CANARY_PASSWORD)
         subject = approver.Approver(FakeBrowser([PASSWORD]), Boom(), PROCEDURE, log=lambda record: None)
-        result = asyncio.run(subject.handle({'target': 'cx', 'code': CODE, 'request_id': 'r'}))
-        self.assertEqual(result, {'state': 'failed', 'message': 'approver error'})
+        result = asyncio.run(subject.handle({'target': 'cx', 'code': CODE, 'request_id': 'r', 'attempt_id': ATTEMPT}))
+        self.assertEqual(result, {'state': 'failed', 'message': 'approver error', 'attempt_id': ATTEMPT})
 
     def test_foreign_host_gets_nothing_typed(self):
         fake = ('https://auth.openai.com.evil.test/log-in/password', 'Enter your password', {"input[type='password']"})
         for page in (fake, ('http://auth.openai.com/log-in/password', 'Enter your password', {"input[type='password']"}),
                      ('https://user@auth.openai.com/x', 'Enter your password', {"input[type='password']"})):
             result, log, asked, _ = run([page])
-            self.assertEqual(result, {'state': 'failed', 'message': 'stopped at foreign_host'})
+            self.assertEqual(result, {'state': 'failed', 'message': 'stopped at foreign_host', 'attempt_id': ATTEMPT})
             self.assertEqual([e for e in log if e[0] in ('fill', 'click')], [])
             self.assertEqual(asked, [])
 
     def test_foreign_done_page_is_not_success(self):
         result, _, _, _ = run([DEVICE, ('https://evil.test/done', "You're all set. Return to your terminal.", set())])
-        self.assertEqual(result, {'state': 'failed', 'message': 'stopped at foreign_host'})
+        self.assertEqual(result, {'state': 'failed', 'message': 'stopped at foreign_host', 'attempt_id': ATTEMPT})
 
     def test_no_screenshot_of_password_or_code_pages(self):
         result, log, _, _ = run([PASSWORD, PASSWORD, PASSWORD, PASSWORD])
@@ -255,8 +266,8 @@ CHECKBOX = ('https://auth.openai.com/codex/device', 'Performing security verific
 class PersonCheckTests(unittest.TestCase):
     def test_person_completes_the_check_then_approval_continues(self):
         result, log, notices, records = run_person([CF_WAIT] * 12 + [DEVICE, CONSENT, DONE])
-        self.assertEqual(result, {'state': 'approved', 'message': 'approved'})
-        self.assertEqual(notices, [{'request_id': 'r-1', 'page': 'security_wait', 'wait_seconds': 600,
+        self.assertEqual(result, {'state': 'approved', 'message': 'approved', 'attempt_id': ATTEMPT})
+        self.assertEqual(notices, [{'request_id': 'r-1', 'attempt_id': ATTEMPT, 'page': 'security_wait', 'wait_seconds': 600,
                                     'account': 'plan@example.test'}])
         first_fill = next(i for i, entry in enumerate(log) if entry[0] == 'fill')
         self.assertEqual(log[first_fill][2], CODE)  # nothing filled or clicked while the check was up
@@ -277,7 +288,7 @@ class PersonCheckTests(unittest.TestCase):
         result, log, notices, _ = run_person([CHECKBOX] * 3 + [DEVICE, CONSENT, DONE])
         self.assertEqual(result['state'], 'approved')
         self.assertEqual(notices[0]['page'], 'captcha')
-        self.assertIn(('screenshot', '/ev/r-1-captcha.png'), log)
+        self.assertIn(('screenshot', f'/ev/{ATTEMPT}-captcha.png'), log)
 
     def test_other_person_pages_do_not_wait(self):
         phone = ('https://auth.openai.com/phone', 'Verify your phone number', set())

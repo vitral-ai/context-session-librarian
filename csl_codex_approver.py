@@ -2,7 +2,7 @@
 
 Runs on the approver VM as the codex-approver identity (sec-enroll PR 295):
 - subscribes to csl.<tenant>.approve.codex (queue group codex-approver); csl-secrets forwards
-  {target, code, request_id} after checking the requester's grant (sec-service PR 298);
+  {target, code, request_id, attempt_id} after checking the requester's grant (sec-service PR 298);
 - signs in to the plan account when needed with the codex-plan secrets, read through the kit
   as its own identity, and approves the code following the L6 procedure in signin/;
 - replies once {state: approved|person_needed|failed, message}.
@@ -23,6 +23,8 @@ import time
 from csl_bridge_store import BridgeError
 
 CODE = re.compile(r'^[A-Z0-9]{4}-[A-Z0-9]{5}$')
+# request_id comes from the requester, attempt_id from csl-secrets (one per forward); both reach logs and file names.
+IDENT, ATTEMPT = re.compile(r'^[A-Za-z0-9-]{1,64}$'), re.compile(r'^[0-9a-f]{32}$')
 SUBJECT, QUEUE = 'approve.codex', 'codex-approver'
 REPLY_WITHIN, MAX_STEPS, PAGE_SETTLE = 280, 24, 15
 REREADS, REREAD_SECONDS = 3, 3
@@ -132,28 +134,36 @@ class Approver:
         self.person_wait, self.notify = person_wait, notify
         self.log = log or (lambda record: print(json.dumps(record, sort_keys=True), file=sys.stderr, flush=True))
         self.evidence, self.clock = evidence, clock
-        self.lock = asyncio.Lock()
+        self.lock, self.attempt_id = asyncio.Lock(), None
 
     async def handle(self, request):
         started = self.clock()
-        target, code, request_id = (request.get(key) if isinstance(request, dict) else None
-                                    for key in ('target', 'code', 'request_id'))
-        if not (isinstance(code, str) and CODE.fullmatch(code) and isinstance(request_id, str)
-                and isinstance(target, str)):
-            return self.finish(request_id, target, None, 'failed', 'bad request', 'validate')
+        target, code, request_id, attempt_id = (request.get(key) if isinstance(request, dict) else None
+                                                for key in ('target', 'code', 'request_id', 'attempt_id'))
+        if not (isinstance(attempt_id, str) and ATTEMPT.fullmatch(attempt_id)):
+            attempt_id = None  # never echo an unchecked value
+        if not (isinstance(request_id, str) and IDENT.fullmatch(request_id)):
+            request_id = None
+        if not (isinstance(code, str) and CODE.fullmatch(code) and request_id and isinstance(target, str)
+                and attempt_id):
+            return self.finish(request_id, target, None, 'failed', 'bad request', 'validate', attempt_id)
         async with self.lock:
+            self.attempt_id = attempt_id
             if self.clock() - started > REPLY_WITHIN - 60:
-                return self.finish(request_id, target, code, 'failed', 'approver busy, try again', 'queue')
+                return self.finish(request_id, target, code, 'failed', 'approver busy, try again', 'queue',
+                                   attempt_id)
             try:
                 state, kind = await self.run(code, request_id, started)
             except Exception as error:
                 # Never let an exception text (which could hold page content) reach the target.
-                return self.finish(request_id, target, code, 'failed', 'approver error', type(error).__name__)
+                return self.finish(request_id, target, code, 'failed', 'approver error', type(error).__name__,
+                                   attempt_id)
         messages = {'approved': 'approved',
                     'person_needed': f'OpenAI asked for a person check ({kind})'}
         if kind.endswith('_unanswered'):
             messages['person_needed'] = f'the person check was not completed in time ({kind[:-11]})'
-        return self.finish(request_id, target, code, state, messages.get(state, f'stopped at {kind}'), kind)
+        return self.finish(request_id, target, code, state, messages.get(state, f'stopped at {kind}'), kind,
+                           attempt_id)
 
     async def run(self, code, request_id, started):
         page = await self.browser.open(self.procedure['start_url'])
@@ -221,7 +231,8 @@ class Approver:
                   'wait_seconds': self.person_wait})
         if self.notify:
             # One notice through csl-secrets, which relays it to the requester's inbox; the outcome is logged.
-            notice = {'request_id': request_id, 'page': kind, 'wait_seconds': self.person_wait}
+            notice = {'request_id': request_id, 'attempt_id': self.attempt_id, 'page': kind,
+                      'wait_seconds': self.person_wait}
             try:
                 notice['account'] = await asyncio.to_thread(self.secrets.account)
             except Exception:
@@ -269,15 +280,18 @@ class Approver:
         # Never screenshot the pages where the password or code is typed.
         if self.evidence and not kind.startswith(('login_password', 'login_totp')):
             try:
-                await page.screenshot(Path(self.evidence) / f'{request_id}-{kind}.png')
+                await page.screenshot(Path(self.evidence) / f'{self.attempt_id}-{kind}.png')
             except Exception:
                 pass
 
-    def finish(self, request_id, target, code, state, message, kind):
-        self.log({'event': 'codex_approval', 'request_id': request_id, 'target': target,
+    def finish(self, request_id, target, code, state, message, kind, attempt_id=None):
+        self.log({'event': 'codex_approval', 'request_id': request_id, 'attempt_id': attempt_id, 'target': target,
                   'code_sha8': code_tag(code) if code else None, 'state': state, 'page': kind,
                   'procedure': self.procedure.get('version')})
-        return {'state': state, 'message': message}
+        reply = {'state': state, 'message': message}
+        if attempt_id:
+            reply['attempt_id'] = attempt_id
+        return reply
 
 
 class PlaywrightPage:
