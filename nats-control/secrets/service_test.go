@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -268,7 +269,9 @@ func TestServiceGetCodeAndRefusals(t *testing.T) {
 	}
 
 	h.expect("runner", map[string]any{"op": "get", "secret": "staging-key", "pub": pub}, ReasonNotAssigned)
-	h.expect("runner", map[string]any{"op": "get", "secret": "no-such", "pub": pub}, ReasonUnknownSecret)
+	// Unknown names look like ungranted ones to everyone but the owner.
+	h.expect("runner", map[string]any{"op": "get", "secret": "no-such", "pub": pub}, ReasonNotAssigned)
+	h.expect("owner", map[string]any{"op": "get", "secret": "no-such", "pub": pub}, ReasonUnknownSecret)
 	h.expect("runner", map[string]any{"op": "get", "secret": "dev-google-a-totp", "pub": pub}, ReasonWrongType)
 	h.expect("runner", map[string]any{"op": "code", "secret": "dev-google-a-password", "pub": pub}, ReasonWrongType)
 	h.expect("runner", map[string]any{"op": "code", "secret": "dev-google-a-sms", "pub": pub}, ReasonChannelNotConnected)
@@ -313,6 +316,11 @@ func TestServiceAdminLimits(t *testing.T) {
 	grants := []map[string]string{{"collection": "dev-google-a", "mode": "use"}}
 	h.expect("runner", map[string]any{"op": "admin.role.put", "role": "mine", "grants": grants}, ReasonWrongMode)
 	h.expect("coord", map[string]any{"op": "admin.role.delete", "role": "runner-dev"}, ReasonWrongMode)
+	// The delegate defines no roles and never assigns to itself.
+	h.expect("lead", map[string]any{"op": "admin.role.put", "role": "mine", "grants": grants}, ReasonWrongMode)
+	h.expect("lead", map[string]any{"op": "admin.role.delete", "role": "runner-dev"}, ReasonWrongMode)
+	h.expect("lead", map[string]any{"op": "admin.assign.add", "identity": "lead", "role": "runner-dev"}, ReasonWrongMode)
+	h.expect("lead", map[string]any{"op": "admin.role.list"}, "")
 	h.expect("coord", map[string]any{"op": "admin.role.list"}, ReasonWrongMode)
 	h.expect("coord", map[string]any{"op": "admin.reindex"}, ReasonWrongMode)
 	// Coordinator: assignable role to its own team only.
@@ -392,9 +400,20 @@ func TestServiceIngestion(t *testing.T) {
 	h.expect("owner", map[string]any{"op": "admin.assign.add", "identity": "other", "role": "core-admin"}, "")
 	put("other", "admin.put", "dev-other-token", canaryNewValue, tags, "")
 	put("other", "admin.put", "dev-other-token-2", canaryNewValue, map[string]string{"type": "stored", "collections": "dev-core,staging-core"}, ReasonWrongMode)
-	h.expect("other", map[string]any{"op": "admin.tag", "secret": "dev-other-token", "tags": map[string]string{"type": "stored", "collections": "staging-core"}}, ReasonWrongMode)
+	h.expect("other", map[string]any{"op": "admin.tag", "secret": "dev-other-token", "tags": map[string]string{"collections": "staging-core"}}, ReasonWrongMode)
+	h.expect("other", map[string]any{"op": "admin.tag", "secret": "dev-other-token", "tags": map[string]string{"collections": "dev-core,dev-google-a"}}, ReasonWrongMode)
+	h.expect("other", map[string]any{"op": "admin.tag", "secret": "dev-other-token", "tags": map[string]string{"usage": "review token"}}, "")
+	if h.vault.tags["dev-other-token"]["usage"] != "review token" || h.vault.tags["dev-other-token"]["provider"] != "github" {
+		t.Fatalf("tag did not merge: %v", h.vault.tags["dev-other-token"])
+	}
+	// Type is immutable: a totp seed must never become gettable.
+	h.expect("owner", map[string]any{"op": "admin.tag", "secret": "dev-google-a-totp", "tags": map[string]string{"type": "stored"}}, ReasonBadRequest)
+	pubT, _, _ := newKey(t)
+	h.expect("runner", map[string]any{"op": "get", "secret": "dev-google-a-totp", "pub": pubT}, ReasonWrongType)
+	// The delegate has no write bypass.
+	h.expect("lead", map[string]any{"op": "admin.put.key", "secret": "dev-lead-token"}, ReasonWrongMode)
 	h.expect("other", map[string]any{"op": "admin.tag", "secret": "dev-google-a-password", "tags": tags}, ReasonWrongMode)
-	h.expect("owner", map[string]any{"op": "admin.tag", "secret": "dev-other-token", "tags": map[string]string{"type": "stored", "collections": "dev-core,dev-google-a"}}, "")
+	h.expect("owner", map[string]any{"op": "admin.tag", "secret": "dev-other-token", "tags": map[string]string{"collections": "dev-core,dev-google-a"}}, "")
 	// The new tag is indexed at once: runner (dev-google-a use) now sees it.
 	pub, public, private := newKey(t)
 	reply := h.expect("runner", map[string]any{"op": "get", "secret": "dev-other-token", "pub": pub}, "")
@@ -454,7 +473,7 @@ func (h *harness) assertAuditClean() {
 	if err != nil {
 		h.t.Fatal(err)
 	}
-	count := 0
+	count, started := 0, 0
 	for key := range keys.Keys() {
 		entry, err := h.store.Get(h.ctx, key)
 		if err != nil {
@@ -466,6 +485,12 @@ func (h *harness) assertAuditClean() {
 			h.t.Fatalf("bad audit record %s", entry.Value())
 		}
 		h.assertClean("audit record", entry.Value())
+		if record.Result == "started" {
+			started++
+		}
+	}
+	if started == 0 {
+		h.t.Fatal("no write was audited before it happened")
 	}
 	if count == 0 {
 		h.t.Fatal("no audit records")
@@ -493,9 +518,43 @@ func (h *harness) assertClean(what string, data []byte) {
 		code, _ := totpCode(key, params, time.Unix(at, 0))
 		codes = append(codes, code)
 	}
-	for _, needle := range append([]string{canaryPassword, canaryNewValue, canarySeed}, codes...) {
+	for _, needle := range []string{canaryPassword, canaryNewValue, canarySeed} {
 		if bytes.Contains(data, []byte(needle)) {
-			h.t.Fatalf("%s contains a value or code", what)
+			h.t.Fatalf("%s contains a value", what)
 		}
 	}
+	// Codes are short digit runs: match them whole, not inside timestamps.
+	for _, code := range codes {
+		if regexp.MustCompile(`(^|\D)` + code + `(\D|$)`).Match(data) {
+			h.t.Fatalf("%s contains a code", what)
+		}
+	}
+}
+
+type failingAudit struct{ jetstream.KeyValue }
+
+func (f failingAudit) Create(ctx context.Context, key string, value []byte, opts ...jetstream.KVCreateOpt) (uint64, error) {
+	if strings.HasPrefix(key, "audit.") {
+		return 0, errors.New("audit store down")
+	}
+	return f.KeyValue.Create(ctx, key, value, opts...)
+}
+
+func TestServiceRefusesWritesAndValuesWithoutAudit(t *testing.T) {
+	h := newHarness(t)
+	h.setup()
+	service, err := New(h.state, failingAudit{h.store}, h.vault, Options{Tenant: "vi", Logger: slog.New(slog.NewJSONHandler(h.logs, nil))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := service.RefreshIndex(h.ctx); err != nil {
+		t.Fatal(err)
+	}
+	h.service = service
+	h.expect("owner", map[string]any{"op": "admin.role.put", "role": "unaudited", "grants": []map[string]string{{"collection": "c", "mode": "use"}}}, ReasonUnavailable)
+	if _, err := h.store.Get(h.ctx, "role.unaudited"); !errors.Is(err, jetstream.ErrKeyNotFound) {
+		t.Fatal("role was written without an audit record")
+	}
+	pub, _, _ := newKey(t)
+	h.expect("runner", map[string]any{"op": "get", "secret": "dev-google-a-password", "pub": pub}, ReasonUnavailable)
 }

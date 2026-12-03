@@ -185,6 +185,7 @@ type outcome struct {
 func (s *Service) Handle(ctx context.Context, caller string, body []byte) any {
 	var request Request
 	out := outcome{}
+	ctx = context.WithValue(ctx, auditScopeKey{}, &auditScope{caller: caller, out: &out})
 	reply := s.handle(ctx, caller, body, &request, &out)
 	result, reason := "ok", ""
 	var refusal *Refusal
@@ -193,8 +194,9 @@ func (s *Service) Handle(ctx context.Context, caller string, body []byte) any {
 	}
 	if err := s.audit(ctx, caller, out, result, reason); err != nil {
 		s.opts.Logger.Error("secrets audit write failed", "tenant", s.opts.Tenant, "op", out.op, "error", err)
-		if result == "ok" && out.op != "list" && !strings.HasSuffix(out.op, ".list") {
-			// Never hand out a value or change state without an audit record.
+		if result == "ok" && (out.op == "get" || out.op == "code") {
+			// Never hand out a value or code without an audit record. Writes
+			// already have their "started" record from intent.
 			reply, result, reason = refuse(ReasonUnavailable, "audit unavailable, retry"), "refused", ReasonUnavailable
 		}
 	}
@@ -270,8 +272,14 @@ func (s *Service) caller(ctx context.Context, caller string) (control.Agent, *Re
 	return agent, nil
 }
 
-func (s *Service) isAdmin(caller string) bool {
-	return caller == "owner" || (s.opts.OwnerDelegate != "" && caller == s.opts.OwnerDelegate)
+// isOwner is the owner credential: the only caller with every admin power.
+func isOwner(caller string) bool { return caller == "owner" }
+
+// isManager is the owner or its delegate: they may list everything and assign
+// existing roles to others. Only the owner defines roles, writes outside its
+// own admin collections, or assigns to itself.
+func (s *Service) isManager(caller string) bool {
+	return isOwner(caller) || (s.opts.OwnerDelegate != "" && caller == s.opts.OwnerDelegate)
 }
 
 func (s *Service) access(ctx context.Context, caller string, now time.Time) (Access, *Refusal) {
@@ -328,6 +336,10 @@ func (s *Service) lookup(ctx context.Context, caller string, request Request, no
 		return meta, nil, refuse(ReasonUnavailable, "vault index not loaded yet, retry")
 	}
 	if !found {
+		if !isOwner(caller) {
+			// Do not let callers probe which names exist.
+			return meta, nil, refuse(ReasonNotAssigned, "no current assignment grants this secret")
+		}
 		return meta, nil, refuse(ReasonUnknownSecret, "no such secret")
 	}
 	access, refusal := s.access(ctx, caller, now)
@@ -402,8 +414,8 @@ func (s *Service) sealReply(plaintext SealedPlaintext, pub *[32]byte) any {
 }
 
 func (s *Service) adminRole(ctx context.Context, caller string, request Request) any {
-	if !s.isAdmin(caller) {
-		return refuse(ReasonWrongMode, "role management needs the owner or its delegate")
+	if !s.isManager(caller) || ((request.Op == "admin.role.put" || request.Op == "admin.role.delete") && !isOwner(caller)) {
+		return refuse(ReasonWrongMode, "role definitions need the owner; listing needs the owner or its delegate")
 	}
 	switch request.Op {
 	case "admin.reindex":
@@ -434,6 +446,9 @@ func (s *Service) adminRole(ctx context.Context, caller string, request Request)
 			return err
 		}
 		body, _ := json.Marshal(role)
+		if refusal := s.intent(ctx); refusal != nil {
+			return refusal
+		}
 		if _, err := s.store.Put(ctx, "role."+request.Role, body); err != nil {
 			return s.unavailable("roles", err)
 		}
@@ -441,6 +456,9 @@ func (s *Service) adminRole(ctx context.Context, caller string, request Request)
 	case "admin.role.delete":
 		if !roleName.MatchString(request.Role) {
 			return refuse(ReasonBadRequest, "invalid role name")
+		}
+		if refusal := s.intent(ctx); refusal != nil {
+			return refusal
 		}
 		if err := s.store.Delete(ctx, "role."+request.Role); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
 			return s.unavailable("roles", err)
@@ -468,7 +486,7 @@ func (s *Service) coordinates(ctx context.Context, caller, identity string) (boo
 }
 
 func (s *Service) adminAssign(ctx context.Context, caller string, _ control.Agent, request Request, now time.Time) any {
-	admin := s.isAdmin(caller)
+	admin := s.isManager(caller)
 	if request.Op == "admin.assign.list" {
 		return s.listAssignments(ctx, caller, admin, request.Identity)
 	}
@@ -478,10 +496,10 @@ func (s *Service) adminAssign(ctx context.Context, caller string, _ control.Agen
 	if !roleName.MatchString(request.Role) {
 		return refuse(ReasonBadRequest, "invalid role name")
 	}
+	if request.Identity == caller && !isOwner(caller) {
+		return refuse(ReasonWrongMode, "a caller never assigns roles to itself")
+	}
 	if !admin {
-		if request.Identity == caller {
-			return refuse(ReasonWrongMode, "a caller never assigns roles to itself")
-		}
 		role, _, err := s.grants.role(ctx, request.Role)
 		if errors.Is(err, jetstream.ErrKeyNotFound) || (err == nil && !role.CoordinatorAssignable) {
 			return refuse(ReasonWrongMode, "role is not coordinator-assignable")
@@ -512,6 +530,9 @@ func (s *Service) adminAssign(ctx context.Context, caller string, _ control.Agen
 			parsed = parsed.UTC()
 			until = &parsed
 		}
+	}
+	if refusal := s.intent(ctx); refusal != nil {
+		return refusal
 	}
 	for range casWriteAttempts {
 		current, revision, err := s.grants.assignments(ctx, request.Identity)
@@ -585,7 +606,7 @@ func (s *Service) listAssignments(ctx context.Context, caller string, admin bool
 
 // adminOn checks that the caller may manage secrets in every collection.
 func (s *Service) adminOn(ctx context.Context, caller string, collections []string, now time.Time) *Refusal {
-	if s.isAdmin(caller) {
+	if isOwner(caller) {
 		return nil
 	}
 	access, refusal := s.access(ctx, caller, now)
@@ -638,17 +659,38 @@ func (s *Service) ingestOp(ctx context.Context, caller string, request Request, 
 		if !found {
 			return refuse(ReasonUnknownSecret, "no such secret")
 		}
-		if refusal := validateTags(request.Tags); refusal != nil {
+		// The request carries only the tags to change; an empty value removes one.
+		merged := map[string]string{}
+		for key, value := range existing.Tags {
+			merged[key] = value
+		}
+		for key, value := range request.Tags {
+			if value == "" {
+				delete(merged, key)
+			} else {
+				merged[key] = value
+			}
+		}
+		if refusal := validateTags(merged); refusal != nil {
 			return refusal
 		}
-		collections := append(splitCollections(request.Tags["collections"]), existing.Collections...)
-		if refusal := s.adminOn(ctx, caller, collections, now); refusal != nil {
+		if merged["type"] != existing.Type {
+			// A totp seed retagged as stored would leave the service through get.
+			return refuse(ReasonBadRequest, "type cannot change after put")
+		}
+		if !slices.Equal(splitCollections(merged["collections"]), existing.Collections) && !isOwner(caller) {
+			return refuse(ReasonWrongMode, "only the owner changes a secret's collections")
+		}
+		if refusal := s.adminOn(ctx, caller, existing.Collections, now); refusal != nil {
 			return refusal
 		}
-		if err := s.vault.SetTags(ctx, request.Secret, request.Tags); err != nil {
+		if refusal := s.intent(ctx); refusal != nil {
+			return refusal
+		}
+		if err := s.vault.SetTags(ctx, request.Secret, merged); err != nil {
 			return s.unavailable("vault", err)
 		}
-		s.index.put(request.Secret, request.Tags)
+		s.index.put(request.Secret, merged)
 		return OK{V: ProtocolVersion, OK: true}
 	}
 	return refuse(ReasonBadRequest, "unknown op")
@@ -657,7 +699,7 @@ func (s *Service) ingestOp(ctx context.Context, caller string, request Request, 
 func ingestSlot(caller, secret string) string { return caller + "\x00" + secret }
 
 func (s *Service) ingestKey(ctx context.Context, caller, secret string, now time.Time) any {
-	if !s.isAdmin(caller) {
+	if !isOwner(caller) {
 		access, refusal := s.access(ctx, caller, now)
 		if refusal != nil {
 			return refusal
@@ -743,6 +785,9 @@ func (s *Service) write(ctx context.Context, caller string, request Request, tag
 		}
 		clear(seed)
 	}
+	if refusal := s.intent(ctx); refusal != nil {
+		return refusal
+	}
 	if err := s.vault.Set(ctx, request.Secret, plaintext.Value, tags); err != nil {
 		return s.unavailable("vault", err)
 	}
@@ -762,6 +807,27 @@ func (x *index) put(name string, tags map[string]string) {
 	} else {
 		delete(x.secrets, name)
 	}
+}
+
+type auditScopeKey struct{}
+
+type auditScope struct {
+	caller string
+	out    *outcome
+}
+
+// intent writes a "started" audit record right before a state change, so no
+// write happens without one. It refuses the request if the record fails.
+func (s *Service) intent(ctx context.Context) *Refusal {
+	scope, ok := ctx.Value(auditScopeKey{}).(*auditScope)
+	if !ok {
+		return refuse(ReasonUnavailable, "audit unavailable, retry")
+	}
+	if err := s.audit(ctx, scope.caller, *scope.out, "started", ""); err != nil {
+		s.opts.Logger.Error("secrets audit write failed", "tenant", s.opts.Tenant, "op", scope.out.op, "error", err)
+		return refuse(ReasonUnavailable, "audit unavailable, retry")
+	}
+	return nil
 }
 
 type auditRecord struct {
