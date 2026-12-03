@@ -836,9 +836,19 @@ class MachineTests(unittest.TestCase):
         self.assertEqual((fake.signalled, fake.tmux_calls), ([], []), 'discard stops nothing')
         self.assertIn('session left running: tmux -L lead-fork', '\n'.join(logged.output))
         self.assertTrue(copy.exists(), 'a running fork keeps its transcript')
-        with fake.patches():
-            self.machine.discard_fork('lead-fork', reply['session'])
-        self.assertFalse(copy.exists(), 'a fork with no started session loses its transcript')
+        with fake.patches(), self.assertLogs('csl_nats_machine', 'WARNING'):
+            self.assertEqual(self.machine.apply(encode({'action': 'fork_discard', 'name': 'lead-fork',
+                                                        'session': reply['session']}).encode())['state'], 'ready')
+        self.assertTrue(copy.exists(), 'a repeated discard still keeps the running fork transcript')
+        self.assertIn(4242, fake.processes)
+        self.assertEqual((fake.signalled, fake.tmux_calls), ([], []))
+        unstarted = str(uuid.uuid4())
+        orphan = project / (unstarted + '.jsonl')
+        orphan.write_text('{}\n')
+        with self.store.transaction() as db:
+            db.execute('INSERT INTO nats_forked_profiles VALUES (?, ?)', (unstarted, str(self.profile)))
+        self.machine.discard_fork('never-started', unstarted)
+        self.assertFalse(orphan.exists(), 'a fork with no started session loses its transcript')
         self.assertTrue(source.exists())
 
     def test_offboard_reports_a_started_fork_and_never_stops_it(self):
@@ -855,7 +865,8 @@ class MachineTests(unittest.TestCase):
         self.assertIn(notice, '\n'.join(logged.output))
         self.assertEqual((fake.signalled, fake.tmux_calls), ([], []), 'no signal and no tmux command')
         self.assertIn(4242, fake.processes, 'the fork keeps running')
-        self.assertIsNone(self.machine.report_started_fork('fork-a', session), 'reported once')
+        with self.assertLogs('csl_nats_machine', 'WARNING'):
+            self.assertEqual(self.machine.report_started_fork('fork-a', session), notice, 'still reported on a retry')
         self.assertIsNone(self.machine.report_started_fork('untracked', str(uuid.uuid4())))
         busy = FakeProcesses(servers={'fork-d'})
         with patch('shutil.which', which), busy.patches(), self.assertRaisesRegex(BridgeError, 'already exists'):

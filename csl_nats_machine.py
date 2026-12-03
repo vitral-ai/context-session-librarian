@@ -795,7 +795,9 @@ class Machine:
         """Report, never stop, the fork session this machine started for name and session.
 
         Offboard sends no signal and runs no tmux command: the owner or coordinator
-        closes the session. Returns the notice (also logged), or None."""
+        closes the session. Returns the notice (also logged), or None. The record
+        is kept: CSL cannot tell when the owner closed the session, so it keeps
+        protecting the fork's transcript on every later report or retry."""
         rows = self.connector.store.rows('SELECT pane FROM nats_started_fork_panes WHERE name=? AND session=?',
                                          (name, session))
         if not rows:
@@ -803,8 +805,6 @@ class Machine:
         pane = f" (pane {rows[0]['pane']})" if rows[0]['pane'] else ''
         notice = f'session left running: tmux -L {name}{pane}; close it'
         LOG.warning('Fork %s %s', name, notice)
-        with self.connector.store.transaction() as db:
-            db.execute('DELETE FROM nats_started_fork_panes WHERE name=? AND session=?', (name, session))
         return notice
 
     def discard_fork(self, name, session):
