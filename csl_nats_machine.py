@@ -449,8 +449,20 @@ class Machine:
         else:
             raw['agents'].pop(name, None)
         write_private(self.receivers.path, encode(raw))
+        if not enabled and endpoint and endpoint.get('cli') == 'claude':
+            self.step = 'mailbox_removal'
+            self.remove_mailbox(name, Path(endpoint['mailbox_home']).expanduser())
         with self.connector.store.transaction() as db:
             db.execute('DELETE FROM nats_provisioning WHERE name=?', (name,))
+
+    def remove_mailbox(self, name, mailbox):
+        """Delete the agent's CSL-created mailbox; any other path is left alone."""
+        import shutil
+
+        if mailbox.absolute() != self.mailbox_dir / name or mailbox.is_symlink():
+            return
+        if mailbox.is_dir():
+            shutil.rmtree(mailbox)
 
     def resume_pending(self):
         failed = set()

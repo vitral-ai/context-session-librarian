@@ -484,9 +484,17 @@ class MachineTests(unittest.TestCase):
             'session_id': str(uuid.uuid4()), 'hook_event_name': 'UserPromptSubmit',
         }))
         self.assertEqual((process.stdout, process.stderr), ('', ''))
+        mailbox = self.root / 'mailboxes' / 'worker'
+        self.assertTrue(mailbox.is_dir())
+        outside = self.root / 'outside-mailbox'
+        outside.mkdir()
+        self.machine.remove_mailbox('worker', outside)
+        self.assertTrue(outside.is_dir(), 'a mailbox outside the CSL mailbox directory is untouched')
         self.assertEqual(self.apply('offboard', 'claude')['state'], 'ready')
         for event, groups in read_private(settings)['hooks'].items():
             self.assertEqual(groups, unrelated['hooks'].get(event, []))
+        self.assertFalse(mailbox.exists(), 'offboard removes the CSL mailbox')
+        self.assertEqual(self.apply('offboard', 'claude')['state'], 'ready')
 
     def test_interrupted_change_recovers_on_connector_restart(self):
         with patch.object(self.machine, 'sender', side_effect=OSError):
