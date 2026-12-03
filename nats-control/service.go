@@ -418,7 +418,8 @@ func (s *Service) clientVersion(ctx context.Context, name, verb string, body []b
 		Status          string `json:"status"`
 		OrderedComplete bool   `json:"ordered_complete"`
 		MessageKinds    bool   `json:"message_kinds"`
-	}{request.ClientVersion, agent.Status, true, true}, nil
+		TurnCompletion  bool   `json:"turn_completion_v1"`
+	}{request.ClientVersion, agent.Status, true, true, true}, nil
 }
 
 func (s *Service) checkVersion(ctx context.Context, caller, target, client string) (bool, error) {

@@ -24,7 +24,7 @@ func TestTeamWaitingClassifiesReportedFalsePositives(t *testing.T) {
 		worker := teamWorker{name: "test-worker", agent: Agent{TurnState: "idle", TurnRecorded: at, AdapterSeen: at}}
 		summary := renderTeamStatus("test-orch", []teamWorker{worker}, map[[2]string]messageRecord{
 			{"test-worker", "test-orch"}: record,
-		}, map[string]messageRecord{"test-worker": record}, nil, teamReport{}, at, at)
+		}, map[string]messageRecord{"test-worker": record}, nil, teamReport{}, at, at, nil)
 		if strings.Contains(summary.body, "waiting on you") || !strings.Contains(summary.body, "idle  test-worker") ||
 			!strings.Contains(summary.body, fixture.id[:8]) || !strings.Contains(summary.body, fixture.text) {
 			t.Errorf("%s did not render as idle with its quote: %s", fixture.id[:8], summary.body)
