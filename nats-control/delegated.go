@@ -37,7 +37,8 @@ func (s *Service) handleDelegated(msg *nats.Msg) {
 		s.respond(msg, header.Action, response, err)
 		return
 	}
-	async := header.Action == "onboard" || header.Action == "offboard" || header.Action == "rebind" || header.Action == "fork"
+	async := header.Action == "onboard" || header.Action == "offboard" || header.Action == "rebind" || header.Action == "fork" ||
+		header.Action == "issue-abort"
 	timeout := 10 * time.Second
 	if async {
 		timeout = 75 * time.Second
@@ -61,7 +62,7 @@ func (s *Service) handleDelegated(msg *nats.Msg) {
 		result, err = s.runEnrollment(ctx, header.Action, msg.Data, actor)
 		step = result.Step
 		response, ok = result, err == nil && (result.State == "onboarded" || result.State == "offboarded" ||
-			result.State == "rebound" || result.State == "forked")
+			result.State == "rebound" || result.State == "forked" || result.State == "aborted")
 	} else {
 		response, err = s.delegatedOperation(ctx, actor, header.Action, msg.Data)
 		s.mu.Unlock()

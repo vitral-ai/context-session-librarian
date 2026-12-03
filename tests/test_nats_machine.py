@@ -590,6 +590,57 @@ class MachineTests(unittest.TestCase):
         self.assertEqual(failed['state'], 'failed')
         self.assertNotIn('laptop-other', read_private(self.config)['agents'])
 
+    def test_install_issued_tightens_a_default_claude_settings_file(self):
+        from csl_nats_machine import install_issued
+
+        self.store.close()
+        settings = self.profile / 'settings.json'
+        self.profile.mkdir(exist_ok=True)
+        self.profile.chmod(0o755)  # Claude creates ~/.claude 0755
+        settings.write_text('{"theme": "dark"}')
+        settings.chmod(0o644)  # what Claude itself writes
+        with patch('csl_bridge_claude_notify.endpoint', return_value='1:100'):
+            result = install_issued(self.metadata, self.config, 'laptop-worker', 'claude', str(uuid.uuid4()), 'j', 's')
+        self.assertEqual(result, {'state': 'ready', 'step': 'onboarded'})
+        self.assertEqual(settings.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.profile.stat().st_mode & 0o777, 0o755, 'the profile directory is left as it was')
+        self.assertEqual(read_private(settings)['theme'], 'dark')
+        settings.chmod(0o664)  # others may write: still refused
+        with patch('csl_bridge_claude_notify.endpoint', return_value='1:100'):
+            refused = install_issued(self.metadata, self.config, 'laptop-other', 'claude', str(uuid.uuid4()), 'j', 's')
+        self.assertEqual(refused['state'], 'failed')
+
+    def test_failed_issued_install_leaves_nothing_behind(self):
+        from csl_nats_machine import install_issued
+
+        self.store.close()
+        laptop = read_private(self.metadata)
+        laptop.pop('credentials')  # a laptop has no machine credentials
+        write_private(self.metadata, encode(laptop))
+        sender = Machine.sender
+
+        def broken_sender(machine, name, enabled):
+            if enabled:
+                raise BridgeError('fixture: routes unwritable')
+            return sender(machine, name, enabled)
+
+        session = str(uuid.uuid4())
+        with patch('csl_bridge_claude_notify.endpoint', return_value='1:100'), \
+                patch.object(Machine, 'sender', broken_sender):
+            result = install_issued(self.metadata, self.config, 'laptop-worker', 'claude', session, 'j', 's')
+        self.assertEqual((result['state'], result['step'], result['rolled_back']), ('failed', 'sender_routes', True))
+        self.assertNotIn('laptop-worker', read_private(self.config)['agents'])
+        self.assertFalse((self.root / 'creds' / 'laptop-worker.creds').exists())
+        self.assertFalse((self.root / 'mailboxes' / 'laptop-worker').exists())
+        hooks = read_private(self.profile / 'settings.json').get('hooks', {})
+        self.assertFalse(any('laptop-worker' in handler['command']
+                             for groups in hooks.values() for group in groups for handler in group['hooks']))
+        store = Store(self.root / 'bridge')
+        try:
+            self.assertEqual(store.rows('SELECT name FROM nats_provisioning'), [])
+        finally:
+            store.close()
+
     def test_inspect_and_doctor_report_and_fix_safe_local_state(self):
         with patch('csl_bridge_claude_notify.endpoint', return_value='1:100'):
             self.assertEqual(self.apply('onboard', 'claude')['state'], 'ready')

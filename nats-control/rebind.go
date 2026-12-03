@@ -83,6 +83,9 @@ func (s *Service) runEnrollment(ctx context.Context, action string, body []byte,
 	if action == "fork" {
 		return s.forkAgent(ctx, body, actor)
 	}
+	if action == "issue-abort" {
+		return s.issueAbort(ctx, body, actor)
+	}
 	if action != "rebind" {
 		return s.enrollmentAs(ctx, body, actor)
 	}

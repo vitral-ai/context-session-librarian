@@ -260,9 +260,28 @@ def issue_onboard(args, request):
         if isinstance(issued, dict):
             issued.pop('jwt', None)
             issued.pop('seed', None)
+
+    def undo(rolled_back):
+        """Abort the never-ACKed issue on control once nothing is left locally."""
+        if not rolled_back:
+            return 'local rollback incomplete; ' + cleanup
+
+        async def abort(client):
+            return await client.request('delegated', {'action': 'issue-abort', 'name': request['name'],
+                                                      'session': request['thread'], 'id': test_id},
+                                        timeout=OWNER_TIMEOUT)
+        try:
+            aborted = run_cli(delegate_session(args.nats_config, args.delegate_creds, abort))
+        except Exception:
+            aborted = None
+        if isinstance(aborted, dict) and aborted.get('state') == 'aborted':
+            return 'rolled back here and on control; nothing left behind'
+        return 'rolled back here; ' + cleanup
+
     if not isinstance(installed, dict) or installed.get('state') == 'failed':
         step = installed.get('step', 'install') if isinstance(installed, dict) else 'install'
-        return {'state': 'failed', 'step': step, 'name': request['name'], 'detail': cleanup}
+        rolled_back = isinstance(installed, dict) and installed.get('rolled_back') is True
+        return {'state': 'failed', 'step': step, 'name': request['name'], 'detail': undo(rolled_back)}
 
     async def check(client):
         return await client.request('delegated', {'action': 'issue-check', 'name': request['name'], 'id': test_id},
@@ -275,8 +294,11 @@ def issue_onboard(args, request):
         if state == 'acked':
             return {'state': 'onboarded', 'name': request['name'], 'test_id': test_id}
         if state == 'abandoned':
+            from csl_nats_machine import discard_issued
+
+            left = discard_issued(metadata, args.nats_config, request['name'])
             return {'state': 'failed', 'step': 'test_ack', 'name': request['name'], 'test_id': test_id,
-                    'detail': 'abandoned; ' + cleanup}
+                    'detail': 'abandoned; ' + undo(not left)}
         if time.monotonic() >= deadline:
             return {'state': 'failed', 'step': 'test_ack', 'name': request['name'], 'test_id': test_id,
                     'detail': f"still pending after {ISSUE_POLL_LIMIT}s; recheck later or do the {cleanup}"}
