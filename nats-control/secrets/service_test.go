@@ -658,3 +658,92 @@ func TestServiceIdentityKinds(t *testing.T) {
 	h.expect("owner", map[string]any{"op": "admin.assign.add", "identity": "not-enrolled", "role": "runner-dev"}, ReasonBadRequest)
 	h.assertAuditClean()
 }
+
+func TestServiceLoginCodex(t *testing.T) {
+	h := newHarness(t)
+	h.putState("agent.laptop-person", map[string]any{"role": "worker", "cli": "none", "machine": "laptop", "kind": "machine"})
+	h.setup()
+	if _, err := h.service.Subscribe(h.conn); err != nil {
+		t.Fatal(err)
+	}
+	const code = "ABCD-12345"
+	forwarded := make(chan approverRequest, 4)
+	approver, err := h.conn.Subscribe("csl.vi.approve.codex", func(msg *nats.Msg) {
+		var request approverRequest
+		_ = json.Unmarshal(msg.Data, &request)
+		forwarded <- request
+		_ = msg.Respond([]byte(`{"state":"approved","message":"device approved\nfor runner"}`))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.expect("owner", map[string]any{"op": "admin.role.put", "role": "codex-approve", "grants": []map[string]string{{"collection": "codex-login", "mode": "use"}}}, "")
+	h.expect("owner", map[string]any{"op": "admin.role.put", "role": "codex-code-only", "grants": []map[string]string{{"collection": "codex-login", "mode": "code"}}}, "")
+	h.expect("owner", map[string]any{"op": "admin.assign.add", "identity": "runner", "role": "codex-approve"}, "")
+	h.expect("owner", map[string]any{"op": "admin.assign.add", "identity": "coord", "role": "codex-code-only"}, "")
+
+	result := func(caller, id string) LoginResult {
+		t.Helper()
+		sub, err := h.conn.SubscribeSync("_INBOX.csl.vi." + caller + ".secrets." + id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = h.conn.Flush()
+		reply := h.expect(caller, map[string]any{"op": "login.codex", "code": code, "request_id": id}, "")
+		if reply["pending"] != true || reply["request_id"] != id {
+			t.Fatalf("pending reply: %v", reply)
+		}
+		msg, err := sub.NextMsg(5 * time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got LoginResult
+		if err := json.Unmarshal(msg.Data, &got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	got := result("runner", "req-0001")
+	if got.State != "approved" || got.RequestID != "req-0001" || strings.ContainsAny(got.Message, "\n") {
+		t.Fatalf("result: %+v", got)
+	}
+	if request := <-forwarded; request.Target != "runner" || request.Code != code || request.RequestID != "req-0001" {
+		t.Fatalf("forwarded: %+v", request)
+	}
+
+	// Refusals.
+	h.expect("runner", map[string]any{"op": "login.codex", "code": "abcd-12345", "request_id": "req-0002"}, ReasonBadRequest)
+	h.expect("runner", map[string]any{"op": "login.codex", "code": code, "request_id": "bad.id"}, ReasonBadRequest)
+	h.expect("other", map[string]any{"op": "login.codex", "code": code, "request_id": "req-0003"}, ReasonNotAssigned)
+	h.expect("coord", map[string]any{"op": "login.codex", "code": code, "request_id": "req-0004"}, ReasonWrongMode)
+	h.expect(delegatedCaller, map[string]any{"op": "login.codex", "code": code, "request_id": "req-0005"}, ReasonWrongMode)
+	h.expect("laptop-person", map[string]any{"op": "login.codex", "code": code, "request_id": "req-0006"}, ReasonWrongMode)
+
+	// No approver within the timeout: the result is failed.
+	_ = approver.Unsubscribe()
+	h.service.opts.ApproverTimeout = 300 * time.Millisecond
+	if got := result("runner", "req-0007"); got.State != "failed" {
+		t.Fatalf("timeout result: %+v", got)
+	}
+
+	// The device code never reaches audit or logs.
+	time.Sleep(100 * time.Millisecond)
+	keys, _ := h.store.ListKeysFiltered(h.ctx, "audit.>")
+	results := 0
+	for key := range keys.Keys() {
+		entry, _ := h.store.Get(h.ctx, key)
+		if bytes.Contains(entry.Value(), []byte(code)) {
+			t.Fatal("audit record holds the device code")
+		}
+		if bytes.Contains(entry.Value(), []byte("login.codex.result")) {
+			results++
+		}
+	}
+	if results != 2 {
+		t.Fatalf("want 2 login result audit records, got %d", results)
+	}
+	if bytes.Contains(h.logs.Bytes(), []byte(code)) {
+		t.Fatal("service log holds the device code")
+	}
+	h.assertAuditClean()
+}

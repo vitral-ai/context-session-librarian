@@ -61,6 +61,8 @@ type Request struct {
 	Until                 string            `json:"until,omitempty"`
 	Tags                  map[string]string `json:"tags,omitempty"`
 	PubIn                 string            `json:"pub_in,omitempty"`
+	Code                  string            `json:"code,omitempty"`
+	RequestID             string            `json:"request_id,omitempty"`
 	SealedIn              string            `json:"sealed_in,omitempty"`
 }
 
@@ -119,4 +121,20 @@ type ListReply struct {
 type OK struct {
 	V  int  `json:"v"`
 	OK bool `json:"ok"`
+}
+
+// PendingReply answers an op whose result arrives later on the caller's
+// _INBOX.csl.<tenant>.<caller>.secrets.<request_id>.
+type PendingReply struct {
+	V         int    `json:"v"`
+	RequestID string `json:"request_id"`
+	Pending   bool   `json:"pending"`
+}
+
+// LoginResult is the final result of login.codex.
+type LoginResult struct {
+	V         int    `json:"v"`
+	RequestID string `json:"request_id"`
+	State     string `json:"state"`
+	Message   string `json:"message,omitempty"`
 }
