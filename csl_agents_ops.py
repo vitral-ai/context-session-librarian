@@ -273,12 +273,21 @@ def open_command(args):
     need_authority(kind, 'open')
 
     async def operation(client, send):
-        return await inspect_one(send, name), await send({'action': 'status'})
+        from csl_nats import ControlRejected
+
+        facts = await inspect_one(send, name)
+        if facts.get('cli') and facts.get('session'):
+            return facts, None
+        try:  # registry fallback; the delegated route may not answer status
+            return facts, await send({'action': 'status'})
+        except ControlRejected:
+            return facts, None
 
     facts, status = runner(operation)
     row = next((agent for agent in (status or {}).get('agents', []) if agent.get('name') == name), {})
-    # The registry's cli is authoritative; the machine supplies only session and cwd, both validated.
-    command = build_open(row.get('cli'), facts.get('session') or row.get('session'), facts.get('cwd'))
+    # cli comes from the control reply (registry), never from machine-local facts; session and cwd are validated.
+    command = build_open(facts.get('cli') or row.get('cli'), facts.get('session') or row.get('session'),
+                         facts.get('cwd'))
     if not command:
         raise BridgeError(f'No registered thread or session for {name}')
     print(command)

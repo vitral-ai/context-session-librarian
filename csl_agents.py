@@ -450,6 +450,9 @@ def _execute(args):
                                                   or args.machine):
         from csl_agents_ops import status_command
         return status_command(args)
+    if args.hub_action == 'fork':
+        from csl_agents_fork import execute
+        return execute(args)
     if args.hub_action in ('onboard', 'offboard', 'rebind'):
         from csl_nats_enrollment import execute
         return execute(args)
@@ -585,6 +588,8 @@ def add_commands(subparsers, _):
     sub = parser.add_subparsers(dest='hub_action', required=True)
     from csl_nats_enrollment import add_commands as add_enrollment
     add_enrollment(sub)
+    from csl_agents_fork import add_command as add_fork
+    add_fork(sub)
     register = sub.add_parser('register')
     for key in ('name', 'session', 'machine'):
         register.add_argument('--' + key, required=True)
