@@ -22,15 +22,17 @@ Every request carries `v` (1) and `op`.
 | `list` | none | any assignment |
 | `get` | `secret`, `pub` | `use`, type `stored` |
 | `code` | `secret`, `pub` | `code` (or `use`), type `totp` / `received` / `person` |
-| `admin.role.put` | `role`, `grants: [{collection, mode}]`, `coordinator_assignable` | `admin` |
-| `admin.role.list` | none | `admin` |
-| `admin.role.delete` | `role` | `admin` |
-| `admin.assign.add` | `identity`, `role`, `until?` (RFC 3339) | `admin` |
-| `admin.assign.remove` | `identity`, `role` | `admin` |
-| `admin.assign.list` | `identity?` | `admin` |
-| `admin.put.key` | `secret` | `admin` (ingestion) |
-| `admin.put` / `admin.rotate` | `secret`, `tags`, `pub_in`, `sealed_in` | `admin` (ingestion) |
-| `admin.tag` | `secret`, `tags` | `admin` |
+| `admin.role.put` | `role`, `grants: [{collection, mode}]`, `coordinator_assignable` | owner |
+| `admin.role.delete` | `role` | owner |
+| `admin.role.list` | none | owner, delegate |
+| `admin.reindex` | none | owner, delegate |
+| `admin.assign.add` | `identity`, `role`, `until?` (RFC 3339) | see Admin scope |
+| `admin.assign.remove` | `identity`, `role` | see Admin scope |
+| `admin.assign.list` | `identity?` | see Admin scope |
+| `admin.put.key` | `secret` | as `admin.put` |
+| `admin.put` | `secret`, `tags`, `pub_in`, `sealed_in` | see Admin scope; refuses an existing name (use `admin.rotate`) |
+| `admin.rotate` | `secret`, `pub_in`, `sealed_in` | see Admin scope |
+| `admin.tag` | `secret`, `tags` (only the tags to change) | see Admin scope |
 
 ### Admin scope
 
@@ -39,18 +41,20 @@ Three kinds of caller, decided by comms-orchestrator for phase A (PR #255):
 - **Owner credential**: every admin op. Only the owner creates, changes or
   deletes roles and sets `coordinator_assignable`.
 - **Delegated credential** (comms-orchestrator's delegated route, not its
-  ordinary agent credential): `admin.assign.add`, `admin.assign.remove` and
-  `admin.assign.list` for existing roles, for any identity except
-  comms-orchestrator itself. It sends on `csl.<tenant>.delegated.<delegate>.secrets`
-  and gets replies on `_INBOX.csl.<tenant>.delegated.<delegate>.>`; the body
-  format is the same as on `ctl.secrets`.
+  ordinary agent credential): `admin.assign.add` and `admin.assign.remove` for
+  existing roles and any identity except comms-orchestrator itself, plus
+  `admin.assign.list`, `admin.role.list` and `admin.reindex`. No write bypass:
+  it cannot put, rotate or tag secrets, or change roles. It sends on
+  `csl.<tenant>.ctl.secrets.delegated.<delegate>` with replies on
+  `_INBOX.csl.<tenant>.delegated.<delegate>.*`; the body format is the same as
+  on `ctl.secrets`.
 - **Ordinary agent credentials**, comms-orchestrator's included: no admin power
   except what a role grants:
 
 | op | Allowed for an ordinary agent when |
 |---|---|
 | `admin.put.key`, `admin.put`, `admin.rotate` | it holds `admin` mode on every collection of the secret (from its tags, new and existing) |
-| `admin.tag` | it holds `admin` mode on every collection before and after the change |
+| `admin.tag` | it holds `admin` mode on every collection of the secret; changing `collections` is owner only |
 | `admin.role.*` | never |
 | `admin.assign.add`, `admin.assign.remove` | the role is `coordinator_assignable`, the identity lists the caller as a coordinator, and the identity is not the caller |
 | `admin.assign.list` | the caller is a coordinator of the one identity asked for, or asks for itself |
@@ -90,17 +94,23 @@ arrives later on the caller's inbox subject
 the same `pub`. (Phase D; the kit keeps the private key in memory only while it
 waits, bounded.)
 
-## Ingestion (`admin.put`)
+## Ingestion (`admin.put`, `admin.rotate`)
 
-The value must not cross NATS in plaintext either. Two steps:
+The value must not cross NATS in plaintext either. Two steps on one connection:
 
 1. `{"op": "admin.put.key", "secret": ...}` returns `{"pub_in": ..., "ttl_s": 60}`,
-   an ephemeral service key held in memory for that caller and secret only.
+   a fresh service key held in memory for that caller and secret only.
 2. `{"op": "admin.put", "secret", "tags", "pub_in", "sealed_in"}` where
    `sealed_in` is the sealed box, to `pub_in`, of
-   `{"secret": ..., "pub_in": ..., "value": ...}`. The service checks the
-   binding, uses the key once and drops it. `admin.rotate` is the same with a
-   new value and no `tags`.
+   `{"secret": ..., "pub_in": ..., "value": ...}`. The service refuses an
+   unsealed value, checks the binding, uses the key once and drops it.
+   `admin.rotate` is the same with no `tags`.
+
+## `admin.tag`
+
+`tags` holds only the tags to change; they are merged into the existing ones,
+and an empty string removes a tag. `type` cannot change (`bad_request`); only
+the owner changes `collections` (`wrong_mode`).
 
 ## Refusals
 
@@ -119,8 +129,8 @@ The value must not cross NATS in plaintext either. Two steps:
 | `bad_request` | Malformed body, bad `pub` |
 | `unavailable` | Vault or state read failed; retry later |
 
-`unknown_secret` and `not_assigned` may be merged by the service to avoid
-revealing names; the kit prints either the same way.
+Unknown secret names are answered with `not_assigned` to everyone but the
+owner, so names are not revealed; the owner gets `unknown_secret`.
 
 ## TOTP secrets
 

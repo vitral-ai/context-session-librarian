@@ -120,7 +120,7 @@ def unpack(plain, secret, pub):
 
 
 def seal_to(pub, payload):
-    """Seal an ingestion payload to the service's ephemeral key."""
+    """Seal an ingestion payload to the service's one-time ingestion key."""
     try:
         from nacl.public import PublicKey, SealedBox
     except ImportError:
@@ -209,6 +209,10 @@ class Session:
 DELEGATE = 'comms-orchestrator'
 
 
+def delegated_subject(tenant, delegate=DELEGATE):
+    return f'csl.{tenant}.ctl.secrets.delegated.{delegate}'
+
+
 async def delegate_requests(path, credentials, bodies):
     """Admin requests on the delegated credential's own secrets subject (not the agent's ctl.secrets)."""
     import json as _json
@@ -221,7 +225,7 @@ async def delegate_requests(path, credentials, bodies):
     settings = config(path, load_agents=False)
     settings['agents'][DELEGATE] = {'credentials': private_file(credentials)}
     tenant = settings['tenant']
-    subject = f'csl.{tenant}.delegated.{DELEGATE}.secrets'
+    subject = delegated_subject(tenant)
     prefix = f'_INBOX.csl.{tenant}.delegated.{DELEGATE}'
     for server in settings['servers']:
         try:
@@ -459,8 +463,10 @@ def tags_from(args, *, require=False):
 
 
 def ingest(session, op, secret, tags):
+    """Two steps on one connection: a one-time service key, then the value sealed to it."""
     text = read_value(secret)
-    holder = {}
+    holder = {'v': text}
+    del text
 
     def sealed(previous):
         pub_in = previous.get('pub_in') if isinstance(previous, dict) else None
@@ -472,8 +478,6 @@ def ingest(session, op, secret, tags):
             body['tags'] = tags
         return body
 
-    holder['v'] = text
-    del text
     try:
         result = session.requests([{'op': 'admin.put.key', 'secret': secret}, sealed])[-1]
     finally:
@@ -491,6 +495,8 @@ def cmd_rotate(args, session):
 
 
 def cmd_tag(args, session):
+    if args.type is not None:
+        raise KitError('A secret\'s type cannot change; put a new secret instead', 'bad_request')
     tags = tags_from(args)
     if not tags:
         raise KitError('Give at least one tag to change', 'input')
@@ -510,14 +516,22 @@ def admin(session, body):
 
 
 def cmd_role(args, session):
-    if not args.owner_creds:
+    if args.role_action != 'list' and not args.owner_creds:
         raise KitError('Role changes are owner only; use --owner-creds', 'wrong_mode')
+    if args.role_action == 'list' and not (args.owner_creds or getattr(args, 'delegate_creds', None)):
+        raise KitError('Listing roles needs --owner-creds or --delegate-creds', 'wrong_mode')
     if args.role_action == 'put':
         return admin(session, {'op': 'admin.role.put', 'role': secret_name(args.role), 'grants': args.grant,
                                'coordinator_assignable': args.coordinator_assignable})
     if args.role_action == 'delete':
         return admin(session, {'op': 'admin.role.delete', 'role': secret_name(args.role)})
     return admin(session, {'op': 'admin.role.list'})
+
+
+def cmd_reindex(args, session):
+    if not (args.owner_creds or args.delegate_creds):
+        raise KitError('reindex needs --owner-creds or --delegate-creds', 'wrong_mode')
+    return admin(session, {'op': 'admin.reindex'})
 
 
 def cmd_assign(args, session):
@@ -571,7 +585,7 @@ def add_commands(sub):
             authority.add_argument('--owner-creds', type=Path, help='Act with the owner credential.')
         if delegate:
             authority.add_argument('--delegate-creds', type=Path,
-                                   help="Act with comms-orchestrator's delegated credential (assignments only).")
+                                   help="Act with comms-orchestrator's delegated credential.")
         parser.set_defaults(func=execute, handler=handler)
         return parser
 
@@ -609,7 +623,9 @@ def add_commands(sub):
     parser.add_argument('secret')
     tag_options(parser)
 
-    parser = command('role', cmd_role, 'Admin: manage roles.', owner=True)
+    parser = command('reindex', cmd_reindex, 'Admin: rebuild the collection index now.', owner=True, delegate=True)
+    parser = command('role', cmd_role, 'Admin: manage roles (put/delete owner only; list also delegate).',
+                     owner=True, delegate=True)
     role_actions = parser.add_subparsers(dest='role_action', required=True)
     put = role_actions.add_parser('put')
     put.add_argument('role')

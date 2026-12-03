@@ -312,6 +312,9 @@ class RefusalAndHygieneTests(unittest.TestCase):
             status, err = run(args, session, stdout=out)
         self.assertEqual(status, 0, err)
         self.assertEqual(sealed, {'secret': 'dev-google-x-password', 'pub_in': 'cHVi', 'value': CANARY})
+        self.assertEqual(session.sent[0], {'op': 'admin.put.key', 'secret': 'dev-google-x-password'})
+        self.assertEqual((session.sent[1]['op'], session.sent[1]['pub_in'], session.sent[1]['sealed_in']),
+                         ('admin.put', 'cHVi', 'SEALED'))
         wire = json.dumps(session.sent)
         self.assertNotIn(CANARY, wire)
         self.assertEqual(session.sent[1]['tags']['collections'], 'c1,c2')
@@ -337,6 +340,9 @@ class RefusalAndHygieneTests(unittest.TestCase):
         session = FakeSession([{}])
         status, err = run(parse('role', 'list'), session)
         self.assertEqual((status, session.sent), (1, []))
+        self.assertIn('--owner-creds or --delegate-creds', err)
+        status, err = run(parse('role', 'put', 'r1', '--grant', 'c1:use'), session)
+        self.assertEqual((status, session.sent), (1, []))
         self.assertIn('owner only', err)
         out = io.StringIO()
         status, _ = run(parse('role', '--owner-creds', '/o', '--nats-config', '/c', 'list'), session, stdout=out)
@@ -346,7 +352,7 @@ class RefusalAndHygieneTests(unittest.TestCase):
         args = parse('assign', 'cx-uxv-runner', 'uxv-runner-dev', '--delegate-creds', '/d', '--nats-config', '/c')
         self.assertEqual(str(args.delegate_creds), '/d')
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
-            parse('role', '--delegate-creds', '/d', 'list')
+            parse('put', 'n1', '--delegate-creds', '/d')
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             parse('assign', 'a1', 'r1', '--delegate-creds', '/d', '--owner-creds', '/o')
 
@@ -364,6 +370,34 @@ class RefusalAndHygieneTests(unittest.TestCase):
         self.assertEqual(box['status'], 0)
         self.assertEqual(calls, [('/c', '/d', [{'op': 'admin.assign.add', 'identity': 'cx-uxv-runner',
                                                  'role': 'uxv-runner-dev'}])])
+
+    def test_delegated_subject_exact(self):
+        self.assertEqual(kit.delegated_subject('vi'), 'csl.vi.ctl.secrets.delegated.comms-orchestrator')
+
+    def test_role_list_and_reindex_allow_delegate(self):
+        calls = []
+
+        async def fake(path, credentials, bodies):
+            calls.append(bodies)
+            return [{}]
+
+        out = io.StringIO()
+        with mock.patch.object(kit, 'delegate_requests', fake), contextlib.redirect_stdout(out):
+            for argv in (('role', '--delegate-creds', '/d', '--nats-config', '/c', 'list'),
+                         ('reindex', '--delegate-creds', '/d', '--nats-config', '/c')):
+                with self_exit() as box:
+                    kit.execute(parse(*argv))
+                self.assertEqual(box['status'], 0)
+        self.assertEqual(calls, [[{'op': 'admin.role.list'}], [{'op': 'admin.reindex'}]])
+        status, err = run(parse('role', '--delegate-creds', '/d', '--nats-config', '/c', 'delete', 'r1'), FakeSession())
+        self.assertIn('owner only', err)
+
+    def test_tag_refuses_type_change_and_sends_only_changes(self):
+        status, err = run(parse('tag', 'n1', '--type', 'totp'), FakeSession())
+        self.assertIn('type cannot change', err)
+        session = FakeSession([{}])
+        run(parse('tag', 'n1', '--usage', ''), session, stdout=io.StringIO())
+        self.assertEqual(session.sent, [{'op': 'admin.tag', 'secret': 'n1', 'tags': {'usage': ''}}])
 
     def test_bad_secret_name(self):
         status, err = run(parse('use', '../x', '--env', 'X', '--', 'true'), FakeSession())
