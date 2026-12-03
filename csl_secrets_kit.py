@@ -17,6 +17,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 import tempfile
 
 PROTOCOL = 1
@@ -210,22 +211,54 @@ class Session:
     def __init__(self, args):
         self.args = args
 
-    def requests(self, bodies):
+    def requests(self, bodies, timeout=12):
         """Send bodies in order on one connection; bodies may be callables of the previous result."""
-        from csl_bridge_store import BridgeError
-        from csl_nats import ControlRejected, run_cli
-
-        owner = getattr(self.args, 'owner_creds', None)
-        delegate = getattr(self.args, 'delegate_creds', None)
-
         async def operation(client):
             results = []
             for body in bodies:
                 if callable(body):
                     body = body(results[-1] if results else None)
-                results.append(await client.request(OPERATION, {'v': PROTOCOL, **body}))
+                results.append(await client.request(OPERATION, {'v': PROTOCOL, **body}, timeout=timeout))
             return results
 
+        return self.run(operation, bodies)
+
+    def pending_request(self, body, request_id, timeout):
+        """One request whose reply may be {pending}; the final reply then arrives on <inbox>.secrets.<request_id>."""
+        import json as _json
+
+        async def operation(client):
+            from csl_bridge_store import BridgeError
+            from csl_nats import ControlRejected
+
+            # Subscribe before sending: the result must not arrive before anyone listens.
+            subscription = await client.connection.subscribe(f'{client.inbox}.secrets.{request_id}')
+            try:
+                reply = await client.request(OPERATION, {'v': PROTOCOL, **body})
+                if not (isinstance(reply, dict) and reply.get('pending') is True):
+                    return [reply]
+                try:
+                    message = await subscription.next_msg(timeout=timeout)
+                except Exception as error:
+                    raise BridgeError(f'No final reply in time ({type(error).__name__})') from None
+                result = _json.loads(message.data)
+                if not isinstance(result, dict):
+                    raise BridgeError('Invalid final reply from the secrets service')
+                if 'error' in result:
+                    raise ControlRejected(result['error'], str(result.get('message') or result['error']))
+                return [result]
+            finally:
+                await subscription.unsubscribe()
+
+        return self.run(operation, [body])[0]
+
+    def run(self, operation, bodies):
+        """Run operation(client) on the chosen route; map refusals and transport errors to safe KitErrors."""
+        from csl_bridge_store import BridgeError
+        from csl_nats import ControlRejected, run_cli
+
+        owner = getattr(self.args, 'owner_creds', None)
+        delegate = getattr(self.args, 'delegate_creds', None)
         try:
             if delegate:
                 if self.args.nats_config is None:
@@ -252,8 +285,8 @@ class Session:
             # Transport errors carry no values: requests never contain plaintext.
             raise KitError(f'Secrets request failed ({type(error).__name__}: {error})', 'transport') from None
 
-    def request(self, body):
-        return self.requests([body])[0]
+    def request(self, body, timeout=12):
+        return self.requests([body], timeout=timeout)[0]
 
 
 DELEGATE = 'comms-orchestrator'
@@ -489,8 +522,81 @@ def login_secret(session, target, purpose=None):
     return names[0]
 
 
+DEVICE_CODE = re.compile(r'\b([A-Z0-9]{4}-[A-Z0-9]{5})\b')
+ANSI = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07')
+CODEX_LOGIN = ['codex', 'login', '--device-auth']
+CODE_WAIT, APPROVAL_WAIT, FINISH_WAIT = 60, 300, 120
+
+
+def login_codex(args, session):
+    """U4 Codex: run the device sign-in, have the approver approve its code, let codex finish.
+
+    The device code is not a secret (codes may print); no plan credential reaches this machine.
+    """
+    import queue
+    import subprocess
+    import threading
+    import uuid
+
+    if args.secret or args.purpose:
+        raise KitError('login codex takes no --secret or --purpose: the approver holds the plan sign-in')
+    command = args.command or []
+    if command and command[0] == '--':
+        command = command[1:]
+    command = command or CODEX_LOGIN
+    child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                             text=True, errors='replace')
+    lines = queue.Queue()
+
+    def drain():
+        for line in child.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            lines.put(line)
+        lines.put(None)
+    threading.Thread(target=drain, daemon=True).start()
+    try:
+        code, deadline = None, time.monotonic() + CODE_WAIT
+        while code is None:
+            try:
+                line = lines.get(timeout=max(0.1, deadline - time.monotonic()))
+            except queue.Empty:
+                line = ''
+            if line is None:
+                raise KitError(f'codex exited before showing a device code (exit {child.wait()})')
+            match = DEVICE_CODE.search(ANSI.sub('', line))
+            if match:
+                code = match.group(1)
+            elif time.monotonic() > deadline:
+                raise KitError('codex showed no device code in time')
+        request_id = str(uuid.uuid4())
+        print(f'csl secrets: asking the approver to approve {code} (request {request_id})', file=sys.stderr)
+        reply = session.pending_request({'op': 'login.codex', 'code': code, 'request_id': request_id},
+                                        request_id, APPROVAL_WAIT)
+        state = reply.get('state') if isinstance(reply, dict) else None
+        message = service_message(reply.get('message') if isinstance(reply, dict) else '', state or '')
+        if state != 'approved':
+            detail = f': {message}' if message else ''
+            if state == 'person_needed':
+                raise KitError(f'OpenAI wants a person check; the request went to the person channel{detail}', 'person')
+            raise KitError(f"Approval {state or 'failed'}{detail}")
+        try:
+            return child.wait(timeout=FINISH_WAIT)
+        except subprocess.TimeoutExpired:
+            raise KitError('Approved, but codex did not finish signing in') from None
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+
+
 def cmd_login(args, session):
     """Run a CLI with its token in the child's environment only (U4 Claude, U5 GitHub)."""
+    if args.target == 'codex':
+        return login_codex(args, session)
     _, env_var, default = LOGINS[args.target]
     command = args.command or []
     if command and command[0] == '--':
@@ -674,7 +780,7 @@ def execute(args):
         status = args.handler(args, Session(args))
     except KitError as error:
         print(f'csl secrets: {error}', file=sys.stderr)
-        status = 2 if error.code == 'terminal' else 1
+        status = {'terminal': 2, 'person': 3}.get(error.code, 1)
     except KeyboardInterrupt:
         print('csl secrets: interrupted', file=sys.stderr)
         status = 130
@@ -776,7 +882,7 @@ def add_commands(sub):
     parser.add_argument('--identity')
     parser = command('login', cmd_login, 'Run claude or gh with its token from the vault in its environment only. '
                      'Use fixed commands: anything that prints its environment would expose the token.')
-    parser.add_argument('target', choices=sorted(LOGINS))
+    parser.add_argument('target', choices=sorted([*LOGINS, 'codex']))
     parser.add_argument('--secret', help='The token secret; default: the one granted for this target.')
     parser.add_argument('--purpose', help='Pick the granted token whose name contains this (e.g. review).')
     parser.set_defaults(command=[])

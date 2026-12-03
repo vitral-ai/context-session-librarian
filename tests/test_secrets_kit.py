@@ -47,11 +47,14 @@ class FakeSession:
         self.sent = []
         self.error = error
 
-    def request(self, body):
+    def request(self, body, timeout=12):
         self.sent.append(body)
         if self.error:
             raise self.error
         return self.replies.pop(0)
+
+    def pending_request(self, body, request_id, timeout):
+        return self.request(body)
 
     def requests(self, bodies):
         results = []
@@ -567,7 +570,7 @@ class RuntimeIdentityTests(unittest.TestCase):
                 client.connection = None
                 return client
 
-            async def request(self, operation, body):
+            async def request(self, operation, body, **kw):
                 sent.append((operation, body))
                 return {'v': 1, 'secrets': []}
 
@@ -642,3 +645,121 @@ class LoginTests(unittest.TestCase):
         self.assertIn('not a stored token', err)
         self.assertEqual(calls, [])
         self.assertEqual(sent[0]['op'], 'get')
+
+
+class LoginCodexTests(unittest.TestCase):
+    """`login codex`: capture the device code, one approval request, codex finishes on its own."""
+
+    def script(self, body):
+        handle = tempfile.NamedTemporaryFile('w', suffix='.py', delete=False)
+        handle.write(body)
+        handle.close()
+        self.addCleanup(os.unlink, handle.name)
+        return [sys.executable, handle.name]
+
+    def run_codex(self, child_body, reply, *extra):
+        session = FakeSession([reply])
+        out = io.StringIO()
+        command = self.script(child_body)
+        with mock.patch.object(kit, 'CODE_WAIT', 5), mock.patch.object(kit, 'FINISH_WAIT', 5), \
+                mock.patch.object(sys, 'stdout', out):
+            status, err = run(parse('login', 'codex', *extra, '--', *command), session)
+        return status, err, out.getvalue(), session.sent
+
+    WAITS = ("import sys, time\n"
+             "print('1. Open https://auth.openai.com/codex/device'); "
+             "print('2. Enter this one-time code \\x1b[94mAB12-CD345\\x1b[0m', flush=True)\n"
+             "time.sleep(1); sys.exit(0)\n")
+
+    def test_approved_code_and_codex_finishes(self):
+        status, err, out, sent = self.run_codex(self.WAITS, {'v': 1, 'request_id': 'r', 'state': 'approved'})
+        self.assertEqual(status, 0, err)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]['op'], 'login.codex')
+        self.assertEqual(sent[0]['code'], 'AB12-CD345')
+        self.assertRegex(sent[0]['request_id'], r'^[0-9a-f-]{36}$')
+        self.assertIn('one-time code', out)
+
+    def test_person_needed_exits_3_and_stops_codex(self):
+        status, err, _, _ = self.run_codex("import time\nprint('code AB12-CD345', flush=True)\ntime.sleep(60)\n",
+                                          {'v': 1, 'request_id': 'r', 'state': 'person_needed', 'message': 'phone check'})
+        self.assertEqual(status, 3)
+        self.assertIn('person channel: phone check', err)
+
+    def test_failed_and_refusal(self):
+        status, err, _, _ = self.run_codex(self.WAITS, {'v': 1, 'request_id': 'r', 'state': 'failed', 'message': 'timeout'})
+        self.assertEqual(status, 1)
+        self.assertIn('Approval failed: timeout', err)
+
+    def test_no_code_or_early_exit(self):
+        status, err, _, sent = self.run_codex("print('no code here')\n", {})
+        self.assertEqual((status, sent), (1, []))
+        self.assertIn('exited before showing a device code', err)
+
+    def test_secret_options_refused(self):
+        status, err, _, sent = self.run_codex(self.WAITS, {}, '--secret', 'x')
+        self.assertEqual((status, sent), (1, []))
+        self.assertIn('takes no --secret', err)
+
+
+class PendingRequestTests(unittest.TestCase):
+    """Session.pending_request: subscribe first, then a pending reply is followed by one final message."""
+
+    def run_pending(self, first, final=None):
+        events = []
+
+        class Subscription:
+            async def next_msg(self, timeout):
+                events.append(('wait', timeout))
+                if final is None:
+                    raise TimeoutError
+                return types.SimpleNamespace(data=json.dumps(final).encode())
+
+            async def unsubscribe(self):
+                events.append(('unsubscribe',))
+
+        class Connection:
+            async def subscribe(self, subject):
+                events.append(('subscribe', subject))
+                return Subscription()
+
+        client = types.SimpleNamespace(connection=Connection(), inbox='_INBOX.csl.vi.aa')
+
+        async def request(operation, body, **_):
+            events.append(('request', body['op']))
+            return first
+        client.request = request
+        session = kit.Session(types.SimpleNamespace())
+
+        def route(operation, bodies):
+            import asyncio
+            try:
+                return asyncio.run(operation(client))
+            except Exception as error:
+                from csl_nats import ControlRejected
+                if isinstance(error, ControlRejected):
+                    raise kit.KitError(kit.refusal_text(error.code, str(error)), error.code) from None
+                raise kit.KitError(str(error), 'transport') from None
+        with mock.patch.object(session, 'run', route):
+            result = session.pending_request({'op': 'login.codex'}, 'rid', 300)
+        return result, events
+
+    def test_pending_then_final(self):
+        result, events = self.run_pending({'v': 1, 'request_id': 'rid', 'pending': True},
+                                          {'v': 1, 'request_id': 'rid', 'state': 'approved'})
+        self.assertEqual(result['state'], 'approved')
+        self.assertEqual(events[0], ('subscribe', '_INBOX.csl.vi.aa.secrets.rid'))
+        self.assertEqual(events[1], ('request', 'login.codex'))
+        self.assertEqual(events[2], ('wait', 300))
+        self.assertEqual(events[-1], ('unsubscribe',))
+
+    def test_direct_final_reply_needs_no_wait(self):
+        result, events = self.run_pending({'v': 1, 'request_id': 'rid', 'state': 'failed'})
+        self.assertEqual(result['state'], 'failed')
+        self.assertNotIn('wait', [event[0] for event in events])
+
+    def test_final_refusal_and_timeout(self):
+        with self.assertRaisesRegex(kit.KitError, 'not_assigned'):
+            self.run_pending({'pending': True}, {'error': 'not_assigned', 'message': 'no grant'})
+        with self.assertRaisesRegex(kit.KitError, 'No final reply in time'):
+            self.run_pending({'pending': True})
