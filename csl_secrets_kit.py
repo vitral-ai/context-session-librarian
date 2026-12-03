@@ -774,7 +774,8 @@ def add_commands(sub):
     parser.add_argument('role')
     parser = command('assignments', cmd_assignments, 'Admin: list assignments.', owner=True, delegate=True)
     parser.add_argument('--identity')
-    parser = command('login', cmd_login, 'Run claude or gh with its token from the vault in its environment only.')
+    parser = command('login', cmd_login, 'Run claude or gh with its token from the vault in its environment only. '
+                     'Use fixed commands: anything that prints its environment would expose the token.')
     parser.add_argument('target', choices=sorted(LOGINS))
     parser.add_argument('--secret', help='The token secret; default: the one granted for this target.')
     parser.add_argument('--purpose', help='Pick the granted token whose name contains this (e.g. review).')
