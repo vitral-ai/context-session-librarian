@@ -546,6 +546,9 @@ class Machine:
         if not enabled and endpoint and endpoint.get('cli') == 'claude':
             self.step = 'mailbox_removal'
             self.remove_mailbox(name, Path(endpoint['mailbox_home']).expanduser())
+        if not enabled and endpoint:
+            self.step = 'credential_removal'
+            self.remove_credentials(name, Path(endpoint['credentials']).expanduser())
         with self.connector.store.transaction() as db:
             db.execute('DELETE FROM nats_provisioning WHERE name=?', (name,))
 
@@ -557,6 +560,12 @@ class Machine:
             return
         if mailbox.is_dir():
             shutil.rmtree(mailbox)
+
+    def remove_credentials(self, name, credentials):
+        """Delete the agent's revoked CSL-written credential; any other path is left alone."""
+        if credentials.absolute() != self.credentials_dir / (name + '.creds') or credentials.is_symlink():
+            return
+        credentials.unlink(missing_ok=True)
 
     def resume_pending(self):
         failed = set()
