@@ -318,6 +318,8 @@ func TestServiceAdminLimits(t *testing.T) {
 	// Coordinator: assignable role to its own team only.
 	h.expect("coord", map[string]any{"op": "admin.assign.add", "identity": "runner", "role": "runner-dev"}, ReasonWrongMode)
 	h.expect("coord", map[string]any{"op": "admin.assign.add", "identity": "other", "role": "codes-only"}, ReasonWrongMode)
+	h.putState("agent.coord", map[string]any{"role": "worker", "cli": "codex", "machine": "fixture", "coordinators": []string{"coord"}})
+	h.expect("coord", map[string]any{"op": "admin.assign.add", "identity": "coord", "role": "codes-only"}, ReasonWrongMode)
 	h.expect("coord", map[string]any{"op": "admin.assign.add", "identity": "runner", "role": "codes-only"}, "")
 	h.expect("coord", map[string]any{"op": "admin.assign.list", "identity": "runner"}, "")
 	h.expect("coord", map[string]any{"op": "admin.assign.list", "identity": "other"}, ReasonWrongMode)

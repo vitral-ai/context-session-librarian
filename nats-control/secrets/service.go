@@ -479,6 +479,9 @@ func (s *Service) adminAssign(ctx context.Context, caller string, _ control.Agen
 		return refuse(ReasonBadRequest, "invalid role name")
 	}
 	if !admin {
+		if request.Identity == caller {
+			return refuse(ReasonWrongMode, "a caller never assigns roles to itself")
+		}
 		role, _, err := s.grants.role(ctx, request.Role)
 		if errors.Is(err, jetstream.ErrKeyNotFound) || (err == nil && !role.CoordinatorAssignable) {
 			return refuse(ReasonWrongMode, "role is not coordinator-assignable")
