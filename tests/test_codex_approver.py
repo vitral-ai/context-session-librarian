@@ -78,6 +78,9 @@ TOTP = ('https://auth.openai.com/mfa', 'Enter the code from your authenticator a
 CONSENT = ('https://auth.openai.com/codex/device/consent', 'Allow Codex CLI to access your account?', set())
 CF_WAIT = ('https://auth.openai.com/codex/device', 'Performing security verification\nVerifying you are human. '
            'This may take a few seconds.', set())
+CF_PAGE = ('https://auth.openai.com/codex/device', 'This website uses a security service to protect against malicious '
+           'bots. This page is displayed while the website verifies you are not a bot.\nPerformance and Security by '
+           'Cloudflare', set())
 DONE = ('https://auth.openai.com/codex/device/done', "You're all set. Return to your terminal.", set())
 
 
@@ -154,11 +157,24 @@ class ApproverTests(unittest.TestCase):
         self.assertIn('captcha', result['message'])
         self.assertFalse(any(e[0] == 'pause' for e in log))
 
+    def test_page_not_yet_rendered_is_read_again(self):
+        blank = ('https://auth.openai.com/codex/device', '', set())
+        result, log, _, _ = run([blank, CF_PAGE, DEVICE, CONSENT, DONE])
+        self.assertEqual(result['state'], 'approved')
+        self.assertEqual([e for e in log if e[0] == 'pause'], [('pause', 3), ('pause', 5)])
+
+    def test_cloudflare_text_without_spinner_is_waited_on(self):
+        result, log, _, _ = run([CF_PAGE] * 10)
+        self.assertEqual(result['state'], 'person_needed')
+        self.assertIn('security_wait', result['message'])
+        self.assertEqual([e[0] for e in log if e[0] in ('fill', 'click')], [])
+
     def test_unknown_page_fails_with_evidence(self):
         result, log, _, records = run([('https://auth.openai.com/new', 'Something new', set())])
         self.assertEqual(result, {'state': 'failed', 'message': 'stopped at unknown_page'})
         self.assertEqual(records[0]['page'], 'unknown_page')
         self.assertTrue(any(entry[0] == 'screenshot' for entry in log))
+        self.assertEqual(len([e for e in log if e[0] == 'pause']), approver.REREADS)
 
     def test_repeated_page_stops(self):
         result, _, _, _ = run([PASSWORD, PASSWORD, PASSWORD, PASSWORD])

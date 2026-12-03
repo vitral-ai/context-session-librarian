@@ -1,7 +1,7 @@
 {
   "provider": "openai",
   "procedure": "codex-device-approval",
-  "version": 2,
+  "version": 3,
   "start_url": "https://auth.openai.com/codex/device",
   "allowed_hosts": [
     "auth.openai.com"
@@ -11,7 +11,8 @@
     "Pages are matched in order; the first match decides. Challenge pages are never solved: they end the run as person_needed.",
     "Secret steps map to the approver's codex-plan secrets by their step tag: email comes from the password secret's account tag.",
     "Nothing is filled or clicked unless the page is https on an exact allowed_hosts entry; other hosts stop the run.",
-    "security_wait pages (a bot check that clears by itself in a normal browser) are only waited on, a bounded number of times: no click, no input, no stealth. If one persists, or turns into a challenge, the run ends as person_needed."
+    "security_wait pages (a bot check that clears by itself in a normal browser) are only waited on, a bounded number of times: no click, no input, no stealth. If one persists, or turns into a challenge, the run ends as person_needed.",
+    "A page that matches no rule is read again a few times (it may not have rendered yet) before the run fails as unknown_page. The page title is read with the body text."
   ],
   "pages": [
     {
@@ -40,7 +41,8 @@
         "performing security verification",
         "checking your browser",
         "verifying you are human",
-        "just a moment"
+        "just a moment",
+        "verifies you are not a bot"
       ]
     },
     {
