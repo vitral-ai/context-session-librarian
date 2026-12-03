@@ -53,8 +53,11 @@ class FakeBrowser:
 
 
 class FakeSecrets:
-    def __init__(self):
-        self.asked = []
+    def __init__(self, steps=('password', 'totp')):
+        self.asked, self.steps = [], steps
+
+    def has(self, step):
+        return step in self.steps
 
     def account(self):
         return 'plan@example.test'
@@ -75,8 +78,8 @@ DONE = ('https://auth.openai.com/codex/device/done', "You're all set. Return to 
 DEFAULT = {'target': 'cx-one', 'code': CODE, 'request_id': 'r-1'}
 
 
-def run(pages, request=DEFAULT, evidence='/ev'):
-    browser, secrets, records = FakeBrowser(pages), FakeSecrets(), []
+def run(pages, request=DEFAULT, evidence='/ev', steps=('password', 'totp')):
+    browser, secrets, records = FakeBrowser(pages), FakeSecrets(steps), []
     subject = approver.Approver(browser, secrets, PROCEDURE, log=records.append, evidence=evidence)
     result = asyncio.run(subject.handle(request))
     return result, browser.log, secrets.asked, records
@@ -111,6 +114,18 @@ class ApproverTests(unittest.TestCase):
             self.assertEqual([e[0] for e in log if e[0] == 'fill'], ['fill'])  # only the email before it
             self.assertIn(('screenshot', f'/ev/r-1-{kind}.png'), log)
             self.assertEqual(asked, [])
+
+    def test_password_only_account(self):
+        result, _, asked, _ = run([EMAIL, PASSWORD, DEVICE, CONSENT, DONE], steps=('password',))
+        self.assertEqual(result['state'], 'approved')
+        self.assertEqual(asked, ['password'])
+
+    def test_totp_page_without_totp_secret_is_person_needed(self):
+        result, log, asked, _ = run([EMAIL, PASSWORD, TOTP, DONE], steps=('password',))
+        self.assertEqual(result['state'], 'person_needed')
+        self.assertIn('login_totp_no_secret', result['message'])
+        self.assertEqual(asked, ['password'])
+        self.assertFalse(any(entry[0] == 'screenshot' for entry in log))
 
     def test_unknown_page_fails_with_evidence(self):
         result, log, _, records = run([('https://auth.openai.com/new', 'Something new', set())])
