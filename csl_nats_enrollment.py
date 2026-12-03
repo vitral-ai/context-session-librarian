@@ -215,7 +215,7 @@ ISSUE_POLL_SECONDS = 2
 ISSUE_POLL_LIMIT = 120
 
 
-def issue_onboard(args, request):
+def issue_onboard(args, request, *, ack_wait=ISSUE_POLL_LIMIT):
     """Laptop onboarding with no agent in the path: issue, install locally, wait for the test ACK.
 
     The credential exists only in the delegated reply and in memory until install_issued writes it 0600;
@@ -303,7 +303,7 @@ def issue_onboard(args, request):
         return await client.request('delegated', {'action': 'issue-check', 'name': request['name'], 'id': test_id},
                                     timeout=OWNER_TIMEOUT)
 
-    deadline = time.monotonic() + ISSUE_POLL_LIMIT
+    deadline = time.monotonic() + ack_wait
     while True:
         state = run_cli(delegate_session(args.nats_config, args.delegate_creds, check))
         state = state.get('state') if isinstance(state, dict) else None
@@ -317,7 +317,7 @@ def issue_onboard(args, request):
                     'detail': 'abandoned; ' + undo(not left)}
         if time.monotonic() >= deadline:
             return {'state': 'failed', 'step': 'test_ack', 'name': request['name'], 'test_id': test_id,
-                    'detail': f"still pending after {ISSUE_POLL_LIMIT}s; recheck later or do the {cleanup}"}
+                    'detail': f"still pending after {ack_wait}s; recheck later or do the {cleanup}"}
         time.sleep(ISSUE_POLL_SECONDS)
 
 

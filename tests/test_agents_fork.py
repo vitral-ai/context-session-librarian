@@ -97,8 +97,9 @@ class ForkTests(unittest.TestCase):
             calls.append((str(metadata), str(config), source, new))
             return {'state': 'ready', 'step': 'forked', 'session': NEW}
 
-        def issue(args, request):
+        def issue(args, request, ack_wait):
             calls.append(request)
+            calls.append(ack_wait)
             return {'state': 'onboarded', 'name': request['name'], 'test_id': 't1'}
 
         status, lines, _ = self.run_fork(self.laptop_replies(), route='--delegate-creds',
@@ -108,6 +109,7 @@ class ForkTests(unittest.TestCase):
         self.assertEqual(calls[0][2:], ('src1', 'new1'))
         self.assertEqual(calls[1], {'action': 'onboard', 'name': 'new1', 'cli': 'claude', 'machine': 'laptop',
                                     'thread': NEW, 'coordinator': 'lead', 'pairs': [], 'forked_from': 'src1'})
+        self.assertEqual(calls[2], 600, 'the owner opens a laptop fork by hand: a longer test wait')
         self.assertEqual(json.loads(lines[0]), {'state': 'forked', 'id': NEW, 'cli': 'claude'})
         self.assertEqual(lines[1], f'open: claude --resume {NEW}')
 

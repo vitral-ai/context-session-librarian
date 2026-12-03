@@ -784,8 +784,9 @@ class MachineTests(unittest.TestCase):
             self.assertEqual(self.apply('onboard', 'claude', name='lead', thread=session)['state'], 'ready')
         self.assertEqual(self.apply('onboard', 'codex')['state'], 'ready')
         self.store.close()
-        with patch('csl_nats_machine.Machine.start_claude'):
+        with patch('csl_nats_machine.Machine.start_claude') as start:
             forked = fork_local(self.metadata, self.config, 'lead', 'lead-fork')
+        start.assert_not_called()  # nothing is started on a laptop; the owner opens the fork
         self.assertEqual((forked['state'], forked['step']), ('ready', 'forked'))
         self.assertTrue((project / (forked['session'] + '.jsonl')).is_file())
         # A separate process installs the issued credential; the fork is not live yet.

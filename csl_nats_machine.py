@@ -703,7 +703,7 @@ class Machine:
         except APPLY_ERRORS:
             return {'state': 'failed', 'step': self.step}
 
-    def fork(self, name, new_name):
+    def fork(self, name, new_name, *, start=True):
         """Fork the source agent's native session on this machine; returns the new session id.
 
         Codex forks on the shared app server with full access, as agent forks
@@ -746,14 +746,15 @@ class Machine:
         with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:
             stream.write(''.join(lines))
         cwd = next((record['cwd'] for record in reversed(records) if record.get('cwd')), str(Path.home()))
-        try:
-            # The fork must be live to take its delivery test; open it like the
-            # source, in its own tmux server named after the new agent.
-            self.step = 'fork_start'
-            self.start_claude(new_name, profile, forked, cwd)
-        except (BridgeError, OSError, subprocess.SubprocessError):
-            target.unlink(missing_ok=True)
-            raise
+        if start:
+            try:
+                # The fork must be live to take its delivery test; open it like the
+                # source, in its own tmux server named after the new agent.
+                self.step = 'fork_start'
+                self.start_claude(new_name, profile, forked, cwd)
+            except (BridgeError, OSError, subprocess.SubprocessError):
+                target.unlink(missing_ok=True)
+                raise
         with self.connector.store.transaction() as db:
             db.execute('INSERT INTO nats_forked_profiles (session, profile) VALUES (?, ?)', (forked, str(profile)))
         return forked
@@ -1112,7 +1113,8 @@ def fork_local(metadata_path, config_path, source, new_name):
     """Fork a local agent's Claude session on a machine without provisioning.
 
     Returns {state, step, session}; the new session is ready for the
-    delegated issue path and install_issued, before anyone opens it."""
+    delegated issue path and install_issued, before anyone opens it. Nothing
+    is started here: the owner opens the fork (no agent TUI or tmux on a laptop)."""
     from types import SimpleNamespace
 
     config_path = Path(config_path).expanduser().absolute()
@@ -1132,7 +1134,7 @@ def fork_local(metadata_path, config_path, source, new_name):
             return {'state': 'failed', 'step': 'unsupported_cli', 'session': None}
         machine.step = 'validate'
         try:
-            session = machine.fork(source, new_name)
+            session = machine.fork(source, new_name, start=False)
         except APPLY_ERRORS:
             return {'state': 'failed', 'step': machine.step, 'session': None}
         return {'state': 'ready', 'step': 'forked', 'session': session}

@@ -10,6 +10,7 @@ open command; nothing is started on the laptop.
 """
 import os
 from pathlib import Path
+import sys
 
 from csl_bridge_store import BridgeError, encode
 
@@ -64,6 +65,10 @@ def agent_facts(send, name):
     return row
 
 
+# A person opens a laptop fork by hand, so its delivery test may take minutes.
+LOCAL_FORK_ACK_WAIT = 600
+
+
 def open_line(cli, session):
     from csl_agents_ops import build_open
 
@@ -100,9 +105,16 @@ def local_fork(args, send, source, new, request):
         step = forked.get('step', 'native_fork') if isinstance(forked, dict) else 'native_fork'
         return {'state': 'failed', 'step': step}
     args.metadata, args.role, args.delivery = metadata, None, None
+    # Nothing is started on this machine: the owner opens the fork now, and its
+    # delivery test is ACKed once the session is live.
+    line = open_line('claude', forked['session'])
+    if line:
+        print(f'{line}\nOpen the fork now; waiting up to {LOCAL_FORK_ACK_WAIT}s for its delivery test.',
+              file=sys.stderr, flush=True)
     result = issue_onboard(args, {'action': 'onboard', 'name': new, 'cli': 'claude', 'machine': row['machine'],
                                   'thread': forked['session'], 'coordinator': coordinator,
-                                  'pairs': request.get('pairs', []), 'forked_from': source})
+                                  'pairs': request.get('pairs', []), 'forked_from': source},
+                           ack_wait=LOCAL_FORK_ACK_WAIT)
     if result.get('state') == 'onboarded':
         return {'state': 'forked', 'id': forked['session'], 'cli': 'claude'}
     return result
