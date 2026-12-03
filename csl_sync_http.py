@@ -71,12 +71,59 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+class RequestNotSent(SyncError):
+    """The transport proved no HTTP request bytes could have been sent."""
+    def __init__(self):
+        super().__init__('registry_unavailable', retryable=True)
+
+
+class _ConnectFailed(OSError):
+    pass
+
+
+class _BeforeRequest:
+    _request_started = False
+
+    def connect(self):
+        try:
+            super().connect()
+        except OSError:
+            if not self._request_started:
+                raise _ConnectFailed() from None
+            raise
+
+    def send(self, data):
+        if self.sock is None and self.auto_open:
+            self.connect()
+        # Mark BEFORE sendall: an exception there cannot prove zero bytes.
+        self._request_started = True
+        return super().send(data)
+
+
+class _HTTPConnection(_BeforeRequest, http.client.HTTPConnection):
+    pass
+
+
+class _HTTPSConnection(_BeforeRequest, http.client.HTTPSConnection):
+    pass
+
+
+class _HTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, request):
+        return self.do_open(_HTTPConnection, request)
+
+
+class _HTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, request):
+        return self.do_open(_HTTPSConnection, request, context=self._context)
+
+
 class HTTP:
     error_codes = ERROR_CODES
 
     def __init__(self, *, timeout=15, attempts=3, sleep=time.sleep):
         self.timeout, self.attempts, self.sleep = timeout, attempts, sleep
-        self.opener = urllib.request.build_opener(NoRedirect())
+        self.opener = urllib.request.build_opener(NoRedirect(), _HTTPHandler(), _HTTPSHandler())
 
     def request_created(self, request):
         """No-op boundary; workload evidence is explicitly enabled in its worker."""
@@ -132,8 +179,10 @@ class HTTP:
                         delay = max(delay or 0, parsed)
                 failure = SyncError(code, status=error.code, retryable=transient, retry_after=delay)
                 self.error_metadata(failure, detail)
-            except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException):
-                failure = SyncError('registry_unavailable', retryable=True)
+            except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as error:
+                reason = error.reason if isinstance(error, urllib.error.URLError) else error
+                failure = (RequestNotSent() if isinstance(reason, _ConnectFailed) else
+                           SyncError('registry_unavailable', retryable=True))
             if budget:
                 budget.failure = failure
             if budget and failure.status == 429 and failure.code == 'account_busy':

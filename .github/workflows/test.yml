@@ -29,6 +29,8 @@ jobs:
         run: |
           python -m unittest discover -s tests -p test_sync_watch.py -v
           python -m unittest discover -s tests -p test_sync_cli.py -v
+      - name: Verify rotating refresh pre-request transport boundary
+        run: python -m unittest discover -s tests -p test_sync_refresh_transport.py -v
       - name: Verify native watcher mutation serialization
         run: python -m unittest discover -s tests -p test_sync_mutation.py -v
       - name: Preserve synced checkpoints while the Host holds the native lock
@@ -48,6 +50,8 @@ jobs:
       - name: Execute collector timeout retry in PowerShell with spaced paths
         working-directory: tests
         run: python -m unittest test_sync_cli.CLITests.test_powershell_retry_quotes_spaced_paths_and_apostrophes test_sync_cli.CLITests.test_powershell_retry_executes_with_spaced_script_path -v
+      - name: Verify rotating refresh pre-request transport boundary
+        run: python -m unittest discover -s tests -p test_sync_refresh_transport.py -v
       - name: Verify native watcher mutation serialization
         run: python -m unittest discover -s tests -p test_sync_mutation.py -v
       - name: Preserve synced checkpoints while the Host holds the native lock
