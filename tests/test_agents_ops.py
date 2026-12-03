@@ -132,7 +132,7 @@ class FleetClient(FakeClient):
         if action == 'inspect':
             if body['name'] not in self.inspect:
                 raise Rejected('invalid', 'unknown action')
-            return self.inspect[body['name']]
+            return {'name': body['name'], 'cli': 'claude', 'inspect': self.inspect[body['name']], 'findings': []}
         if action == 'role':
             return {'role': body['role']}
         if action == 'doctor':
@@ -150,6 +150,11 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(len(lines), 2)
         self.assertEqual(lines[1].split(), ['w1', 'threadripper', 'claude', 'worker', '11111111', 'yes', 'up', 'yes',
                                             '2026-12-03', '02:01'])
+
+    def test_status_shows_wrong_session_and_connector_down(self):
+        client = FleetClient(inspect={'w1': {'process': True, 'wrong_session': 'abcd', 'adapter': 'connector_down'}})
+        _, out = run(['status', '--team', 'lead', '--delegate-creds', '/x', '--nats-config', '/y'], client)
+        self.assertEqual(out.splitlines()[1].split()[5:7], ['wrong', 'connector_down'])
 
     def test_status_marks_missing_inspect(self):
         status, out = run(['status', '--machine', 'laptop', '--owner-creds', '/x', '--nats-config', '/y'],

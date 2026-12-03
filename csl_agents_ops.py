@@ -230,7 +230,11 @@ async def inspect_one(send, name):
         if error.code in ('invalid', 'not_found', 'unavailable', 'forbidden'):
             return {'error': error.code}
         raise
-    return result if isinstance(result, dict) else {'error': 'invalid'}
+    if not isinstance(result, dict):
+        return {'error': 'invalid'}
+    # Reply: {name, machine, cli, inspect: {session, cwd, process, adapter, hooks, cross_session, wrong_session?}}
+    facts = result.get('inspect') if isinstance(result.get('inspect'), dict) else {}
+    return dict(facts, cli=result.get('cli'))
 
 
 def safe_cwd(value):
@@ -299,8 +303,9 @@ def status_rows(agents, inspected):
     for agent in agents:
         facts = inspected.get(agent['name']) or {}
         session = facts.get('session') or agent.get('session')
+        process = 'wrong' if facts.get('wrong_session') else yes_no(facts.get('process'))
         rows.append([agent['name'], agent.get('machine'), agent.get('cli'), agent.get('role'),
-                     session[:8] if session else None, yes_no(facts.get('process')),
+                     session[:8] if session else None, process,
                      facts.get('adapter') or ('seen ' + agent['adapter_seen'][11:16] + 'Z'
                                               if agent.get('adapter_seen') else None),
                      yes_no(facts.get('hooks')) if agent.get('cli') == 'claude' else 'n/a',
@@ -309,7 +314,7 @@ def status_rows(agents, inspected):
 
 
 STATUS_HEADER = ['NAME', 'MACHINE', 'CLI', 'ROLE', 'SESSION', 'PROCESS', 'ADAPTER', 'HOOKS', 'LAST SEEN']
-STATUS_WIDTH = [28, 13, 6, 12, 8, 7, 12, 5, 16]
+STATUS_WIDTH = [28, 13, 6, 12, 8, 7, 14, 5, 16]
 
 
 def status_command(args):
