@@ -1,18 +1,22 @@
 {
   "provider": "openai",
   "procedure": "codex-device-approval",
-  "version": 3,
+  "version": 4,
   "start_url": "https://auth.openai.com/codex/device",
   "allowed_hosts": [
-    "auth.openai.com"
+    "auth.openai.com",
+    "accounts.google.com"
   ],
   "notes": [
     "L6 sign-in behaviour for the Codex approver (spec section 10). The UXV lane takes ownership later.",
     "Pages are matched in order; the first match decides. Challenge pages are never solved: they end the run as person_needed.",
-    "Secret steps map to the approver's codex-plan secrets by their step tag: email comes from the password secret's account tag.",
     "Nothing is filled or clicked unless the page is https on an exact allowed_hosts entry; other hosts stop the run.",
     "security_wait pages (a bot check that clears by itself in a normal browser) are only waited on, a bounded number of times: no click, no input, no stealth. If one persists, or turns into a challenge, the run ends as person_needed.",
-    "A page that matches no rule is read again a few times (it may not have rendered yet) before the run fails as unknown_page. The page title is read with the body text."
+    "A page that matches no rule is read again a few times (it may not have rendered yet) before the run fails as unknown_page. The page title is read with the body text.",
+    "Secrets: a rule's secret_any lists [provider, step] pairs from the approver's codex-plan secrets; the first that exists is used. The email comes from the password secret's account tag.",
+    "Accounts that sign in to OpenAI with Google (dev7@bizglo.com): OpenAI hands the email to accounts.google.com; the Google identifier, password and 2-Step (authenticator) pages are filled, the account chooser and the 'signing back in to OpenAI' page are clicked, then OpenAI continues. Google phone, device, passkey, recaptcha and 'couldn't sign you in' checks are person-only.",
+    "Approval counts only on approved_hosts (auth.openai.com).",
+    "Password and code pages get one value each; if the same page comes back after the code (after one short re-read), the run goes to the person path as <page>_rejected."
   ],
   "pages": [
     {
@@ -77,6 +81,31 @@
       ]
     },
     {
+      "kind": "google_check",
+      "outcome": "person_needed",
+      "url_any": [
+        "accounts.google.com/v3/signin/challenge/dp",
+        "accounts.google.com/v3/signin/challenge/ipp",
+        "accounts.google.com/v3/signin/challenge/iap",
+        "accounts.google.com/v3/signin/challenge/sms",
+        "accounts.google.com/v3/signin/challenge/wa",
+        "accounts.google.com/v3/signin/challenge/ootp",
+        "accounts.google.com/v3/signin/challenge/selection",
+        "accounts.google.com/v3/signin/challenge/recaptcha",
+        "accounts.google.com/v3/signin/challenge/pk",
+        "accounts.google.com/signin/v2/challenge/dp",
+        "accounts.google.com/signin/v2/challenge/ipp",
+        "accounts.google.com/signin/v2/challenge/selection",
+        "accounts.google.com/v3/signin/rejected"
+      ],
+      "text_any": [
+        "couldn't sign you in",
+        "this browser or app may not be secure",
+        "check your phone",
+        "i'm not a robot"
+      ]
+    },
+    {
       "kind": "done",
       "outcome": "approved",
       "text_any": [
@@ -88,10 +117,99 @@
       ]
     },
     {
+      "kind": "google_identifier",
+      "action": "fill_account",
+      "url_any": [
+        "https://accounts.google.com/"
+      ],
+      "selector_any": [
+        "input[type='email']",
+        "input#identifierId"
+      ],
+      "submit_text": [
+        "Next"
+      ]
+    },
+    {
+      "kind": "google_password",
+      "action": "fill_secret",
+      "url_any": [
+        "https://accounts.google.com/"
+      ],
+      "secret_any": [
+        [
+          "google",
+          "password"
+        ],
+        [
+          "openai",
+          "password"
+        ]
+      ],
+      "selector_any": [
+        "input[type='password']"
+      ],
+      "submit_text": [
+        "Next"
+      ]
+    },
+    {
+      "kind": "google_totp",
+      "action": "fill_code",
+      "url_any": [
+        "https://accounts.google.com/"
+      ],
+      "secret_any": [
+        [
+          "google",
+          "totp"
+        ],
+        [
+          "openai",
+          "totp"
+        ]
+      ],
+      "selector_any": [
+        "input[name='totpPin']",
+        "input#totpPin"
+      ],
+      "submit_text": [
+        "Next",
+        "Verify"
+      ]
+    },
+    {
+      "kind": "google_chooser",
+      "action": "click_account",
+      "url_any": [
+        "https://accounts.google.com/"
+      ],
+      "text_any": [
+        "choose an account"
+      ]
+    },
+    {
+      "kind": "google_consent",
+      "action": "click",
+      "url_any": [
+        "https://accounts.google.com/"
+      ],
+      "text_any": [
+        "signing back in",
+        "wants to access your google account",
+        "wants additional access",
+        "continue to openai"
+      ],
+      "submit_text": [
+        "Continue",
+        "Allow"
+      ]
+    },
+    {
       "kind": "device_code",
       "action": "fill_device_code",
       "url_any": [
-        "/codex/device"
+        "https://auth.openai.com/codex/device"
       ],
       "selector_any": [
         "input[name='code']",
@@ -122,12 +240,14 @@
         "Approve",
         "Continue",
         "Connect"
+      ],
+      "url_any": [
+        "https://auth.openai.com/"
       ]
     },
     {
       "kind": "login_password",
       "action": "fill_secret",
-      "step": "password",
       "selector_any": [
         "input[type='password']"
       ],
@@ -135,12 +255,20 @@
         "Continue",
         "Log in",
         "Next"
+      ],
+      "url_any": [
+        "https://auth.openai.com/"
+      ],
+      "secret_any": [
+        [
+          "openai",
+          "password"
+        ]
       ]
     },
     {
       "kind": "login_totp",
       "action": "fill_code",
-      "step": "totp",
       "text_any": [
         "authenticator",
         "one-time code",
@@ -157,6 +285,19 @@
         "Continue",
         "Verify",
         "Next"
+      ],
+      "url_any": [
+        "https://auth.openai.com/"
+      ],
+      "secret_any": [
+        [
+          "openai",
+          "totp"
+        ],
+        [
+          "google",
+          "totp"
+        ]
       ]
     },
     {
@@ -170,8 +311,27 @@
       "submit_text": [
         "Continue",
         "Next"
+      ],
+      "url_any": [
+        "https://auth.openai.com/"
+      ]
+    },
+    {
+      "kind": "openai_google",
+      "action": "click",
+      "url_any": [
+        "https://auth.openai.com/"
+      ],
+      "text_any": [
+        "continue with google"
+      ],
+      "submit_text": [
+        "Continue with Google"
       ]
     }
   ],
-  "known_issues": []
+  "known_issues": [],
+  "approved_hosts": [
+    "auth.openai.com"
+  ]
 }
