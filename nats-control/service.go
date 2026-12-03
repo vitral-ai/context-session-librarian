@@ -279,6 +279,18 @@ func (s *Service) control(ctx context.Context, caller, verb string, body []byte)
 		if agent.Kind != KindMachine || verb != "renew" {
 			return nil, forbidden(agent.kind() + " identities cannot use ctl." + verb)
 		}
+		var renewal struct {
+			PublicKey string `json:"public_key,omitempty"`
+		}
+		if err := decode(body, &renewal); err != nil {
+			return nil, err
+		}
+		if renewal.PublicKey != "" {
+			if !nkeys.IsValidPublicUserKey(renewal.PublicKey) {
+				return nil, invalid("public_key must be a user key")
+			}
+			return s.issueForKey(ctx, caller, agent, renewal.PublicKey)
+		}
 		return s.issue(ctx, caller, agent)
 	}
 	switch verb {

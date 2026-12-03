@@ -8,38 +8,41 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
+	"github.com/nats-io/nkeys"
 )
 
 type adminRequest struct {
 	Delegations *hierarchyPolicy `json:"delegations,omitempty"`
 
-	Coordinators *[]string       `json:"coordinators,omitempty"`
-	PairAction   string          `json:"pair_action,omitempty"`
-	A            string          `json:"a,omitempty"`
-	B            string          `json:"b,omitempty"`
-	Pending      bool            `json:"pending,omitempty"`
-	History      *hubHistoryRow  `json:"history,omitempty"`
-	ID           string          `json:"id,omitempty"`
-	FromMachine  string          `json:"from_machine,omitempty"`
-	Thread       string          `json:"thread,omitempty"`
-	Transcript   string          `json:"transcript,omitempty"`
-	Mode         string          `json:"mode,omitempty"`
-	Until        time.Time       `json:"until,omitzero"`
-	Force        bool            `json:"force,omitempty"`
-	Offset       int64           `json:"offset,omitempty"`
-	Allowed      []string        `json:"allowed,omitempty"`
-	From         string          `json:"from,omitempty"`
-	To           string          `json:"to,omitempty"`
-	Action       string          `json:"action"`
-	Tenant       string          `json:"tenant,omitempty"`
-	After        string          `json:"after,omitempty"`
-	NoticesTo    string          `json:"notices_to,omitempty"`
-	Name         string          `json:"name,omitempty"`
-	Machine      string          `json:"machine,omitempty"`
-	CLI          string          `json:"cli,omitempty"`
-	Role         string          `json:"role,omitempty"`
-	Kind         string          `json:"kind,omitempty"`
-	Binding      *RuntimeBinding `json:"binding,omitempty"`
+	Coordinators *[]string      `json:"coordinators,omitempty"`
+	PairAction   string         `json:"pair_action,omitempty"`
+	A            string         `json:"a,omitempty"`
+	B            string         `json:"b,omitempty"`
+	Pending      bool           `json:"pending,omitempty"`
+	History      *hubHistoryRow `json:"history,omitempty"`
+	ID           string         `json:"id,omitempty"`
+	FromMachine  string         `json:"from_machine,omitempty"`
+	Thread       string         `json:"thread,omitempty"`
+	Transcript   string         `json:"transcript,omitempty"`
+	Mode         string         `json:"mode,omitempty"`
+	Until        time.Time      `json:"until,omitzero"`
+	Force        bool           `json:"force,omitempty"`
+	Offset       int64          `json:"offset,omitempty"`
+	Allowed      []string       `json:"allowed,omitempty"`
+	From         string         `json:"from,omitempty"`
+	To           string         `json:"to,omitempty"`
+	Action       string         `json:"action"`
+	Tenant       string         `json:"tenant,omitempty"`
+	After        string         `json:"after,omitempty"`
+	NoticesTo    string         `json:"notices_to,omitempty"`
+	Name         string         `json:"name,omitempty"`
+	Machine      string         `json:"machine,omitempty"`
+	CLI          string         `json:"cli,omitempty"`
+	Role         string         `json:"role,omitempty"`
+	Kind         string         `json:"kind,omitempty"`
+	// PublicKey: a machine identity's own user key; register then returns only a JWT.
+	PublicKey string          `json:"public_key,omitempty"`
+	Binding   *RuntimeBinding `json:"binding,omitempty"`
 	// forkedFrom is set only by fork and the delegated issue of a fork, never from the wire.
 	forkedFrom    string
 	Delivery      string `json:"delivery,omitempty"`
@@ -188,6 +191,9 @@ func (s *Service) register(ctx context.Context, request adminRequest) (any, erro
 	agent := Agent{Role: request.Role, CLI: request.CLI, Machine: request.Machine,
 		Delivery: defaultDelivery(request.Role), Status: "idle", Kind: storedKind(request.Kind),
 		ForkedFrom: request.forkedFrom}
+	if request.PublicKey != "" && (agent.Kind != KindMachine || !nkeys.IsValidPublicUserKey(request.PublicKey)) {
+		return nil, invalid("public_key is for a machine identity's own user key")
+	}
 	if !agent.conversational() {
 		agent.Delivery = ""
 		if request.Coordinators != nil && len(*request.Coordinators) > 0 {
@@ -240,7 +246,26 @@ func (s *Service) register(ctx context.Context, request adminRequest) (any, erro
 			agent = updated
 		}
 	}
+	if request.PublicKey != "" {
+		return s.issueForKey(ctx, request.Name, agent, request.PublicKey)
+	}
 	return s.issue(ctx, request.Name, agent)
+}
+
+// issueForKey signs a credential for a key its holder made; only the JWT is
+// returned, and the seed never leaves the holder's machine.
+func (s *Service) issueForKey(ctx context.Context, name string, agent Agent, publicKey string) (any, error) {
+	cred, err := signAgentCredential(s.config.Signer, s.config.Account, s.config.Tenant, name, agent, publicKey, s.clock(), s.config.Domains...)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.writeExpiring(ctx, "credential_issued."+name+"."+publicKey, cred.IssuedAt, 0, credentialLifetime); err != nil {
+		return nil, err
+	}
+	if _, err := s.writeExpiring(ctx, "credential."+name+"."+publicKey, cred.ExpiresAt, 0, credentialLifetime); err != nil {
+		return nil, err
+	}
+	return cred, nil
 }
 
 func (s *Service) ensureConsumer(ctx context.Context, name string) error {

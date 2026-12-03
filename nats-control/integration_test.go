@@ -233,8 +233,34 @@ func TestOperatorMode(t *testing.T) {
 	if _, err := service.control(ctx, "uxv-slot-1", "renew", []byte(`{}`)); err == nil {
 		t.Fatal("runtime renewed its credential")
 	}
-	admin(map[string]any{"action": "register", "name": "person-luis", "role": "worker", "cli": "none",
-		"machine": "laptop", "kind": "machine"})
+	// The person identity: the laptop makes its own key; control signs only the public key.
+	laptopKey, _ := nkeys.CreateUser()
+	laptopPublic, _ := laptopKey.PublicKey()
+	assertResponseCode(t, fixtureRequest(t, ctx, owner, "csl.vi.ctl.admin.owner", map[string]any{"action": "register",
+		"name": "uxv-slot-3", "role": "worker", "cli": "none", "machine": "github", "kind": "runtime", "public_key": laptopPublic}), "invalid")
+	assertResponseCode(t, fixtureRequest(t, ctx, owner, "csl.vi.ctl.admin.owner", map[string]any{"action": "register",
+		"name": "person-luis", "role": "worker", "cli": "none", "machine": "laptop", "kind": "machine", "public_key": "not-a-key"}), "invalid")
+	var person credentials
+	if err := json.Unmarshal(admin(map[string]any{"action": "register", "name": "person-luis", "role": "worker", "cli": "none",
+		"machine": "laptop", "kind": "machine", "public_key": laptopPublic}), &person); err != nil || person.JWT == "" || person.Seed != "" {
+		t.Fatalf("person registration must return only a JWT: %v", err)
+	}
+	if claims, err := jwt.DecodeUserClaims(person.JWT); err != nil || claims.Subject != laptopPublic ||
+		!slices.Contains(claims.Tags, "kind:machine") {
+		t.Fatalf("person credential is not for the laptop key: %v", err)
+	}
+	if _, _, err := readState[time.Time](ctx, service.state, "credential.person-luis."+laptopPublic); err != nil {
+		t.Fatalf("person credential not recorded for revocation: %v", err)
+	}
+	nextKey, _ := nkeys.CreateUser()
+	nextPublic, _ := nextKey.PublicKey()
+	if renewed, err := service.control(ctx, "person-luis", "renew", []byte(`{"public_key":"`+nextPublic+`"}`)); err != nil {
+		t.Fatalf("person renew with its own key failed: %v", err)
+	} else if cred, ok := renewed.(credentials); !ok || cred.Seed != "" {
+		t.Fatalf("person renew returned a seed")
+	} else if claims, _ := jwt.DecodeUserClaims(cred.JWT); claims.Subject != nextPublic {
+		t.Fatal("person renew did not sign the new key")
+	}
 	for _, verb := range []string{"hello", "ensure_consumer", "onboard", "pairs"} {
 		if _, err := service.control(ctx, "person-luis", verb, []byte(`{}`)); err == nil {
 			t.Fatalf("machine identity used ctl.%s", verb)

@@ -44,14 +44,6 @@ func validAgent(agent Agent) bool {
 }
 
 func issueCredentials(signer nkeys.KeyPair, account, tenant, name string, agent Agent, now time.Time, domains ...string) (credentials, string, error) {
-	if signer == nil || !nkeys.IsValidPublicAccountKey(account) || !tenantID.MatchString(tenant) ||
-		!isRegisteredName(name) || !validAgent(agent) {
-		return credentials{}, "", errors.New("invalid tenant, signing account, or agent registration")
-	}
-	signerKey, err := signer.PublicKey()
-	if err != nil || !nkeys.IsValidPublicAccountKey(signerKey) {
-		return credentials{}, "", errors.New("invalid account signer")
-	}
 	user, err := nkeys.CreateUser()
 	if err != nil {
 		return credentials{}, "", err
@@ -66,7 +58,25 @@ func issueCredentials(signer nkeys.KeyPair, account, tenant, name string, agent 
 		return credentials{}, "", err
 	}
 	defer clear(seed)
+	cred, err := signAgentCredential(signer, account, tenant, name, agent, publicKey, now, domains...)
+	if err != nil {
+		return credentials{}, "", err
+	}
+	cred.Seed = string(seed)
+	return cred, publicKey, nil
+}
 
+// signAgentCredential signs the agent's credential for a user key; the seed,
+// when there is one, stays with whoever made the key.
+func signAgentCredential(signer nkeys.KeyPair, account, tenant, name string, agent Agent, publicKey string, now time.Time, domains ...string) (credentials, error) {
+	if signer == nil || !nkeys.IsValidPublicAccountKey(account) || !tenantID.MatchString(tenant) ||
+		!isRegisteredName(name) || !validAgent(agent) || !nkeys.IsValidPublicUserKey(publicKey) {
+		return credentials{}, errors.New("invalid tenant, signing account, or agent registration")
+	}
+	signerKey, err := signer.PublicKey()
+	if err != nil || !nkeys.IsValidPublicAccountKey(signerKey) {
+		return credentials{}, errors.New("invalid account signer")
+	}
 	root := "csl." + tenant
 	consumer := "CSL_MSG.agent-" + name
 	wake := root + ".agent." + name + ".wake"
@@ -81,11 +91,7 @@ func issueCredentials(signer nkeys.KeyPair, account, tenant, name string, agent 
 		// A runtime or machine identity only makes control requests as itself:
 		// no send, no mailbox consumer, no wake subject.
 		claims.Pub.Allow, claims.Sub.Allow = runtimePermissions(tenant, name)
-		token, err := claims.Encode(signer)
-		if err != nil {
-			return credentials{}, "", err
-		}
-		return credentials{JWT: token, Seed: string(seed), ExpiresAt: time.Unix(claims.Expires, 0).UTC(), IssuedAt: time.Unix(claims.IssuedAt, 0).UTC()}, publicKey, nil
+		return encodeCredential(claims, signer)
 	}
 	claims.Pub.Allow = jwt.StringList{
 		root + ".send." + name,
@@ -96,7 +102,7 @@ func issueCredentials(signer nkeys.KeyPair, account, tenant, name string, agent 
 	}
 	for _, domain := range domains {
 		if !machineName.MatchString(domain) || strings.Contains(domain, ".") {
-			return credentials{}, "", errors.New("invalid JetStream domain")
+			return credentials{}, errors.New("invalid JetStream domain")
 		}
 		claims.Pub.Allow = append(claims.Pub.Allow,
 			"$JS."+domain+".API.CONSUMER.INFO."+consumer,
@@ -105,10 +111,13 @@ func issueCredentials(signer nkeys.KeyPair, account, tenant, name string, agent 
 		)
 	}
 	claims.Sub.Allow = jwt.StringList{wake, agentInboxPrefix(tenant, name) + ".>"}
+	return encodeCredential(claims, signer)
+}
 
+func encodeCredential(claims *jwt.UserClaims, signer nkeys.KeyPair) (credentials, error) {
 	token, err := claims.Encode(signer)
 	if err != nil {
-		return credentials{}, "", err
+		return credentials{}, err
 	}
-	return credentials{JWT: token, Seed: string(seed), ExpiresAt: time.Unix(claims.Expires, 0).UTC(), IssuedAt: time.Unix(claims.IssuedAt, 0).UTC()}, publicKey, nil
+	return credentials{JWT: token, ExpiresAt: time.Unix(claims.Expires, 0).UTC(), IssuedAt: time.Unix(claims.IssuedAt, 0).UTC()}, nil
 }
