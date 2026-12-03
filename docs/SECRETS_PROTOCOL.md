@@ -42,12 +42,12 @@ mode, its *admin set*:
 |---|---|
 | `admin.put.key`, `admin.put`, `admin.rotate` | every collection of the secret (from its tags, new and existing) is in the admin set |
 | `admin.tag` | every collection before and after the change is in the admin set |
-| `admin.role.put`, `admin.role.delete` | every collection in the role's grants, old and new, is in the admin set |
-| `admin.assign.add`, `admin.assign.remove` | every collection of the role is in the admin set; or the role is `coordinator_assignable` and the caller is one of the identity's coordinators |
-| `admin.role.list`, `admin.assign.list` | always, filtered to roles whose collections intersect the admin set (coordinators also see their team's assignments) |
+| `admin.role.put`, `admin.role.delete`, `admin.role.list` | never (owner or delegate only in phase A) |
+| `admin.assign.add`, `admin.assign.remove` | the role is `coordinator_assignable`, the identity lists the caller as a coordinator, and the identity is not the caller |
+| `admin.assign.list` | the caller is a coordinator of the one identity asked for, or asks for itself |
 
-- A non-owner caller never assigns a role to itself and never grants `admin`
-  mode on a collection outside its admin set.
+- A non-owner caller never assigns a role to itself. Role and assignment ops
+  have no admin-set path in phase A.
 - `coordinator_assignable` is set only by the owner or delegate.
 - Anything else is refused with `wrong_mode`.
 
