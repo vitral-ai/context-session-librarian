@@ -52,6 +52,7 @@ func run() (string, error) {
 	pairPeerDomain := flag.String("pair-peer-domain", "", "JetStream domain of the opposite broker")
 	pairPeerCreds := flag.String("pair-peer-credentials", "", "read-only pair-state peer credential")
 	pairPeerInbox := flag.String("pair-peer-inbox-prefix", "", "scoped peer reply prefix")
+	unprovisioned := flag.String("unprovisioned-machines", "", "comma-separated machines without provisioning, where the owner delegate may issue credentials")
 	rebindMachines := flag.String("rebind-machines", "", "comma-separated destination machine handlers verified for rebind")
 	provisionCreds := flag.String("provision-credentials", "", "scoped machine provisioning RPC credential")
 	ownerDelegate := flag.String("owner-delegate", "", "registered orchestrator on the scoped delegated admin subject")
@@ -106,6 +107,9 @@ func run() (string, error) {
 	}
 	defer conn.Close()
 	config := control.Config{Tenant: *tenant, Account: *account, Signer: signer, Upgrade: *upgrade, EraseTenant: *erase, OwnerDelegate: *ownerDelegate}
+	if *unprovisioned != "" {
+		config.UnprovisionedMachines = strings.Split(*unprovisioned, ",")
+	}
 	config.DisableDeliveryExpiry = *disableDeliveryExpiry
 	config.TelemetryPlacement = placement
 	config.EnableOutageLatch = *outageLatch

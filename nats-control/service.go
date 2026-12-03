@@ -32,7 +32,10 @@ type Config struct {
 	VerifyPairs    func(context.Context, []PairReadback) error
 	ProvisionConn  *nats.Conn
 	RebindMachines []string
-	OwnerDelegate  string
+	// UnprovisionedMachines have no machine adapter (today: the laptop).
+	// Only for these may the owner delegate issue a credential directly.
+	UnprovisionedMachines []string
+	OwnerDelegate         string
 
 	DisableDeliveryExpiry bool
 	TelemetryPlacement    map[string]string

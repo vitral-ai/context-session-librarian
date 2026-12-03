@@ -206,6 +206,7 @@ func (s *Service) register(ctx context.Context, request adminRequest) (any, erro
 		return nil, err
 	}
 	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		agent.RegisteredAt = s.clock().UTC()
 		if err := writeState(ctx, s.state, key, agent, 0); err != nil {
 			return nil, err
 		}
