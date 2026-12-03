@@ -9,7 +9,7 @@ import time
 import urllib.parse
 import webbrowser
 
-from csl_sync_http import HTTP, checked_url
+from csl_sync_http import HTTP, RequestNotSent, checked_url
 from csl_sync_state import SyncError, exclusive, private_json, read_private_json
 
 
@@ -65,6 +65,7 @@ class Tokens:
             if not value.get('refresh_token'):
                 raise SyncError('sign_in_required')
             grace = self.config.get('refresh_replay_grace_seconds', 0)
+            previous = dict(value)
             if value.get('refresh_state') == 'inflight':
                 elapsed = self.clock() - value.get('refresh_started_at', 0)
                 if not grace or not 0 <= elapsed < grace or value.get('replay_attempted'):
@@ -81,6 +82,11 @@ class Tokens:
                     self._save(result)
                     return result['access_token']
                 except SyncError as error:
+                    if isinstance(error, RequestNotSent) and attempt == 0 and previous.get('refresh_state') == 'ready':
+                        # No rotating credential was submitted. Restore only this
+                        # attempt, never an earlier ambiguous or replayed attempt.
+                        self._save(previous)
+                        raise
                     if error.code in ('invalid_grant', 'session_revoked'):
                         self._save({'refresh_state': 'revoked'})
                         raise SyncError('credential_revoked') from None

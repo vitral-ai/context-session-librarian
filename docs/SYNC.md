@@ -538,7 +538,10 @@ csl sync watch --interval 30
 ```
 
 Stop with Ctrl-C. Temporary registry outages use bounded request retries and
-foreground backoff. Revoked or unresolved credentials stop the process instead
+foreground backoff. A DNS, connection or TLS-handshake failure proven to precede
+all HTTP request bytes preserves the ready refresh credential for that backoff.
+A failed write, lost response or earlier unresolved attempt remains ambiguous;
+it never resets the credential to ready. Revoked or unresolved credentials stop the process instead
 of looping on an old refresh token. Only one collector/sign-in operation can own
 a state directory at a time; another returns `collector_busy`. Different state
 directories are different installations, not a way to share one device journal.
