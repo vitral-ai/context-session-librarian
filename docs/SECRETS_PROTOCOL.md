@@ -121,12 +121,12 @@ waits at most 15 minutes. A malformed code is `bad_request`.
 Person check: when OpenAI shows a Cloudflare check (`security_wait` that does not clear,
 or `captcha`) and the approver runs with `--person-wait`, it keeps the page open in its
 headful browser (Xvfb on the approver VM) and logs `codex_person_check`. It sends one
-`{"v": 1, "op": "login.codex.notice", "request_id", "page", "wait_seconds"}` on its own
+`{"v": 1, "op": "login.codex.notice", "request_id", "page", "wait_seconds", "account?"}` on its own
 `csl.<tenant>.ctl.secrets.<approver>`. csl-secrets accepts it only from the approver
 identity and for a pending `request_id`, relays
-`{"v": 1, "request_id", "state": "person_wait", "page", "wait_seconds"}` to that request's
-inbox subject, and replies `{"ok": true}`. The kit prints the notice (whoever runs the
-target tells Luis; phase D routes it to his person channel) and keeps waiting for the
+`{"v": 1, "request_id", "state": "person_wait", "page", "account", "wait_seconds", "hint"}` to that request's
+inbox subject, and replies `{"ok": true}`. The kit prints the notice and sends an urgent CSL
+message to comms-orchestrator (`--notify` to change; phase D routes it to Luis's person channel) and keeps waiting for the
 final reply. The person views the approver's browser through an SSH tunnel and completes
 the check. The approver only reads the page, then carries on by itself; if the check is
 still there when the wait ends, the reply is `person_needed` ("not completed in time").

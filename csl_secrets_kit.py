@@ -489,6 +489,38 @@ CODEX_LOGIN = ['codex', 'login', '--device-auth']
 CODE_WAIT, APPROVAL_WAIT, FINISH_WAIT = 60, 960, 120
 
 
+PERSON_NOTICE_TO = 'comms-orchestrator'
+
+
+def person_notice_text(notice, request_id):
+    """One printable line for a person_wait notice: no code, no credential."""
+    wait = notice.get('wait_seconds') if isinstance(notice.get('wait_seconds'), int) else 0
+    parts = [f"Codex login needs Luis: OpenAI shows a Cloudflare check ({service_message(notice.get('page'), '')})",
+             f"account {service_message(notice.get('account'), '')}" if notice.get('account') else '',
+             f'request {request_id}', f'complete it in the approver browser within {wait // 60} min']
+    hint = service_message(notice.get('hint'), '')
+    if hint:
+        parts.append(f'view: {hint}')
+    return '; '.join(part for part in parts if part)
+
+
+def send_person_notice(session, recipient, line):
+    """Urgent CSL message to the coordinator (csl-secrets cannot send CSL mail); best effort, never blocks."""
+    import subprocess
+
+    try:
+        path, agent = resolve_route(session.args)
+        if agent in runtime_entries(path):
+            return  # runtime identities have no CSL mail; the printed line is the notice
+        script = Path(__file__).resolve().parent / 'codex_sessions.py'
+        subprocess.Popen([sys.executable, str(script), 'send', '--from', agent, '--to', recipient,
+                          '--nats-config', str(path), '--urgent', '--reason', 'approval', '--text', line],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as error:
+        print(f'csl secrets: could not notify {recipient} ({type(error).__name__}); tell them yourself',
+              file=sys.stderr)
+
+
 def login_codex(args, session):
     """U4 Codex: run the device sign-in, have the approver approve its code, let codex finish.
 
@@ -533,9 +565,9 @@ def login_codex(args, session):
         request_id = str(uuid.uuid4())
         print(f'csl secrets: asking the approver to approve {code} (request {request_id})', file=sys.stderr)
         def person_wait(notice):
-            minutes = notice.get('wait_seconds') if isinstance(notice.get('wait_seconds'), int) else 0
-            print(f'csl secrets: OpenAI shows a Cloudflare check. Tell Luis: complete it in the approver browser '
-                  f'within {minutes // 60} min (request {request_id}); waiting.', file=sys.stderr, flush=True)
+            line = person_notice_text(notice, request_id)
+            print(f'csl secrets: {line}; waiting.', file=sys.stderr, flush=True)
+            send_person_notice(session, getattr(args, 'notify', None) or PERSON_NOTICE_TO, line)
 
         reply = session.pending_request({'op': 'login.codex', 'code': code, 'request_id': request_id},
                                         request_id, APPROVAL_WAIT, on_interim=person_wait)
@@ -854,6 +886,8 @@ def add_commands(sub):
     parser.add_argument('target', choices=sorted([*LOGINS, 'codex']))
     parser.add_argument('--secret', help='The token secret; default: the one granted for this target.')
     parser.add_argument('--purpose', help='Pick the granted token whose name contains this (e.g. review).')
+    parser.add_argument('--notify', metavar='AGENT',
+                        help=f'codex: who gets the urgent person-check notice (default {PERSON_NOTICE_TO}).')
     parser.set_defaults(command=[])
     from csl_secrets_person import add_commands as add_person
     add_person(actions)

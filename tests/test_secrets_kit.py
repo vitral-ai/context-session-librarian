@@ -494,8 +494,6 @@ class SealingTests(unittest.TestCase):
             self.assertEqual((kind, value.decode(), expires),
                              (expected['kind'], expected['value'], expected['expires_at']), producer)
 
-if __name__ == '__main__':
-    unittest.main()
 
 
 class RuntimeIdentityTests(unittest.TestCase):
@@ -784,3 +782,45 @@ class PendingRequestTests(unittest.TestCase):
             result = session.pending_request({'op': 'login.codex'}, 'rid', 900, on_interim=seen.append)
         self.assertEqual(result['state'], 'approved')
         self.assertEqual([notice['state'] for notice in seen], ['person_wait'])
+
+
+class PersonNoticeTests(unittest.TestCase):
+    NOTICE = {'v': 1, 'request_id': 'rid', 'state': 'person_wait', 'page': 'captcha', 'account': 'plan@example.test',
+              'wait_seconds': 600, 'hint': 'ssh -L 5900:127.0.0.1:5900 approver-vm'}
+
+    def test_text_names_account_page_wait_and_hint(self):
+        line = kit.person_notice_text(self.NOTICE, 'rid')
+        for part in ('Cloudflare check (captcha)', 'account plan@example.test', 'request rid', 'within 10 min',
+                     'view: ssh -L 5900:127.0.0.1:5900 approver-vm'):
+            self.assertIn(part, line)
+        self.assertNotIn('\n', kit.person_notice_text({**self.NOTICE, 'hint': 'a\nb'}, 'rid'))
+
+    def test_urgent_csl_notice_to_the_coordinator(self):
+        calls = []
+        session = types.SimpleNamespace(args=types.SimpleNamespace())
+        with mock.patch.object(kit, 'resolve_route', lambda args: ('/c', 'cx-one')), \
+                mock.patch.object(kit, 'runtime_entries', lambda path: {}), \
+                mock.patch('subprocess.Popen', lambda argv, **kw: calls.append(argv)):
+            kit.send_person_notice(session, 'comms-orchestrator', 'LINE')
+        argv = calls[0]
+        self.assertEqual(argv[2:], ['send', '--from', 'cx-one', '--to', 'comms-orchestrator', '--nats-config', '/c',
+                                    '--urgent', '--reason', 'approval', '--text', 'LINE'])
+
+    def test_runtime_identity_only_prints(self):
+        calls = []
+        session = types.SimpleNamespace(args=types.SimpleNamespace())
+        with mock.patch.object(kit, 'resolve_route', lambda args: ('/c', 'rt-one')), \
+                mock.patch.object(kit, 'runtime_entries', lambda path: {'rt-one': '/creds'}), \
+                mock.patch('subprocess.Popen', lambda argv, **kw: calls.append(argv)):
+            kit.send_person_notice(session, 'comms-orchestrator', 'LINE')
+        self.assertEqual(calls, [])
+
+    def test_send_failure_says_so(self):
+        session = types.SimpleNamespace(args=types.SimpleNamespace())
+        err = io.StringIO()
+        with mock.patch.object(kit, 'resolve_route', side_effect=OSError('x')), contextlib.redirect_stderr(err):
+            kit.send_person_notice(session, 'comms-orchestrator', 'LINE')
+        self.assertIn('could not notify comms-orchestrator', err.getvalue())
+
+if __name__ == '__main__':
+    unittest.main()

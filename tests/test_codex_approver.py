@@ -256,7 +256,8 @@ class PersonCheckTests(unittest.TestCase):
     def test_person_completes_the_check_then_approval_continues(self):
         result, log, notices, records = run_person([CF_WAIT] * 12 + [DEVICE, CONSENT, DONE])
         self.assertEqual(result, {'state': 'approved', 'message': 'approved'})
-        self.assertEqual(notices, [{'request_id': 'r-1', 'page': 'security_wait', 'wait_seconds': 600}])
+        self.assertEqual(notices, [{'request_id': 'r-1', 'page': 'security_wait', 'wait_seconds': 600,
+                                    'account': 'plan@example.test'}])
         first_fill = next(i for i, entry in enumerate(log) if entry[0] == 'fill')
         self.assertEqual(log[first_fill][2], CODE)  # nothing filled or clicked while the check was up
         self.assertFalse(any(entry[0] == 'click' for entry in log[:first_fill]))

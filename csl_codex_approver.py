@@ -221,9 +221,13 @@ class Approver:
                   'wait_seconds': self.person_wait})
         if self.notify:
             # One notice through csl-secrets, which relays it to the requester's inbox; the outcome is logged.
+            notice = {'request_id': request_id, 'page': kind, 'wait_seconds': self.person_wait}
             try:
-                await asyncio.to_thread(self.notify, {'request_id': request_id, 'page': kind,
-                                                      'wait_seconds': self.person_wait})
+                notice['account'] = await asyncio.to_thread(self.secrets.account)
+            except Exception:
+                pass  # the notice still goes out without the account
+            try:
+                await asyncio.to_thread(self.notify, notice)
                 self.log({'event': 'codex_person_notice', 'request_id': request_id, 'delivered': True})
             except Exception as error:
                 self.log({'event': 'codex_person_notice', 'request_id': request_id, 'delivered': False,
