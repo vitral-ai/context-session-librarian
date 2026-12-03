@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -45,7 +47,7 @@ func later(a, b time.Time) time.Time {
 }
 
 func (s *Service) teamStatus(ctx context.Context, entries []messageEntry, groups map[string][]messageEntry, now time.Time) ([]string, error) {
-	coordinators := make(map[string]Agent)
+	agents := make(map[string]Agent)
 	var workers []teamWorker
 	err := s.visitSnapshot(ctx, "agent.*", func(entry jetstream.KeyValueEntry) error {
 		var agent Agent
@@ -53,15 +55,13 @@ func (s *Service) teamStatus(ctx context.Context, entries []messageEntry, groups
 			return err
 		}
 		name := strings.TrimPrefix(entry.Key(), "agent.")
-		switch {
-		case agent.Role == "orchestrator":
-			coordinators[name] = agent
-		case agent.Role == "worker" && len(agent.Coordinators) != 0:
+		agents[name] = agent
+		if agent.Role == "worker" && len(agent.Coordinators) != 0 {
 			workers = append(workers, teamWorker{name, agent, entry.Revision()})
 		}
 		return nil
 	})
-	if err != nil || len(workers) == 0 {
+	if err != nil {
 		return nil, err
 	}
 	broker := s.stream.ListConsumers(ctx)
@@ -118,7 +118,7 @@ func (s *Service) teamStatus(ctx context.Context, entries []messageEntry, groups
 		}
 		worker.agent = agent
 		for _, coordinator := range agent.Coordinators {
-			if _, ok := coordinators[coordinator]; ok && !expectations[teamExpectationKey(coordinator, worker.name)].active(agent, now) {
+			if agents[coordinator].Role == "orchestrator" && !expectations[teamExpectationKey(coordinator, worker.name)].active(agent, now) {
 				teams[coordinator] = append(teams[coordinator], worker)
 				member[[2]string{worker.name, coordinator}] = true
 			}
@@ -129,6 +129,7 @@ func (s *Service) teamStatus(ctx context.Context, entries []messageEntry, groups
 	replied := make(map[[3]string]bool)
 	sections := make(map[string][]messageRecord)
 	grouped := make(map[string]bool)
+	helds := make(map[string]map[string]time.Time)
 	for _, group := range groups {
 		for _, entry := range group {
 			grouped[entry.record.Envelope.ID] = true
@@ -139,6 +140,24 @@ func (s *Service) teamStatus(ctx context.Context, entries []messageEntry, groups
 		env := r.Envelope
 		if !r.TeamSlot.IsZero() {
 			sections[env.To] = append(sections[env.To], r)
+		}
+		if now.Before(r.HeldUntil) {
+			state, _, err := readState[messageState](ctx, s.state, "msg."+env.ID)
+			if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+				return nil, err
+			}
+			if agent, enrolled := agents[env.From]; state.State == "pending_pair" && enrolled && agent.conversational() {
+				if holds := helds[env.From]; holds == nil {
+					helds[env.From] = make(map[string]time.Time)
+					if _, ok := teams[env.From]; !ok {
+						teams[env.From] = nil
+					}
+				}
+				since := helds[env.From][env.To]
+				if since.IsZero() || r.AcceptedAt.Before(since) {
+					helds[env.From][env.To] = r.AcceptedAt
+				}
+			}
 		}
 		if env.Kind != "message" && env.Kind != "reply" {
 			continue
@@ -162,7 +181,7 @@ func (s *Service) teamStatus(ctx context.Context, entries []messageEntry, groups
 
 	var recipients []string
 	for name, team := range teams {
-		interval, err := deliveryInterval(coordinators[name].Delivery)
+		interval, err := deliveryInterval(agents[name].Delivery)
 		if err != nil {
 			return nil, err
 		}
@@ -195,6 +214,10 @@ func (s *Service) teamStatus(ctx context.Context, entries []messageEntry, groups
 			continue
 		}
 		section := renderTeamStatus(name, team, lastSent, latestOutgoing, replied, report, slot, now)
+		for _, recipient := range slices.Sorted(maps.Keys(helds[name])) {
+			section.body += fmt.Sprintf("\n  held  %s  since %s", recipient, teamTime(helds[name][recipient]))
+			section.noteworthy = true
+		}
 		stillOnly := !section.noteworthy && section.still && len(groups[name]) == 0
 		if len(groups[name]) == 0 && !section.noteworthy {
 			if !stillOnly || now.Before(report.StillOnlyAt.Add(time.Hour)) || stillContent(section.body) == report.StillContent {
