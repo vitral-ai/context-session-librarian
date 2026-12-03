@@ -1,0 +1,122 @@
+# CSL secrets protocol (v1)
+
+Wire format between the `csl secrets` kit and the `csl-secrets` service.
+Spec: `secrets-provisioning-spec.md` sections 6-9.
+
+## Transport
+
+- Request subject: `csl.<tenant>.ctl.secrets.<caller>`. The caller is the
+  NATS-authenticated agent; the service trusts the subject, nothing in the body.
+- Reply: the caller's private inbox (`_INBOX.csl.<tenant>.<caller>.*`), plain
+  NATS request/reply over the existing TLS.
+- Bodies are UTF-8 JSON objects. Unknown fields are ignored.
+- These subjects and replies are excluded from mirror, hub history, export and
+  audit bodies.
+
+## Requests
+
+Every request carries `v` (1) and `op`.
+
+| op | Fields | Mode needed |
+|---|---|---|
+| `list` | none | any assignment |
+| `get` | `secret`, `pub` | `use`, type `stored` |
+| `code` | `secret`, `pub` | `code` (or `use`), type `totp` / `received` / `person` |
+| `admin.role.put` | `role`, `grants: [{collection, mode}]`, `coordinator_assignable` | `admin` |
+| `admin.role.list` | none | `admin` |
+| `admin.role.delete` | `role` | `admin` |
+| `admin.assign.add` | `identity`, `role`, `until?` (RFC 3339) | `admin` |
+| `admin.assign.remove` | `identity`, `role` | `admin` |
+| `admin.assign.list` | `identity?` | `admin` |
+| `admin.put.key` | `secret` | `admin` (ingestion) |
+| `admin.put` / `admin.rotate` | `secret`, `tags`, `pub_in`, `sealed_in` | `admin` (ingestion) |
+| `admin.tag` | `secret`, `tags` | `admin` |
+
+Admin ops without admin rights are refused with `wrong_mode`. Ingestion and
+`admin.tag` are allowed for the owner, a delegate, or a caller with `admin`
+mode on every collection of the secret.
+
+`pub` is the kit's ephemeral X25519 public key, 32 bytes, standard base64
+with padding. One fresh key per request; the kit never reuses or stores it.
+
+## Sealed replies (`get`, `code`)
+
+Algorithm: NaCl sealed box (`crypto_box_seal`: X25519 + XSalsa20-Poly1305 with
+an ephemeral sender key). Python: `nacl.public.SealedBox`. Go:
+`golang.org/x/crypto/nacl/box.SealAnonymous` / `OpenAnonymous`.
+
+Reply:
+
+```json
+{"v": 1, "secret": "<name>", "sealed": "<base64 sealed box>"}
+```
+
+Sealed plaintext (JSON, UTF-8):
+
+```json
+{"secret": "<name>", "pub": "<the request's pub>", "kind": "stored|totp|received|person",
+ "value": "<value or code>", "expires_at": "<RFC 3339, codes only>"}
+```
+
+The kit refuses the reply unless `secret` and `pub` inside the plaintext equal
+the request's, so a reply sealed for another request or secret is useless.
+
+`received` and `person` codes: the immediate reply is unsealed
+`{"v": 1, "secret": ..., "request_id": "<uuid>", "pending": true}`. The code
+arrives later on the caller's inbox subject
+`_INBOX.csl.<tenant>.<caller>.secrets.<request_id>` as a sealed reply sealed to
+the same `pub`. (Phase D; the kit keeps the private key in memory only while it
+waits, bounded.)
+
+## Ingestion (`admin.put`)
+
+The value must not cross NATS in plaintext either. Two steps:
+
+1. `{"op": "admin.put.key", "secret": ...}` returns `{"pub_in": ..., "ttl_s": 60}`,
+   an ephemeral service key held in memory for that caller and secret only.
+2. `{"op": "admin.put", "secret", "tags", "pub_in", "sealed_in"}` where
+   `sealed_in` is the sealed box, to `pub_in`, of
+   `{"secret": ..., "pub_in": ..., "value": ...}`. The service checks the
+   binding, uses the key once and drops it. `admin.rotate` is the same with a
+   new value and no `tags`.
+
+## Refusals
+
+```json
+{"error": "<code>", "message": "<one line, never a value>"}
+```
+
+| code | Meaning |
+|---|---|
+| `not_assigned` | No current assignment grants this secret's collection |
+| `wrong_mode` | Assigned, but not with the mode this op needs |
+| `unknown_secret` | No such secret in any collection visible to the caller |
+| `wrong_type` | e.g. `get` on a `totp` secret |
+| `channel_not_connected` | The secret's factor channel has no backend yet |
+| `revoked` | The caller is unknown to the registry or revoked |
+| `bad_request` | Malformed body, bad `pub` |
+| `unavailable` | Vault or state read failed; retry later |
+
+`unknown_secret` and `not_assigned` may be merged by the service to avoid
+revealing names; the kit prints either the same way.
+
+## TOTP secrets
+
+The stored value is a base32 seed or an `otpauth://` URI. Optional tags
+`digits`, `period`, `algorithm` (defaults 6 / 30 / SHA1); URI parameters win.
+The service computes the code (RFC 6238); the seed never leaves it.
+
+## `list` reply
+
+```json
+{"v": 1, "secrets": [{"name": "...", "type": "stored", "provider": "google",
+  "account": "...", "step": "password", "usage": "...", "channel": null,
+  "collections": ["..."], "modes": ["use"]}]}
+```
+
+## Test vector
+
+`tests/fixtures/secrets_protocol_vector.json` holds a fixed recipient private
+key, a sealed reply produced by the Go service code, and the expected plaintext
+(a fake value). Both test suites open it; the Go suite also opens one produced
+by PyNaCl.
