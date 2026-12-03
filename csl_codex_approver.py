@@ -93,6 +93,10 @@ class PlanSecrets:
             raise BridgeError(f'Expected one openai {step} secret for the approver, found {len(matches)}')
         return matches[0]
 
+    def has(self, step):
+        """Whether a secret exists for step (dev accounts may have no 2FA, so no totp row)."""
+        return any(row.get('step') == step for row in self.rows())
+
     def account(self):
         account = self.by_step('password').get('account')
         if not isinstance(account, str) or '@' not in account:
@@ -162,6 +166,9 @@ class Approver:
                 if seen.count(kind) > 2:
                     await self.keep_evidence(page, request_id, kind)
                     return 'failed', f'{kind}_repeated'
+                if rule.get('step') and not self.secrets.has(rule['step']):
+                    # No stored secret for this step (e.g. 2FA on an account without a totp row): a person decides.
+                    return 'person_needed', f'{kind}_no_secret'
                 await self.act(page, rule, code)
                 await page.settle(PAGE_SETTLE)
             return 'failed', 'too_many_steps'
