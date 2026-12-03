@@ -613,9 +613,11 @@ codex -C /path/to/project "$(cat ~/.codex/session_cuts/some-cut.md)"
 On a matched NATS client and control server, choose the kind by what the message does.
 
 - **Task** is the default for work, progress, and reports. It uses the orchestrator digest and reaches workers immediately.
-- **Urgent** is an exception for a blocker, a needed approval, security, or a failed operation. Use `--urgent --reason`; the hourly limit applies.
+- **Urgent** is an exception for a blocker, a needed approval, security, or a failed operation. Use `--urgent --reason blocked|approval|security|failure`. The hourly limit applies. Use `--note "short explanation"` to put context above the message the recipient sees.
 - **Dialog** is for alignment, conversation, and immediate decisions. Use `csl send --dialog` or `csl reply <id> --dialog` with the usual sender, target and text. It delivers immediately in both directions. It has no topic, open or close step, required reason, or hourly limit.
 
 A bare reply inherits dialog. Use `--task` to return a reply to task delivery. `--now` is an alias of `--dialog`. The send receipt reports the effective `kind`.
 
 Add `--agreed "one-line summary"` to a dialog message to record a decision with that message. `csl agents history --agreed` lists retained decisions visible to your endpoint, with optional `--with`, `--since`, or `--last`.
+
+Use `csl agents delivery AGENT immediate` or `csl agents delivery AGENT grouped:15` to set and read back an agent's mode. The agent or one of its coordinators can run it using their own enrollment. Comms-orchestrator can use the scoped owner route with `--delegate-creds PATH --nats-config PATH`. A successful result includes the agent name and the mode confirmed by readback.

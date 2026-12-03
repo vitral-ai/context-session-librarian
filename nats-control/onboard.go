@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nats-io/jwt/v2"
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/nats-io/nkeys"
 )
@@ -33,6 +34,7 @@ type enrollmentResult struct {
 	SourceResumeSafe bool   `json:"source_resume_safe,omitempty"`
 	State            string `json:"state"`
 	Step             string `json:"step"`
+	Detail           string `json:"detail,omitempty"`
 	ApprovalLine     string `json:"approval_line,omitempty"`
 	Hierarchy        string `json:"hierarchy,omitempty"`
 }
@@ -110,23 +112,97 @@ func (s *Service) requestEnrollment(ctx context.Context, caller string, agent Ag
 }
 
 func (s *Service) provision(ctx context.Context, machine string, request provisionRequest) bool {
+	ok, _ := s.provisionStep(ctx, machine, request)
+	return ok
+}
+
+// provisionStep sends one request to the machine adapter and returns the
+// machine's own failure step, so a failed enrollment names it.
+func (s *Service) provisionStep(ctx context.Context, machine string, request provisionRequest) (bool, string) {
 	if s.config.ProvisionConn == nil || !provisionMachineName.MatchString(machine) {
-		return false
+		return false, "machine_adapter"
 	}
 	call, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	body, err := json.Marshal(request)
 	if err != nil {
-		return false
+		return false, "encode"
 	}
 	defer clear(body)
 	response, err := s.config.ProvisionConn.RequestWithContext(call, s.subject("adapter."+machine+".provision"), body)
-	if err != nil {
-		return false
+	if errors.Is(err, nats.ErrNoResponders) {
+		return false, "machine_unreachable"
 	}
-	var result struct{ State string }
-	return json.Unmarshal(response.Data, &result) == nil && result.State == "ready"
+	if err != nil {
+		return false, "provisioning_unconfirmed"
+	}
+	var result struct{ State, Step string }
+	if json.Unmarshal(response.Data, &result) != nil {
+		return false, "machine_reply"
+	}
+	return result.State == "ready", result.Step
 }
+
+// Machine replies that mean "not now": the adapter is still applying an
+// earlier request, its reply was lost, or its subscription is reconnecting.
+// Requests are idempotent for the same name, session and credential.
+var transientProvisionSteps = map[string]bool{
+	"machine_busy": true, "provisioning_unconfirmed": true, "machine_unreachable": true,
+}
+
+const provisionRetryDelay = 500 * time.Millisecond
+
+// A machine with no provision subscriber at all is retried only long enough
+// to cover the adapter's resubscribe delay.
+const unreachableRetryWindow = 5 * time.Second
+
+func (s *Service) provisionRetry(ctx context.Context, machine string, request provisionRequest) (bool, string) {
+	ok, step, _ := s.provisionAttempts(ctx, machine, request)
+	return ok, step
+}
+
+// provisionAttempts also reports whether any attempt may have reached the
+// machine, so a rollback knows whether a mapping can exist there.
+func (s *Service) provisionAttempts(ctx context.Context, machine string, request provisionRequest) (bool, string, bool) {
+	unreachableSince := time.Time{}
+	reached := false
+	for {
+		ok, step := s.provisionStep(ctx, machine, request)
+		reached = reached || step != "machine_unreachable"
+		if ok || !transientProvisionSteps[step] {
+			return ok, step, reached
+		}
+		if step != "machine_unreachable" {
+			unreachableSince = time.Time{}
+		} else if unreachableSince.IsZero() {
+			unreachableSince = time.Now()
+		} else if time.Since(unreachableSince) > unreachableRetryWindow {
+			return false, step, reached
+		}
+		select {
+		case <-ctx.Done():
+			return false, step, reached
+		case <-time.After(provisionRetryDelay):
+		}
+	}
+}
+
+// lockEnrollment waits for the enrollment lock instead of refusing, so
+// several onboards in a row need no spacing by the caller.
+func (s *Service) lockEnrollment(ctx context.Context) bool {
+	for !s.enrollmentMu.TryLock() {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	return true
+}
+
+// rollbackReserve is kept out of the step deadline so a failed enrollment
+// can still be undone before the caller's request times out.
+const rollbackReserve = 15 * time.Second
 
 func (s *Service) enrollment(ctx context.Context, body []byte) (enrollmentResult, error) {
 	return s.enrollmentAs(ctx, body, "owner")
@@ -141,7 +217,7 @@ func (s *Service) enrollmentAs(ctx context.Context, body []byte, actor string) (
 	if s.config.ProvisionConn == nil {
 		return failed("machine_adapter"), nil
 	}
-	if !s.enrollmentMu.TryLock() {
+	if !s.lockEnrollment(ctx) {
 		return failed("enrollment_in_progress"), nil
 	}
 	defer s.enrollmentMu.Unlock()
@@ -158,8 +234,11 @@ func (s *Service) enrollmentAs(ctx context.Context, body []byte, actor string) (
 		if err != nil {
 			return failed("revoke"), nil
 		}
-		if !s.provision(ctx, agent.Machine, provisionRequest{Action: "offboard", Name: request.Name, CLI: agent.CLI}) {
-			return failed("remove_mapping"), nil
+		// A machine without provisioning removes its own mapping (CLI side).
+		if !s.unprovisioned(agent.Machine) {
+			if ok, step := s.provisionRetry(ctx, agent.Machine, provisionRequest{Action: "offboard", Name: request.Name, CLI: agent.CLI}); !ok {
+				return enrollmentResult{State: "failed", Step: "remove_mapping", Detail: step}, nil
+			}
 		}
 		if !awaitEnrollment(ctx, func() (bool, error) {
 			record, _, err := readState[revocation](ctx, s.state, "revoked."+request.Name)
@@ -169,36 +248,59 @@ func (s *Service) enrollmentAs(ctx context.Context, body []byte, actor string) (
 		}
 		return enrollmentResult{State: "offboarded", Step: "complete"}, nil
 	}
-	cred, step := s.registerEnrollment(ctx, request, actor)
+	work, cancel := context.WithCancel(ctx)
+	if deadline, ok := ctx.Deadline(); ok {
+		work, cancel = context.WithDeadline(ctx, deadline.Add(-rollbackReserve))
+	}
+	defer cancel()
+	cred, created, step := s.registerEnrollment(work, request)
 	if step != "" {
 		return failed(step), nil
 	}
-	if !s.provision(ctx, request.Machine, provisionRequest{
+	installed := false
+	fail := func(step, detail string) (enrollmentResult, error) {
+		result := enrollmentResult{State: "failed", Step: step, Detail: detail}
+		if created {
+			undo, stop := context.WithTimeout(context.WithoutCancel(ctx), rollbackReserve)
+			defer stop()
+			if !s.abandonEnrollment(undo, request, cred, installed) {
+				result.Detail = strings.TrimPrefix(detail+"; rollback incomplete", "; ")
+			}
+		}
+		return result, nil
+	}
+	ok, detail, reached := s.provisionAttempts(work, request.Machine, provisionRequest{
 		Action: "onboard", Name: request.Name, CLI: request.CLI, Thread: request.Thread, JWT: cred.JWT, Seed: cred.Seed,
-	}) {
-		return failed("install_mapping"), nil
+	})
+	// A machine that no attempt reached has nothing to remove.
+	installed = reached
+	if !ok {
+		return fail("install_mapping", detail)
 	}
 	// Each issuance has its own witness. An ACK from an older installation
 	// cannot satisfy a retried enrollment.
 	issued, err := jwt.DecodeUserClaims(cred.JWT)
 	if err != nil {
-		return failed("register"), nil
+		return fail("register", "")
 	}
 	id := enrollmentTestID(request.Name, request.Thread, issued.Subject)
 	s.mu.Lock()
-	err = s.activeAgent(ctx, request.Name)
+	err = s.activeAgent(work, request.Name)
 	if err == nil {
-		err = s.publishEnrollmentTest(ctx, id, request.Name, issued.Subject)
+		err = s.publishEnrollmentTest(work, id, request.Name, issued.Subject)
 	}
 	s.mu.Unlock()
 	if err != nil {
-		return failed("delivery_test"), nil
+		return fail("delivery_test", "")
 	}
-	if !awaitEnrollment(ctx, func() (bool, error) {
-		state, _, err := readState[messageState](ctx, s.state, "msg."+id)
+	if !awaitEnrollment(work, func() (bool, error) {
+		state, _, err := readState[messageState](work, s.state, "msg."+id)
 		return state.State == "acked", err
 	}) {
-		return failed("delivery_ack"), nil
+		return fail("delivery_ack", "")
+	}
+	if step := s.enrollmentPairs(work, request, actor); step != "" {
+		return fail(step, "")
 	}
 	return enrollmentResult{State: "onboarded", Step: "complete", Hierarchy: "~/agent-notes/AGENTS-HIERARCHY.md"}, nil
 }
@@ -280,33 +382,144 @@ func awaitEnrollment(ctx context.Context, check func() (bool, error)) bool {
 	}
 }
 
-func (s *Service) registerEnrollment(ctx context.Context, request enrollmentRequest, actor string) (credentials, string) {
+// registerEnrollment writes the agent record and issues its credential.
+// created reports a new record, which a later failure removes again.
+func (s *Service) registerEnrollment(ctx context.Context, request enrollmentRequest) (credentials, bool, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.validateEnrollment(ctx, request); err != nil {
-		return credentials{}, "validate"
+		return credentials{}, false, "validate"
 	}
-	peers := slices.Clone(request.Pairs)
-	slices.Sort(peers)
-	peers = slices.Compact(peers)
-	if len(peers) > 0 && (s.config.VerifyPairs == nil || s.config.VerifyPairs(ctx, nil) != nil) {
-		return credentials{}, "pair_readback"
+	if len(s.missingPairs(ctx, request)) > 0 && (s.config.VerifyPairs == nil || s.config.VerifyPairs(ctx, nil) != nil) {
+		return credentials{}, false, "pair_readback"
 	}
+	_, _, err := readState[Agent](ctx, s.state, "agent."+request.Name)
+	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+		return credentials{}, false, "register"
+	}
+	created := errors.Is(err, jetstream.ErrKeyNotFound)
 	coordinators := []string{request.Coordinator}
 	result, err := s.register(ctx, adminRequest{
 		Name: request.Name, CLI: request.CLI, Machine: request.Machine, Role: "worker", Coordinators: &coordinators,
 	})
-	if err != nil {
-		return credentials{}, "register"
+	cred, ok := result.(credentials)
+	if err != nil || !ok {
+		if created {
+			s.removeAgentRecord(ctx, request.Name)
+		}
+		return credentials{}, false, "register"
 	}
-	for _, peer := range peers {
-		if _, err := s.pairsAs(ctx, "owner", "", actor, pairRequest{Action: "allow", A: request.Name, B: peer}); err != nil {
-			return credentials{}, "pair_readback"
+	return cred, created, ""
+}
+
+// enrollmentPeers is the requested pairs plus the coordinator pair, which
+// every enrolled worker needs and so is always allowed.
+func enrollmentPeers(request enrollmentRequest) []string {
+	peers := append(slices.Clone(request.Pairs), request.Coordinator)
+	slices.Sort(peers)
+	return slices.Compact(peers)
+}
+
+func (s *Service) missingPairs(ctx context.Context, request enrollmentRequest) []string {
+	var missing []string
+	for _, peer := range enrollmentPeers(request) {
+		there, _, _, err := s.pairAllowed(ctx, request.Name, peer)
+		back, _, _, errBack := s.pairAllowed(ctx, peer, request.Name)
+		if err != nil || errBack != nil || !there || !back {
+			missing = append(missing, peer)
 		}
 	}
-	cred, ok := result.(credentials)
-	if !ok {
-		return credentials{}, "register"
+	return missing
+}
+
+// enrollmentPairs runs after the delivery ACK, so a failed install or test
+// never leaves pairs for an agent that does not exist.
+func (s *Service) enrollmentPairs(ctx context.Context, request enrollmentRequest, actor string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, peer := range s.missingPairs(ctx, request) {
+		if _, err := s.pairsAs(ctx, "owner", "", actor, pairRequest{Action: "allow", A: request.Name, B: peer}); err != nil {
+			return "pair_readback"
+		}
 	}
-	return cred, ""
+	return ""
+}
+
+// abandonEnrollment undoes a new registration whose later step failed: the
+// machine mapping, the issued credential, any pairs, and the agent record.
+// The name stays usable for a retry; it is not added to revoked.*.
+func (s *Service) abandonEnrollment(ctx context.Context, request enrollmentRequest, cred credentials, installed bool) bool {
+	complete := true
+	if installed {
+		if ok, _ := s.provisionRetry(ctx, request.Machine, provisionRequest{Action: "offboard", Name: request.Name, CLI: request.CLI}); !ok {
+			complete = false
+		}
+	}
+	issued, err := jwt.DecodeUserClaims(cred.JWT)
+	if err != nil {
+		return false
+	}
+	key := issued.Subject
+	cutoff := time.Unix(issued.IssuedAt, 0).UTC()
+	if s.config.RevokeUsers == nil || s.revokeBatch(ctx, []string{key}, cutoff) != nil {
+		// Keep the credential records so the owner can still revoke the key.
+		s.config.Logger.Warn("abandoned enrollment credential not revoked", "tenant", s.config.Tenant, "agent", request.Name)
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.abandonEnrollmentTest(ctx, enrollmentTestID(request.Name, request.Thread, key)) {
+		complete = false
+	}
+	for _, peer := range enrollmentPeers(request) {
+		for _, pair := range []string{"pair." + request.Name + "." + peer, "pair." + peer + "." + request.Name, pairWriteKey(request.Name, peer)} {
+			if err := s.state.Delete(ctx, pair); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+				complete = false
+			}
+		}
+	}
+	for _, record := range []string{"credential." + request.Name + "." + key, "credential_issued." + request.Name + "." + key} {
+		if err := s.state.Delete(ctx, record); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+			complete = false
+		}
+	}
+	if !s.removeAgentRecord(ctx, request.Name) {
+		complete = false
+	}
+	s.config.Logger.Info("control enrollment abandoned", "tenant", s.config.Tenant, "agent", request.Name, "complete", complete)
+	return complete
+}
+
+// abandonEnrollmentTest retires an unacknowledged delivery test, so it is
+// neither redelivered nor usable as a witness later.
+func (s *Service) abandonEnrollmentTest(ctx context.Context, id string) bool {
+	record, revision, err := readState[messageRecord](ctx, s.state, "message."+id)
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		return true
+	}
+	if err != nil {
+		return false
+	}
+	if !record.OnboardAbandoned {
+		record.OnboardAbandoned = true
+		if _, err := s.writeExpiring(ctx, "message."+id, record, revision, messageAge); err != nil {
+			return false
+		}
+	}
+	state, _, err := readState[messageState](ctx, s.state, "msg."+id)
+	if err == nil && state.State != "acked" && state.State != "dropped" {
+		return s.markDropped(ctx, id, s.clock().UTC()) == nil
+	}
+	return err == nil || errors.Is(err, jetstream.ErrKeyNotFound)
+}
+
+func (s *Service) removeAgentRecord(ctx context.Context, name string) bool {
+	ok := true
+	if err := s.stream.DeleteConsumer(ctx, "agent-"+name); err != nil && !errors.Is(err, jetstream.ErrConsumerNotFound) {
+		ok = false
+	}
+	if err := s.state.Delete(ctx, "agent."+name); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+		ok = false
+	}
+	return ok
 }

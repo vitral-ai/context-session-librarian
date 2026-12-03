@@ -3180,7 +3180,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
+    from csl_secrets_kit import split_command
+    argv, command = split_command(list(sys.argv[1:] if argv is None else argv))
     args = parser.parse_args(argv)
+    if command is not None:
+        args.command = command
     args.func(args)
     return 0
 

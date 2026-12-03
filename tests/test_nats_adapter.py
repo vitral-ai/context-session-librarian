@@ -1151,6 +1151,38 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.store.rows('SELECT id FROM nats_outbox WHERE id=?', (mid,)), [])
             self.client.send.assert_not_awaited()
 
+    def test_invalid_urgent_reason_fails_before_resolving_reply_or_sending(self):
+        argv = ['reply', self.id[:8], '--nats-config', str(self.config_path), '--from', 'alice',
+                '--urgent', '--reason', 'other', '--text', 'Fix the queue', '--note', 'The test failed.']
+        with (patch('csl_agents.nats_source') as source,
+              patch.object(Client, 'connect_active', new=AsyncMock()) as connect):
+            with self.assertRaisesRegex(SystemExit, 'Allowed values: blocked, approval, security, failure') as error:
+                main(argv)
+        source.assert_not_called()
+        connect.assert_not_awaited()
+        self.assertIn('): csl reply ' + self.id[:8], str(error.exception))
+        self.assertIn('--text=Fix the queue', str(error.exception))
+        self.assertIn('--note=The test failed.', str(error.exception))
+        self.assertIn('CSL_URGENT_REASON', str(error.exception))
+
+    def test_urgent_note_uses_existing_recipient_rendering_and_retry_wire(self):
+        settings = {'tenant': 'vi', 'connector_home': self.home, 'agents': {'alice': {'session': self.thread}}}
+        self.client.send = AsyncMock(return_value={'id': self.id, 'state': 'queued', 'kind': 'urgent'})
+        self.client.request = AsyncMock(return_value={'ids': [], 'count': 0})
+        self.connection.close = AsyncMock()
+        argv = ['send', '--from', 'alice', '--to', 'bob', '--nats-config', str(self.config_path),
+                '--id', self.id, '--urgent', '--text', 'Review the pending change.', '--note', 'Approval is needed.']
+        with (patch('csl_nats.config', return_value=settings),
+              patch.object(Client, 'connect_active', new=AsyncMock(return_value=self.client)),
+              patch('sys.stdout', new_callable=io.StringIO), patch('sys.stderr', new_callable=io.StringIO)):
+            self.assertEqual(main([*argv, '--reason', 'approval']), 0)
+            self.assertEqual(main([*argv, '--reason', 'needs_approval']), 0)
+        first, second = [call.args[0] for call in self.client.send.await_args_list]
+        self.assertEqual(first, second)
+        self.assertEqual(first['reason'], 'needs_approval')
+        from csl_nats import message_text
+        self.assertIn('Note: Approval is needed.\n\nReview the pending change.', message_text(first, self.config_path))
+
     async def test_replied_replay_preserves_sender_times_and_settles_outbox(self):
         envelope = {'id': self.id, 'from': 'alice', 'to': 'bob', 'created_at': '2026-01-01T00:00:00Z',
                     'client_version': '0.5.5'}

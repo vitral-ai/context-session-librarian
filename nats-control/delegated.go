@@ -52,13 +52,16 @@ func (s *Service) handleDelegated(msg *nats.Msg) {
 		s.mu.Unlock()
 		ok = err == nil
 	}
-	s.auditDelegated(actor, header.Action, header.Name, step, ok)
+	s.auditDelegated(actor, header.Action, header.Name, step, ok, issueAuditMachine(header.Action, msg.Data))
 	s.respond(msg, header.Action, response, err)
 }
 
-func (s *Service) auditDelegated(actor, action, agent, step string, success bool) {
-	s.config.Logger.Info("control delegated action", "tenant", s.config.Tenant, "actor", actor,
-		"action", action, "agent", agent, "step", step, "success", success)
+func (s *Service) auditDelegated(actor, action, agent, step string, success bool, machine ...string) {
+	args := []any{"tenant", s.config.Tenant, "actor", actor, "action", action, "agent", agent, "step", step, "success", success}
+	if len(machine) > 0 && machine[0] != "" {
+		args = append(args, "machine", machine[0])
+	}
+	s.config.Logger.Info("control delegated action", args...)
 }
 
 func (s *Service) delegatedAuthority(ctx context.Context, caller string) error {
@@ -74,7 +77,9 @@ func (s *Service) delegatedAuthority(ctx context.Context, caller string) error {
 
 func (s *Service) delegatedOperation(ctx context.Context, actor, action string, body []byte) (any, error) {
 	switch action {
-	case "pairs", "set-coordinators", "versions", "revoke", "move-retain-findings", "drain", "check":
+	case "delivery":
+		return s.deliverySettings(ctx, "owner", body)
+	case "pairs", "set-coordinators", "versions", "revoke", "move-retain-findings", "drain", "check", "role":
 		var request adminRequest
 		if err := decode(body, &request); err != nil {
 			return nil, err
@@ -89,6 +94,15 @@ func (s *Service) delegatedOperation(ctx context.Context, actor, action string, 
 			return nil, invalid("delegated version policy requires both versions")
 		}
 		return s.adminAs(ctx, body, actor)
+	case "issue", "issue-check":
+		var request issueRequest
+		if err := decode(body, &request); err != nil {
+			return nil, err
+		}
+		if action == "issue" {
+			return s.issueDelegated(ctx, actor, request)
+		}
+		return s.issueCheck(ctx, request)
 	case "set-reviewer":
 		var request struct {
 			Action      string `json:"action"`

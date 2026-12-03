@@ -1355,11 +1355,18 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
         uninvoked = partial(codex_uninvoked, connector.store, thread)
     next_renewal = 0
     prepare_outbox(connector.store)
+    def beat():
+        if drain is not None:
+            drain.beat = time.monotonic()
+
     while not stopping():
+        beat()
         client = None
         progress = None
         try:
             client = await Client.connect_active(settings, agent)
+            if drain is not None:
+                drain.loop, drain.connection = asyncio.get_running_loop(), client.connection
             inbox = await client.pull()
             hierarchy = HierarchySubscription(client, Hierarchy(
                 Path.home() / 'agent-notes' / 'AGENTS-HIERARCHY.md', settings['tenant']))
@@ -1371,6 +1378,7 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
             progress = asyncio.create_task((pending or codex_pending).refresh(errors))
             next_recovery = next_wake = 0
             while not stopping() and not client.connection.is_closed:
+                beat()
                 if codex_pending:
                     await codex_pending.settle(client, ledger, deliver, woken_ids, check_probe, errors, stopping,
                                                recover=recover, uninvoked=uninvoked)
@@ -1447,6 +1455,28 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
             await asyncio.to_thread(stop.wait, 5)
 
 
+def local_receivers(connector, settings, *, quiet=()):
+    """Configured receivers whose local binding is valid; others are quarantined."""
+    healthy = {}
+    for agent, endpoint in settings['agents'].items():
+        try:
+            if endpoint.get('cli') == 'claude':
+                store = Store(endpoint['mailbox_home'])
+                try:
+                    ClaudeInbox(store, settings['tenant'], agent, endpoint['session'])
+                finally:
+                    store.close()
+            elif connector.agents.get(agent) != endpoint['session']:
+                raise BridgeError('NATS registration does not match the local thread')
+        except (BridgeError, OSError, sqlite3.Error) as error:
+            if agent not in quiet:
+                LOG.warning('Quarantined NATS receiver %s after local binding validation (%s)',
+                            agent, type(error).__name__)
+            continue
+        healthy[agent] = endpoint
+    return healthy
+
+
 def start(connector, config_path):
     from csl_nats_hierarchy import install_instructions
 
@@ -1466,23 +1496,7 @@ def start(connector, config_path):
     machine = Machine(receivers, machine_config) if machine_config else None
     failed = machine.resume_pending() if machine else ()
     settings = config(config_path, excluded_agents=failed, quarantine=True)
-    healthy = {}
-    for agent, endpoint in settings['agents'].items():
-        try:
-            if endpoint.get('cli') == 'claude':
-                store = Store(endpoint['mailbox_home'])
-                try:
-                    ClaudeInbox(store, settings['tenant'], agent, endpoint['session'])
-                finally:
-                    store.close()
-            elif connector.agents.get(agent) != endpoint['session']:
-                raise BridgeError('NATS registration does not match the local thread')
-        except (BridgeError, OSError, sqlite3.Error) as error:
-            LOG.warning('Quarantined NATS receiver %s after local binding validation (%s)',
-                        agent, type(error).__name__)
-            continue
-        healthy[agent] = endpoint
-
+    healthy = local_receivers(connector, settings)
     settings['agents'] = healthy
     try:
         install_instructions()
@@ -1490,6 +1504,7 @@ def start(connector, config_path):
         LOG.warning('Could not install the CSL hierarchy instructions in Codex AGENTS.md (%s)', type(error).__name__)
     for agent, endpoint in healthy.items():
         receivers.start(settings, agent, endpoint)
+    connector.spawn(receivers.supervise)
     if machine:
         connector.spawn(lambda: asyncio.run(provision_loop(machine, settings)))
 
@@ -1653,6 +1668,11 @@ def send_command(args):
             text = data.decode('utf-8')
         except UnicodeError:
             raise BridgeError('NATS message body must be UTF-8') from None
+    note = getattr(args, 'note', None)
+    if note is not None:
+        if not note.strip():
+            raise BridgeError('--note requires nonempty text')
+        text = f'Note: {note}\n\n{text}'
     body_text(text)
     if contains_findings(text):
         raise BridgeError('Possible secrets detected; select redacted text before sending')
@@ -1676,7 +1696,8 @@ def send_command(args):
                 'created_at': datetime.now(timezone.utc).isoformat(), 'body': text,
                 'client_version': build_version(), 'attachments': [], 'items': []}
     if reason:
-        envelope['reason'] = reason
+        from csl_agents import URGENT_REASONS
+        envelope['reason'] = URGENT_REASONS.get(reason, reason)
     # Legacy urgency "now" is the wire spelling of explicit dialog. Keep it
     # byte-compatible with saved sends. Unflagged replies inherit on control.
     if task:

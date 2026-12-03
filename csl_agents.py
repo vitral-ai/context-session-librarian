@@ -14,7 +14,42 @@ import urllib.error
 import urllib.request
 import uuid
 
-from csl_bridge_store import BridgeError, decode, encode, identifier, message_header, message_selector, name
+from csl_bridge_store import BridgeError, contains_findings, decode, encode, identifier, message_header, message_selector, name
+
+
+URGENT_REASONS = {
+    'blocked': 'blocked',
+    'approval': 'needs_approval',
+    'security': 'security',
+    'failure': 'operation_failed',
+}
+
+
+def validate_urgent_reason(args):
+    reason = args.reason
+    if reason is None or reason in URGENT_REASONS or reason in URGENT_REASONS.values():
+        return
+    retry = ['csl', 'reply' if args.is_reply else 'send']
+    if args.is_reply and args.message_id:
+        retry.append(args.message_id)
+    for option, attr in (('from', 'source'), ('to', 'to'), ('in-reply-to', 'in_reply_to'),
+                         ('id', 'id'), ('nats-config', 'nats_config'), ('hub-config', 'hub_config')):
+        if (value := getattr(args, attr, None)) is not None:
+            retry.append(f'--{option}={value}')
+    for file_id in args.attach:
+        retry.append(f'--attach={file_id}')
+    if args.again:
+        retry.append('--again')
+    if args.text is None:
+        retry.append(f'--text-file={args.text_file}')
+    safe_retry = shlex.join(retry)
+    for option, value in (('text', args.text), ('note', args.note)):
+        if value is not None:
+            safe_retry += (f' --{option}="${{CSL_RETRY_{option.upper()}:?use the original value}}"'
+                           if contains_findings(value) else ' ' + shlex.quote(f'--{option}={value}'))
+    raise BridgeError('Invalid --reason. Allowed values: ' + ', '.join(URGENT_REASONS) +
+                      '\nRetry (set CSL_URGENT_REASON to one of those values): ' + safe_retry +
+                      ' --urgent --reason "${CSL_URGENT_REASON:?choose an allowed reason}"')
 
 
 def frame_message(source, task, session, text):
@@ -403,6 +438,18 @@ def _execute(args):
             raise BridgeError('--retain-secret-findings requires the configured direct SSH move')
         if args.owner_creds or args.delegate_creds or args.confirm_target_closed:
             raise BridgeError('Direct move credentials require --move-config')
+    if args.hub_action == 'pairs' and (args.pair_action or args.mesh or args.each or args.with_):
+        from csl_agents_ops import pairs_command
+        return pairs_command(args)
+    if args.hub_action == 'pairs' and (args.owner_creds or args.delegate_creds):
+        raise BridgeError('Listing pairs uses your own enrollment; drop --owner-creds/--delegate-creds')
+    if args.hub_action in ('coordinator', 'role', 'doctor', 'open'):
+        import csl_agents_ops
+        return getattr(csl_agents_ops, args.hub_action + '_command')(args)
+    if args.hub_action in ('status', 'list') and (args.owner_creds or args.delegate_creds or args.team
+                                                  or args.machine):
+        from csl_agents_ops import status_command
+        return status_command(args)
     if args.hub_action in ('onboard', 'offboard', 'rebind'):
         from csl_nats_enrollment import execute
         return execute(args)
@@ -414,7 +461,7 @@ def _execute(args):
         args.hub_action = 'status'
     nats_tool = ((args.hub_action == 'status' and hub_config is None and getattr(args, 'owner', None) is None)
                  or args.hub_action in ('versions', 'close', 'complete', 'put', 'fetch', 'pairs', 'latest', 'watch',
-                                        'expect', 'move', 'check'))
+                                        'expect', 'move', 'check', 'delivery'))
     dual_tool = args.hub_action in ('history', 'allow', 'deny')
     if nats_tool or dual_tool or args.hub_action == 'status':
         if args.nats_config is not None and hub_config is not None:
@@ -435,6 +482,7 @@ def _execute(args):
         if args.since is not None:
             raise BridgeError('--since requires NATS history')
     if args.hub_action == 'send':
+        validate_urgent_reason(args)
         if args.id and not args.source and (args.nats_config is not None or hub_config is not None):
             raise BridgeError('Use --id with the original --from sender from the printed retry_from option')
         if args.nats_config is not None:
@@ -461,6 +509,8 @@ def _execute(args):
         return send_command(args)
     if getattr(args, 'urgent', False) or getattr(args, 'now', False) or getattr(args, 'reason', None):
         raise BridgeError('Urgency options require --nats-config')
+    if args.hub_action == 'send' and args.note is not None:
+        raise BridgeError('--note requires NATS messaging')
     if args.hub_action == 'send' and (args.task or args.agreed is not None):
         raise BridgeError('Message purpose options require --nats-config')
     if getattr(args, 'attach', []):
@@ -497,7 +547,6 @@ def _execute(args):
                        text=(reviewed_text(args.text_file, False) if args.text is None else args.text),
                        in_reply_to=reply)
         if args.text is not None:
-            from csl_bridge_store import contains_findings
             if contains_findings(args.text):
                 raise BridgeError('Possible secrets detected; select redacted text before sending')
         # Print the ID before networking: unknown outcomes are retried with this ID.
@@ -556,6 +605,14 @@ def add_commands(subparsers, _):
     pairs = sub.add_parser('pairs', help='List pairs you manage.')
     add_options(pairs)
     pairs.add_argument('--pending', action='store_true')
+    delivery = sub.add_parser('delivery', help='Set an agent delivery mode and read it back.')
+    add_options(delivery)
+    delivery.add_argument('name', metavar='AGENT')
+    delivery.add_argument('delivery', metavar='immediate|grouped:N')
+    delivery.add_argument('--delegate-creds', type=Path)
+    from csl_agents_ops import add_commands as add_ops, add_pair_shapes
+    add_pair_shapes(pairs)
+    add_ops(sub)
     latest = sub.add_parser('latest', help='Show the latest message for one or all counterparts.')
     add_options(latest)
     latest.add_argument('name', nargs='?', help='Show only this counterpart.')
@@ -612,7 +669,8 @@ def add_commands(subparsers, _):
                              help='Deliver a dialog message immediately in either direction.')
         purpose.add_argument('--task', action='store_true', help='Send as task work, including when replying to dialog.')
         send.add_argument('--agreed', metavar='SUMMARY', help='Record a one-line decision on a dialog message.')
-        send.add_argument('--reason', choices=('blocked', 'needs_approval', 'security', 'operation_failed'))
+        send.add_argument('--reason', help='Urgent reason: blocked, approval, security, or failure.')
+        send.add_argument('--note', help='Include a note above the message shown to the recipient.')
         send.add_argument('--again', action='store_true', help='Send a fresh message even if the body was sent in the last minute.')
         if action == 'reply':
             send.add_argument('message_id', nargs='?',
@@ -635,6 +693,8 @@ def add_commands(subparsers, _):
         add_options(control)
         if action == 'status':
             control.add_argument('--owner', help='Filter current Hub agents by coordinator.')
+            from csl_agents_ops import add_status_options
+            add_status_options(control)
         if action in ('close', 'complete'):
             control.add_argument('--with', dest='partner', required=action == 'close')
         if action == 'complete':

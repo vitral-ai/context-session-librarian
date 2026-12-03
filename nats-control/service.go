@@ -32,7 +32,10 @@ type Config struct {
 	VerifyPairs    func(context.Context, []PairReadback) error
 	ProvisionConn  *nats.Conn
 	RebindMachines []string
-	OwnerDelegate  string
+	// UnprovisionedMachines have no machine adapter (today: the laptop).
+	// Only for these may the owner delegate issue a credential directly.
+	UnprovisionedMachines []string
+	OwnerDelegate         string
 
 	DisableDeliveryExpiry bool
 	TelemetryPlacement    map[string]string
@@ -165,9 +168,16 @@ func (s *Service) Subscribe() ([]*nats.Subscription, error) {
 	return subscriptions, nil
 }
 
+// secretsVerb is served by the separate csl-secrets process. nats-control
+// subscribes ctl.*.* without a queue group, so it must stay silent on this verb.
+const secretsVerb = "secrets"
+
 func (s *Service) handleControl(msg *nats.Msg) {
 	tokens := strings.Split(msg.Subject, ".")
 	caller, verb := tokens[4], tokens[3]
+	if verb == secretsVerb {
+		return
+	}
 	if !agentName.MatchString(caller) ||
 		!strings.HasPrefix(msg.Reply, agentInboxPrefix(s.config.Tenant, caller)+".") {
 		return
@@ -310,20 +320,7 @@ func (s *Service) control(ctx context.Context, caller, verb string, body []byte)
 	case "set-reviewer":
 		return s.setReviewer(ctx, caller, agent, body)
 	case "settings":
-		var request struct {
-			Delivery string `json:"delivery"`
-		}
-		if err := decode(body, &request); err != nil {
-			return nil, err
-		}
-		if _, err := deliveryInterval(request.Delivery); err != nil {
-			return nil, invalid(err.Error())
-		}
-		agent.Delivery = request.Delivery
-		if err := writeState(ctx, s.state, "agent."+caller, agent, revision); err != nil {
-			return nil, err
-		}
-		return request, nil
+		return s.deliverySettings(ctx, caller, body)
 	case "close":
 		var request struct {
 			With string `json:"with"`

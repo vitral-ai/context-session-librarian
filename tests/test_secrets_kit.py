@@ -63,7 +63,11 @@ class FakeSession:
 def parse(*argv):
     parser = argparse.ArgumentParser()
     kit.add_commands(parser.add_subparsers(dest='command'))
-    return parser.parse_args(['secrets', *argv])
+    argv, command = kit.split_command(['secrets', *argv])
+    args = parser.parse_args(argv)
+    if command is not None:
+        args.command = command
+    return args
 
 
 def run(args, session, *, stdout=None):
@@ -216,6 +220,17 @@ class TerminalRefusalTests(unittest.TestCase):
         self.assertFalse(os.path.exists(path), err)
         self.assertFalse(os.path.exists(os.path.dirname(path)))
         self.assertNotIn(CANARY.encode(), err)
+
+    def test_split_command_any_option_order(self):
+        for argv in (['use', 's', '--env', 'T', '--', 'prog', '-c', 'x'],
+                     ['use', '--env', 'T', 's', '--', 'prog', '-c', 'x'],
+                     ['use', '--env', 'T', '--nats-config', '/c', 's', '--', 'prog', '-c', 'x']):
+            args = parse(*argv)
+            self.assertEqual((args.secret, args.env, args.command), ('s', 'T', ['prog', '-c', 'x']))
+        self.assertEqual(kit.split_command(['agents', 'send', '--', 'x']), (['agents', 'send', '--', 'x'], None))
+        self.assertEqual(kit.split_command(['agents', 'send', '--text', 'secrets', '--', 'x'])[1], None)
+        self.assertEqual(kit.split_command(['--db', '/d.db', 'secrets', 'use', 's', '--', 'x']),
+                         (['--db', '/d.db', 'secrets', 'use', 's'], ['x']))
 
     def test_code_may_print(self):
         out = io.StringIO()
