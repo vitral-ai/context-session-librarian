@@ -703,7 +703,7 @@ class MachineTests(unittest.TestCase):
                              'ready')
         store = Store(self.root / 'bridge')
         with store.transaction() as db:
-            db.execute('INSERT INTO nats_started_fork_panes VALUES (?,?,?)', ('laptop-fork', session, '%7'))
+            db.execute('INSERT INTO nats_started_fork_sessions VALUES (?,?,?)', ('laptop-fork', session, '%7'))
         store.close()
         fake = FakeProcesses(servers={'laptop-fork'}, processes={4242: '1000'})
         with fake.patches(), self.assertLogs('csl_nats_machine', 'WARNING') as logged:
@@ -828,7 +828,7 @@ class MachineTests(unittest.TestCase):
         self.assertFalse(any(call.args[0][-1] == 'kill-server' for call in run.call_args_list),
                          'a tmux server not running this fork is left alone')
         with self.store.transaction() as db:
-            db.execute('INSERT INTO nats_started_fork_panes VALUES (?,?,?)', ('lead-fork', reply['session'], '%7'))
+            db.execute('INSERT INTO nats_started_fork_sessions VALUES (?,?,?)', ('lead-fork', reply['session'], '%7'))
         fake = FakeProcesses(servers={'lead-fork'}, processes={4242: '1000'})
         with fake.patches(), self.assertLogs('csl_nats_machine', 'WARNING') as logged:
             self.assertEqual(self.machine.apply(encode({'action': 'fork_discard', 'name': 'lead-fork',
@@ -868,6 +868,22 @@ class MachineTests(unittest.TestCase):
         with self.assertLogs('csl_nats_machine', 'WARNING'):
             self.assertEqual(self.machine.report_started_fork('fork-a', session), notice, 'still reported on a retry')
         self.assertIsNone(self.machine.report_started_fork('untracked', str(uuid.uuid4())))
+        # The name is reused for a later fork: the earlier session keeps its protection.
+        later = str(uuid.uuid4())
+        with patch('shutil.which', which), FakeProcesses().patches():
+            self.machine.start_claude('fork-a', self.root / '.claude', later, str(self.root))
+        project = self.profile / 'projects' / '-reuse'
+        project.mkdir(parents=True)
+        earlier = project / (session + '.jsonl')
+        earlier.write_text('{}\n')
+        with self.store.transaction() as db:
+            db.execute('INSERT INTO nats_forked_profiles VALUES (?, ?)', (session, str(self.profile)))
+        with self.assertLogs('csl_nats_machine', 'WARNING'):
+            self.machine.discard_fork('fork-a', session)
+        self.assertTrue(earlier.exists(), 'a late discard of the earlier fork keeps its transcript after name reuse')
+        with self.assertLogs('csl_nats_machine', 'WARNING') as logged:
+            self.machine.report_started_fork('fork-a', later)
+        self.assertIn('tmux -L fork-a', '\n'.join(logged.output))
         busy = FakeProcesses(servers={'fork-d'})
         with patch('shutil.which', which), busy.patches(), self.assertRaisesRegex(BridgeError, 'already exists'):
             self.machine.start_claude('fork-d', self.root / '.claude', str(uuid.uuid4()), str(self.root))

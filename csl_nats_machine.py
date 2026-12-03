@@ -501,8 +501,10 @@ class Machine:
                 (session TEXT PRIMARY KEY, profile TEXT NOT NULL)''')
             # Where a fork start left the fork running (tmux -L <name>, its pane),
             # so offboard can say what to close. CSL never stops it.
-            db.execute('''CREATE TABLE IF NOT EXISTS nats_started_fork_panes
-                (name TEXT PRIMARY KEY, session TEXT NOT NULL, pane TEXT NOT NULL)''')
+            # One row per started fork session, so a later fork reusing the name
+            # never drops the protection of an earlier one.
+            db.execute('''CREATE TABLE IF NOT EXISTS nats_started_fork_sessions
+                (name TEXT NOT NULL, session TEXT NOT NULL, pane TEXT NOT NULL, PRIMARY KEY (name, session))''')
 
     def claude_profile(self, session):
         from csl_bridge_claude_notify import endpoint
@@ -788,8 +790,8 @@ class Machine:
         fields = created.stdout.split()
         pane = fields[0] if fields and fields[0].startswith('%') else ''
         with self.connector.store.transaction() as db:
-            db.execute('''INSERT INTO nats_started_fork_panes VALUES (?,?,?) ON CONFLICT(name) DO UPDATE SET
-                session=excluded.session,pane=excluded.pane''', (name, session, pane))
+            db.execute('''INSERT INTO nats_started_fork_sessions VALUES (?,?,?)
+                ON CONFLICT(name, session) DO UPDATE SET pane=excluded.pane''', (name, session, pane))
 
     def report_started_fork(self, name, session):
         """Report, never stop, the fork session this machine started for name and session.
@@ -798,7 +800,7 @@ class Machine:
         closes the session. Returns the notice (also logged), or None. The record
         is kept: CSL cannot tell when the owner closed the session, so it keeps
         protecting the fork's transcript on every later report or retry."""
-        rows = self.connector.store.rows('SELECT pane FROM nats_started_fork_panes WHERE name=? AND session=?',
+        rows = self.connector.store.rows('SELECT pane FROM nats_started_fork_sessions WHERE name=? AND session=?',
                                          (name, session))
         if not rows:
             return None
