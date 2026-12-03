@@ -361,6 +361,69 @@ outcome. Readback never acquires, releases, stages or launches; pending/unknown
 operations remain unresolved. Completed replay verifies current ownership and can
 survive a newer snapshot from the same writer.
 
+### Workspace spools with a running watcher
+
+The installed Host calls `csl sync --home PROFILE workspace-push --json-stdin`
+or `workspace-fetch --json-stdin`. These commands use the same verified watcher
+and inherited lifetime lock as standalone writer mutations. CSL performs all
+Registry HTTP with its own collector grant; no bearer, refresh token, endpoint
+or caller-selected path is returned to the Host. Workspace operations do not
+acquire or adopt a session writer.
+
+Both closed envelopes contain `schema_version: 1`, `expected_watch_pid`, the
+unchanged `expected_watch_birth` tuple, `provider`, canonical `native_id` and
+`request_id` UUIDs, `request_sha256` and `action`. Push accepts `publish` or
+`readback`. Fetch accepts `fetch` or `readback` and also requires an explicit
+`manifest_id` and non-negative integer `source_generation`. The codec is in
+`csl_workspace.py`. Unknown fields are refused.
+
+Push reads only the immutable private installed Host subtree
+`workspace-spool/<native_id>/<request_id>/`: `publish.json`, exact
+`manifest.json` bytes and `objects/<sha256>`. The ready request binds Host and
+keeper IDs, provider/native ID, UUID, parent, manifest and object commitments,
+optional expected device/generation and move pin. Its digest is SHA-256 of
+sorted compact ASCII JSON excluding only `digest` and `created_at`; absent
+optional fields stay absent. Bounds are 32 MiB for publish metadata, 8 MiB for
+manifest and each nonempty object, 200,000 objects and 20 GiB total local spool,
+plus the Registry account quota. Symlinks, reparse points, shared files and
+non-private paths are refused. Missing objects are checked in groups of 4096;
+each worker pass uploads at most four objects before yielding.
+
+CSL resolves the Registry session ID from the owner-scoped native workspace
+state endpoint and freezes it with account, device, native session, endpoint and
+writer generation in a durable intent. The Registry request commitment is
+separate from the Host spool digest: SHA-256 of the ordered UTF-8 fields, each
+prefixed by its uint32 big-endian byte length: `vitral-workspace-operation/1`,
+`commit`, account ID, Registry session ID, device ID, canonical decimal generation,
+request UUID, parent, `move` or `none`, and exact manifest-byte SHA-256. Registry
+recomputes this commitment; Host receipts retain the original spool digest.
+Generation zero omits the writer header: Registry must check
+that this device owns the current snapshot. Positive generations use the exact
+active writer header. The Registry commit checks writer, parent and receipt
+atomically. An uncertain commit is resolved by its immutable request receipt,
+never by the mutable head. A later writer transfer does not invalidate that
+original receipt. A new request UUID must never be used to retry an unknown
+outcome.
+
+Fetch reads the explicit retained manifest and its immutable generation header
+from the same authenticated response. A generation mismatch refuses restoration.
+It writes hash-verified bytes only to the Host-created empty private directory
+`workspace-fetch/<native_id>/<request_id>/`, using `manifest.json` and
+`objects/<sha256>`. Reads are owner-scoped and need no source device credential.
+The Host verifies the workspace format before placing files or launching an agent;
+CSL never launches anything. Fetch digest covers `{v:1, request_id, provider,
+native_id, manifest_id, source_generation}` with the same canonical codec.
+
+Success is request-bound JSON: `request_id`, `digest`, `manifest_id` and
+`result: committed|fetched`; push also returns `generation` and `committed_at`.
+Failures return a small `{request_id, digest, error, retryable}` receipt.
+`not_paired` means setup is required; `collector_not_running` means the expected
+watcher cannot be verified. `writer_fenced`, `workspace_head_moved`,
+`workspace_objects_missing`, `manifest_mismatch` and `limit` are refusals.
+`unresolved` and exit 75 preserve the exact request and spool for retry or
+readback, including cooperative partial batches. Readback never uploads,
+commits or fetches. Queue and worker deadlines match standalone mutations.
+
 Titles use the latest nonblank native thread title: Codex's local
 `session_index.jsonl` entry (latest parsed `updated_at` instant, last row on ties), otherwise its
 `thread_name_updated` event; Claude's explicit `custom-title` takes precedence

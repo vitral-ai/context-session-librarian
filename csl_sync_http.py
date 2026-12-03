@@ -86,12 +86,18 @@ class HTTP:
             self.sleep(failure.retry_after if failure.retry_after is not None else min(2 ** attempt, 8))
 
 
-    def download(self, url, headers, sink, limit):
+    def download(self, url, headers, sink, limit, *, response_headers=None):
         """Stream one bounded binary body (never JSON-decoded, never logged)."""
         try:
             request = urllib.request.Request(url, method='GET', headers=headers or {})
             self.request_created(request)
             with self.opener.open(request, timeout=self.timeout) as response:
+                if response_headers is not None:
+                    # Only explicit public metadata requested by the caller;
+                    # never relay arbitrary response headers to another process.
+                    for name in tuple(response_headers):
+                        values = response.headers.get_all(name, [])
+                        response_headers[name] = values[0] if len(values) == 1 else None
                 total = 0
                 while True:
                     chunk = response.read(1024 * 1024)
@@ -150,7 +156,7 @@ class Registry:
                     raise
                 self.tokens.access_token(force_refresh=True)
 
-    def download(self, path, sink, limit, *, headers=None):
+    def download(self, path, sink, limit, *, headers=None, response_headers=None):
         """GET a binary body with the signed-in device's own access token."""
         if not path.startswith('/'):
             raise SyncError('invalid_registry_path')
@@ -159,7 +165,8 @@ class Registry:
         for auth_attempt in range(2):
             headers['Authorization'] = 'Bearer ' + self.tokens.access_token()
             try:
-                return self.http.download(self.endpoint + path, headers, sink, limit)
+                options = {'response_headers': response_headers} if response_headers is not None else {}
+                return self.http.download(self.endpoint + path, headers, sink, limit, **options)
             except SyncError as error:
                 if error.code == 'session_revoked':
                     self.tokens.revoke_locally()
