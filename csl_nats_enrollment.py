@@ -160,8 +160,12 @@ def execute_many(args, requests, mesh):
         try:
             with contextlib.redirect_stdout(out):
                 execute_one(args, request)
-            result = __import__('json').loads(out.getvalue())
-            print(f"{request['action']:<9} {request['name']}  {result.get('state', 'ok')}")
+            try:
+                result = __import__('json').loads(out.getvalue())
+            except ValueError:
+                result = None
+            state = result.get('state', 'ok') if isinstance(result, dict) else 'unconfirmed'
+            print(f"{request['action']:<9} {request['name']}  {state}")
         except BridgeError as error:
             failed += 1
             print(f"failed    {request['name']}  {error}")
