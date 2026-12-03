@@ -34,21 +34,28 @@ Every request carries `v` (1) and `op`.
 
 ### Admin scope
 
-The owner credential and comms-orchestrator's delegated route may do every
-admin op. Any other caller is scoped by the collections it holds in `admin`
-mode, its *admin set*:
+Three kinds of caller, decided by comms-orchestrator for phase A (PR #255):
 
-| op | Allowed for a non-owner caller when |
+- **Owner credential**: every admin op. Only the owner creates, changes or
+  deletes roles and sets `coordinator_assignable`.
+- **Delegated credential** (comms-orchestrator's delegated route, not its
+  ordinary agent credential): `admin.assign.add`, `admin.assign.remove` and
+  `admin.assign.list` for existing roles, for any identity except
+  comms-orchestrator itself. It sends on `csl.<tenant>.delegated.<delegate>.secrets`
+  and gets replies on `_INBOX.csl.<tenant>.delegated.<delegate>.>`; the body
+  format is the same as on `ctl.secrets`.
+- **Ordinary agent credentials**, comms-orchestrator's included: no admin power
+  except what a role grants:
+
+| op | Allowed for an ordinary agent when |
 |---|---|
-| `admin.put.key`, `admin.put`, `admin.rotate` | every collection of the secret (from its tags, new and existing) is in the admin set |
-| `admin.tag` | every collection before and after the change is in the admin set |
-| `admin.role.put`, `admin.role.delete`, `admin.role.list` | never (owner or delegate only in phase A) |
+| `admin.put.key`, `admin.put`, `admin.rotate` | it holds `admin` mode on every collection of the secret (from its tags, new and existing) |
+| `admin.tag` | it holds `admin` mode on every collection before and after the change |
+| `admin.role.*` | never |
 | `admin.assign.add`, `admin.assign.remove` | the role is `coordinator_assignable`, the identity lists the caller as a coordinator, and the identity is not the caller |
 | `admin.assign.list` | the caller is a coordinator of the one identity asked for, or asks for itself |
 
-- A non-owner caller never assigns a role to itself. Role and assignment ops
-  have no admin-set path in phase A.
-- `coordinator_assignable` is set only by the owner or delegate.
+- Nobody but the owner assigns a role to itself.
 - Anything else is refused with `wrong_mode`.
 
 `pub` is the kit's ephemeral X25519 public key, 32 bytes, standard base64

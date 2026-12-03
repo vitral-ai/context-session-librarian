@@ -325,13 +325,45 @@ class RefusalAndHygieneTests(unittest.TestCase):
     def test_admin_ops(self):
         session = FakeSession([{}, {}, {}])
         out = io.StringIO()
-        run(parse('role', 'put', 'uxv-runner-dev', '--grant', 'dev-google:use', '--grant', 'dev-google:code'),
+        run(parse('role', '--owner-creds', '/o', 'put', 'uxv-runner-dev', '--grant', 'dev-google:use', '--grant', 'dev-google:code'),
             session, stdout=out)
         run(parse('assign', 'cx-uxv-runner', 'uxv-runner-dev'), session, stdout=out)
         run(parse('assignments'), session, stdout=out)
         self.assertEqual([body['op'] for body in session.sent],
                          ['admin.role.put', 'admin.assign.add', 'admin.assign.list'])
         self.assertEqual(session.sent[0]['grants'][1], {'collection': 'dev-google', 'mode': 'code'})
+
+    def test_role_is_owner_only(self):
+        session = FakeSession([{}])
+        status, err = run(parse('role', 'list'), session)
+        self.assertEqual((status, session.sent), (1, []))
+        self.assertIn('owner only', err)
+        out = io.StringIO()
+        status, _ = run(parse('role', '--owner-creds', '/o', '--nats-config', '/c', 'list'), session, stdout=out)
+        self.assertEqual(session.sent, [{'op': 'admin.role.list'}])
+
+    def test_delegate_flag_only_on_assignments(self):
+        args = parse('assign', 'cx-uxv-runner', 'uxv-runner-dev', '--delegate-creds', '/d', '--nats-config', '/c')
+        self.assertEqual(str(args.delegate_creds), '/d')
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            parse('role', '--delegate-creds', '/d', 'list')
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            parse('assign', 'a1', 'r1', '--delegate-creds', '/d', '--owner-creds', '/o')
+
+    def test_delegate_route_used_for_assign(self):
+        calls = []
+
+        async def fake(path, credentials, bodies):
+            calls.append((str(path), str(credentials), bodies))
+            return [{'ok': True}]
+
+        args = parse('assign', 'cx-uxv-runner', 'uxv-runner-dev', '--delegate-creds', '/d', '--nats-config', '/c')
+        out = io.StringIO()
+        with mock.patch.object(kit, 'delegate_requests', fake), contextlib.redirect_stdout(out), self_exit() as box:
+            kit.execute(args)
+        self.assertEqual(box['status'], 0)
+        self.assertEqual(calls, [('/c', '/d', [{'op': 'admin.assign.add', 'identity': 'cx-uxv-runner',
+                                                 'role': 'uxv-runner-dev'}])])
 
     def test_bad_secret_name(self):
         status, err = run(parse('use', '../x', '--env', 'X', '--', 'true'), FakeSession())

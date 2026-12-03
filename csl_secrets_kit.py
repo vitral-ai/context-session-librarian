@@ -169,6 +169,7 @@ class Session:
         from csl_nats import ControlRejected, run_cli
 
         owner = getattr(self.args, 'owner_creds', None)
+        delegate = getattr(self.args, 'delegate_creds', None)
 
         async def operation(client):
             results = []
@@ -179,6 +180,10 @@ class Session:
             return results
 
         try:
+            if delegate:
+                if self.args.nats_config is None:
+                    raise KitError('--delegate-creds requires --nats-config')
+                return run_cli(delegate_requests(self.args.nats_config, delegate, bodies))
             if owner:
                 from csl_nats_enrollment import with_owner
 
@@ -199,6 +204,49 @@ class Session:
 
     def request(self, body):
         return self.requests([body])[0]
+
+
+DELEGATE = 'comms-orchestrator'
+
+
+async def delegate_requests(path, credentials, bodies):
+    """Admin requests on the delegated credential's own secrets subject (not the agent's ctl.secrets)."""
+    import json as _json
+
+    from nats.errors import Error
+
+    from csl_bridge_store import BridgeError, encode
+    from csl_nats import Client, ControlRejected, close_best_effort, config, private_file
+
+    settings = config(path, load_agents=False)
+    settings['agents'][DELEGATE] = {'credentials': private_file(credentials)}
+    tenant = settings['tenant']
+    subject = f'csl.{tenant}.delegated.{DELEGATE}.secrets'
+    prefix = f'_INBOX.csl.{tenant}.delegated.{DELEGATE}'
+    for server in settings['servers']:
+        try:
+            client = await Client.connect(settings, DELEGATE, server=server, inbox_prefix=prefix)
+        except (Error, OSError):
+            continue
+        try:
+            results = []
+            for body in bodies:
+                if callable(body):
+                    body = body(results[-1] if results else None)
+                message = await client.connection.request(
+                    subject, encode({'v': PROTOCOL, **body}).encode('utf-8'), timeout=30)
+                result = _json.loads(message.data)
+                if not isinstance(result, dict):
+                    raise BridgeError('Invalid response from the secrets service')
+                if 'error' in result:
+                    raise ControlRejected(result['error'], str(result.get('message') or result['error']))
+                results.append(result)
+            return results
+        except Error:
+            raise BridgeError('Delegated secrets outcome unconfirmed') from None
+        finally:
+            await close_best_effort(client.connection)
+    raise BridgeError('Could not connect to the delegated secrets route')
 
 
 def refusal_text(code, message=''):
@@ -462,6 +510,8 @@ def admin(session, body):
 
 
 def cmd_role(args, session):
+    if not args.owner_creds:
+        raise KitError('Role changes are owner only; use --owner-creds', 'wrong_mode')
     if args.role_action == 'put':
         return admin(session, {'op': 'admin.role.put', 'role': secret_name(args.role), 'grants': args.grant,
                                'coordinator_assignable': args.coordinator_assignable})
@@ -512,12 +562,16 @@ def add_commands(sub):
     secrets = sub.add_parser('secrets', help='Use secrets granted to this agent by the csl-secrets service.')
     actions = secrets.add_subparsers(dest='secrets_action', required=True)
 
-    def command(name, handler, help_text, *, owner=False):
+    def command(name, handler, help_text, *, owner=False, delegate=False):
         parser = actions.add_parser(name, help=help_text)
         parser.add_argument('--nats-config', type=Path)
         parser.add_argument('--from', dest='source')
+        authority = parser.add_mutually_exclusive_group()
         if owner:
-            parser.add_argument('--owner-creds', type=Path, help='Act with the owner credential.')
+            authority.add_argument('--owner-creds', type=Path, help='Act with the owner credential.')
+        if delegate:
+            authority.add_argument('--delegate-creds', type=Path,
+                                   help="Act with comms-orchestrator's delegated credential (assignments only).")
         parser.set_defaults(func=execute, handler=handler)
         return parser
 
@@ -565,12 +619,12 @@ def add_commands(sub):
     delete.add_argument('role')
     role_actions.add_parser('list')
 
-    parser = command('assign', cmd_assign, 'Admin: assign a role to an identity.', owner=True)
+    parser = command('assign', cmd_assign, 'Admin: assign a role to an identity.', owner=True, delegate=True)
     parser.add_argument('identity')
     parser.add_argument('role')
     parser.add_argument('--until', help='Optional RFC 3339 expiry; standing by default.')
-    parser = command('unassign', cmd_unassign, 'Admin: remove a role assignment.', owner=True)
+    parser = command('unassign', cmd_unassign, 'Admin: remove a role assignment.', owner=True, delegate=True)
     parser.add_argument('identity')
     parser.add_argument('role')
-    parser = command('assignments', cmd_assignments, 'Admin: list assignments.', owner=True)
+    parser = command('assignments', cmd_assignments, 'Admin: list assignments.', owner=True, delegate=True)
     parser.add_argument('--identity')
