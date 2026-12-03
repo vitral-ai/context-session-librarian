@@ -2,6 +2,7 @@ package control
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,9 +17,11 @@ import (
 const teamOfflineAfter = 10 * time.Minute
 
 type teamReport struct {
-	Slot        time.Time            `json:"slot"`
-	StillOnlyAt time.Time            `json:"still_only_at,omitzero"`
-	Offline     map[string]time.Time `json:"offline,omitempty"`
+	ObservedAt   time.Time            `json:"observed_at,omitzero"`
+	StillContent string               `json:"still_content,omitempty"`
+	Slot         time.Time            `json:"slot"`
+	StillOnlyAt  time.Time            `json:"still_only_at,omitzero"`
+	Offline      map[string]time.Time `json:"offline,omitempty"`
 }
 
 type teamSection struct {
@@ -122,6 +125,7 @@ func (s *Service) teamStatus(ctx context.Context, entries []messageEntry, groups
 		}
 	}
 	lastSent := make(map[[2]string]messageRecord)
+	latestOutgoing := make(map[string]messageRecord)
 	replied := make(map[[3]string]bool)
 	sections := make(map[string][]messageRecord)
 	grouped := make(map[string]bool)
@@ -136,7 +140,14 @@ func (s *Service) teamStatus(ctx context.Context, entries []messageEntry, groups
 		if !r.TeamSlot.IsZero() {
 			sections[env.To] = append(sections[env.To], r)
 		}
-		if (r.Sequence == 0 && !grouped[env.ID]) || (env.Kind != "message" && env.Kind != "reply") {
+		if env.Kind != "message" && env.Kind != "reply" {
+			continue
+		}
+		prior := latestOutgoing[env.From]
+		if r.AcceptedAt.After(prior.AcceptedAt) || (r.AcceptedAt.Equal(prior.AcceptedAt) && env.ID > prior.Envelope.ID) {
+			latestOutgoing[env.From] = r
+		}
+		if r.Sequence == 0 && !grouped[env.ID] {
 			continue
 		}
 		pair := [2]string{env.From, env.To}
@@ -183,10 +194,12 @@ func (s *Service) teamStatus(ctx context.Context, entries []messageEntry, groups
 		if !active {
 			continue
 		}
-		section := renderTeamStatus(name, team, lastSent, replied, report, slot, now)
+		section := renderTeamStatus(name, team, lastSent, latestOutgoing, replied, report, slot, now)
 		stillOnly := !section.noteworthy && section.still && len(groups[name]) == 0
-		if len(groups[name]) == 0 && !section.noteworthy && (!stillOnly || now.Before(report.StillOnlyAt.Add(time.Hour))) {
-			continue
+		if len(groups[name]) == 0 && !section.noteworthy {
+			if !stillOnly || now.Before(report.StillOnlyAt.Add(time.Hour)) || stillContent(section.body) == report.StillContent {
+				continue
+			}
 		}
 		env := serviceEnvelope(stableID("team-status."+name+"."+slot.Format(time.RFC3339)), name, "system", section.body, now)
 		// Preserve the chosen section before publishing. An interrupted grouped
@@ -224,10 +237,14 @@ func (s *Service) teamReport(ctx context.Context, coordinator string, sections [
 		return report, false, err
 	}
 	sort.Slice(sections, func(i, j int) bool { return sections[i].TeamSlot.Before(sections[j].TeamSlot) })
-	prior := report.Slot
+	prior := report
 	pending := false
 	for _, section := range sections {
 		if !section.TeamSlot.After(report.Slot) {
+			// A report from before content tracking can use its retained section.
+			if report.StillContent == "" && report.ObservedAt.IsZero() && section.TeamSlot.Equal(report.Slot) && section.Sequence != 0 && section.TeamStillOnly {
+				report.StillContent = stillContent(section.Envelope.Body)
+			}
 			continue
 		}
 		if section.Sequence == 0 {
@@ -240,17 +257,26 @@ func (s *Service) teamReport(ctx context.Context, coordinator string, sections [
 		for name, since := range section.TeamOffline {
 			report.Offline[name] = since
 		}
+		report.ObservedAt = section.Envelope.CreatedAt
+		report.StillContent = ""
 		if section.TeamStillOnly {
 			report.StillOnlyAt = section.Envelope.CreatedAt
+			report.StillContent = stillContent(section.Envelope.Body)
 		}
 		report.Slot, pending = section.TeamSlot, false
 	}
-	if !report.Slot.Equal(prior) {
+	if !report.Slot.Equal(prior.Slot) || report.StillContent != prior.StillContent {
 		err = writeState(ctx, s.state, key, report, revision)
 	} else {
 		err = nil
 	}
 	return report, pending, err
+}
+
+func stillContent(body string) string {
+	header, lines, _ := strings.Cut(body, "\n")
+	_, count, _ := strings.Cut(header, ") — ")
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(count+"\n"+lines)))
 }
 
 func teamTime(at time.Time) string {
@@ -269,17 +295,19 @@ func teamQuote(body, id string) string {
 	return strconv.Quote(teamPreview(body)) + " (" + id[:8] + ")"
 }
 
-func renderTeamStatus(coordinator string, workers []teamWorker, lastSent map[[2]string]messageRecord, replied map[[3]string]bool, report teamReport, slot, now time.Time) teamSection {
+func renderTeamStatus(coordinator string, workers []teamWorker, lastSent map[[2]string]messageRecord, latestOutgoing map[string]messageRecord, replied map[[3]string]bool, report teamReport, slot, now time.Time) teamSection {
 	sort.Slice(workers, func(i, j int) bool { return workers[i].name < workers[j].name })
 	var waiting, idle, offline, free, still []string
 	working := 0
 	newOffline := make(map[string]time.Time)
+	observedAt := later(report.ObservedAt, report.Slot)
 	for _, worker := range workers {
 		name, agent := worker.name, worker.agent
 		sent := lastSent[[2]string{name, coordinator}].Envelope
 		unanswered := sent.ID != "" && teamNeedsAnswer(sent.Body) && !replied[[3]string{name, coordinator, sent.ID}]
-		eligibleIdle := agent.TurnState == "idle" && !agent.TurnRecorded.After(slot)
-		quote := teamQuote(sent.Body, sent.ID)
+		eligibleIdle := agent.TurnState == "idle" && !agent.TurnRecorded.After(now)
+		outgoing := latestOutgoing[name].Envelope
+		quote := teamQuote(outgoing.Body, outgoing.ID)
 		offlineAt := agent.AdapterSeen.Add(teamOfflineAfter)
 		switch {
 		case !now.Before(offlineAt):
@@ -294,8 +322,8 @@ func renderTeamStatus(coordinator string, workers []teamWorker, lastSent map[[2]
 		case agent.TurnState == "running":
 			working++
 		case eligibleIdle && unanswered:
-			waiting = append(waiting, teamLine("waiting on you", name, lastSent[[2]string{name, coordinator}].AcceptedAt, quote))
-		case eligibleIdle && agent.TurnRecorded.After(report.Slot):
+			waiting = append(waiting, teamLine("waiting on you", name, lastSent[[2]string{name, coordinator}].AcceptedAt, teamQuote(sent.Body, sent.ID)))
+		case eligibleIdle && agent.TurnRecorded.After(observedAt):
 			if quote != "" {
 				quote = "last: " + quote
 			}
