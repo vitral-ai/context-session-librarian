@@ -2953,6 +2953,8 @@ def build_parser() -> argparse.ArgumentParser:
     add_agent_commands(sub, sys.modules[__name__])
     from csl_nats_admin import add_commands as add_admin_commands
     add_admin_commands(sub)
+    from csl_secrets_kit import add_commands as add_secrets_commands
+    add_secrets_commands(sub)
     from csl_light_cli import add_commands as add_light_commands
     add_light_commands(sub, sys.modules[__name__])
     from csl_sync import add_commands as add_sync_commands
@@ -3178,7 +3180,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
+    from csl_secrets_kit import split_command
+    argv, command = split_command(list(sys.argv[1:] if argv is None else argv))
     args = parser.parse_args(argv)
+    if command is not None:
+        args.command = command
     args.func(args)
     return 0
 

@@ -171,6 +171,177 @@ def coordinator_command(args):
     print(f"coordinator {name} {','.join(got) or 'none'}")
 
 
+def need_authority(kind, command):
+    if kind == 'agent':
+        raise BridgeError(f'{command} requires --owner-creds or --delegate-creds')
+
+
+def role_command(args):
+    from csl_nats import agent_name
+
+    name = agent_name(args.name, registration=True)
+    kind, runner = route(args)
+    need_authority(kind, 'role')
+
+    async def operation(client, send):
+        return await send({'action': 'role', 'name': name, 'role': args.role})
+
+    record = runner(operation)
+    if not isinstance(record, dict) or record.get('role') != args.role:
+        raise BridgeError('Control did not confirm the role: ' + encode(record))
+    print(f'role {name} {args.role}')
+
+
+DOCTOR_MARK = {'ok': 'ok', 'fixed': 'fixed', 'needs_person': 'PERSON'}
+
+
+def doctor_command(args):
+    from csl_nats import agent_name
+
+    name = agent_name(args.name, registration=True)
+    kind, runner = route(args)
+    need_authority(kind, 'doctor')
+
+    async def operation(client, send):
+        return await send({'action': 'doctor', 'name': name})
+
+    result = runner(operation)
+    findings = result.get('findings') if isinstance(result, dict) else None
+    if not isinstance(findings, list):
+        raise BridgeError('Invalid doctor reply: ' + encode(result))
+    left = 0
+    for item in findings:
+        state = item.get('state')
+        left += state not in ('ok', 'fixed')
+        line = f"{DOCTOR_MARK.get(state, state):<7} {item.get('check')}  {item.get('detail') or ''}"
+        print(printable(line).rstrip())
+    print(f'doctor {name}: ' + (f'{left} left for a person' if left else 'receiving'))
+    if left:
+        raise SystemExit(3)
+
+
+async def inspect_one(send, name):
+    """Machine-side facts for one agent; None when the control plane has no inspect yet."""
+    from csl_nats import ControlRejected
+
+    try:
+        result = await send({'action': 'inspect', 'name': name})
+    except ControlRejected as error:
+        if error.code in ('invalid', 'not_found', 'unavailable', 'forbidden'):
+            return {'error': error.code}
+        raise
+    if not isinstance(result, dict):
+        return {'error': 'invalid'}
+    # Reply: {name, machine, cli, inspect: {session, cwd, process, adapter, hooks, cross_session, wrong_session?}}
+    facts = result.get('inspect') if isinstance(result.get('inspect'), dict) else {}
+    return dict(facts, cli=result.get('cli'))
+
+
+def safe_cwd(value):
+    """An absolute, printable path, or None."""
+    if (not isinstance(value, str) or not value.startswith('/') or len(value) > 4096
+            or any(ord(char) < 32 or ord(char) == 127 for char in value)):
+        return None
+    return value
+
+
+def build_open(cli, session, cwd):
+    """Build the open command locally from validated fields; never print a remote command string."""
+    import shlex
+
+    from csl_bridge_store import identifier
+
+    try:
+        session = identifier(session)
+    except (BridgeError, TypeError, ValueError):
+        return None
+    cwd = safe_cwd(cwd)
+    if cli == 'codex':
+        argv = ['codex', 'resume'] + (['--cd', cwd] if cwd else []) + [session]
+    elif cli == 'claude':
+        argv = ['claude', '--resume', session]
+    else:
+        return None
+    return (f'cd -- {shlex.quote(cwd)} && ' if cwd else '') + shlex.join(argv)
+
+
+def open_command(args):
+    from csl_nats import agent_name
+
+    name = agent_name(args.name, registration=True)
+    kind, runner = route(args)
+    need_authority(kind, 'open')
+
+    async def operation(client, send):
+        return await inspect_one(send, name), await send({'action': 'status'})
+
+    facts, status = runner(operation)
+    row = next((agent for agent in (status or {}).get('agents', []) if agent.get('name') == name), {})
+    # The registry's cli is authoritative; the machine supplies only session and cwd, both validated.
+    command = build_open(row.get('cli'), facts.get('session') or row.get('session'), facts.get('cwd'))
+    if not command:
+        raise BridgeError(f'No registered thread or session for {name}')
+    print(command)
+
+
+def printable(value):
+    """Drop control characters from remote text before it reaches the terminal."""
+    return ''.join(char if char.isprintable() else '?' for char in str(value))
+
+
+def cell(value, width):
+    text = '-' if value in (None, '', []) else printable(value)
+    return text if len(text) <= width else text[:width - 1] + '~'
+
+
+def yes_no(value):
+    return {True: 'yes', False: 'no'}.get(value, value)
+
+
+def status_rows(agents, inspected):
+    rows = []
+    for agent in agents:
+        facts = inspected.get(agent['name']) or {}
+        session = facts.get('session') or agent.get('session')
+        process = 'wrong' if facts.get('wrong_session') else yes_no(facts.get('process'))
+        rows.append([agent['name'], agent.get('machine'), agent.get('cli'), agent.get('role'),
+                     session[:8] if session else None, process,
+                     facts.get('adapter') or ('seen ' + agent['adapter_seen'][11:16] + 'Z'
+                                              if agent.get('adapter_seen') else None),
+                     yes_no(facts.get('hooks')) if agent.get('cli') == 'claude' else 'n/a',
+                     (agent.get('last_seen') or '')[:16].replace('T', ' ') or None])
+    return rows
+
+
+STATUS_HEADER = ['NAME', 'MACHINE', 'CLI', 'ROLE', 'SESSION', 'PROCESS', 'ADAPTER', 'HOOKS', 'LAST SEEN']
+STATUS_WIDTH = [28, 13, 6, 12, 8, 7, 14, 5, 16]
+
+
+def status_command(args):
+    kind, runner = route(args)
+
+    async def operation(client, send):
+        # A coordinator reads ctl.status itself; machine inspect needs the owner or delegated route.
+        result = await (send({'action': 'status'}) if send else client.request('ctl.status', {}))
+        agents = [agent for agent in result.get('agents', [])
+                  if (not args.machine or agent.get('machine') == args.machine)
+                  and (not args.team or args.team in (agent.get('coordinators') or []) or agent['name'] == args.team)]
+        inspected = {}
+        for agent in agents if send else ():
+            inspected[agent['name']] = await inspect_one(send, agent['name'])
+        return agents, inspected
+
+    agents, inspected = runner(operation)
+    if args.json:
+        print(encode({'agents': [dict(agent, inspect=inspected.get(agent['name'])) for agent in agents]}))
+        return
+    lines = [STATUS_HEADER] + status_rows(agents, inspected)
+    for line in lines:
+        print('  '.join(cell(value, width).ljust(width) for value, width in zip(line, STATUS_WIDTH)).rstrip())
+    if any(facts.get('error') for facts in inspected.values()):
+        print('(process/hooks unavailable: machine inspect not answered for some agents)')
+
+
 def add_authority(parser):
     parser.add_argument('--nats-config', type=Path)
     parser.add_argument('--from', dest='source')
@@ -197,3 +368,24 @@ def add_commands(sub):
     add_authority(coordinator)
     coordinator.add_argument('name')
     coordinator.add_argument('coordinators', metavar='X[,Y]', help='Comma list, or none.')
+    role = sub.add_parser('role', help="Change an agent's role in place (owner or comms-orchestrator).")
+    add_authority(role)
+    role.add_argument('name')
+    role.add_argument('role', choices=('worker', 'orchestrator'))
+    doctor = sub.add_parser('doctor', help="Diagnose why an agent doesn't receive; fix what is safe.")
+    add_authority(doctor)
+    doctor.add_argument('name')
+    opener = sub.add_parser('open', help="Print the exact open command for an agent's registered session.")
+    add_authority(opener)
+    opener.add_argument('name')
+
+
+def add_status_options(parser):
+    """Extend `csl agents status` with the fleet table (owner or delegated)."""
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument('--team', metavar='COORDINATOR')
+    scope.add_argument('--machine')
+    parser.add_argument('--json', action='store_true')
+    authority = parser.add_mutually_exclusive_group()
+    authority.add_argument('--owner-creds', type=Path, help='Act through the owner route.')
+    authority.add_argument('--delegate-creds', type=Path, help="Act through comms-orchestrator's delegated route.")

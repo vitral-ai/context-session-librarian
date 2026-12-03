@@ -445,6 +445,18 @@ func TestServiceIngestion(t *testing.T) {
 	if open(t, reply, public, private).Value != canaryNewValue {
 		t.Fatal("tagged secret value mismatch")
 	}
+	// Provenance tags from consolidation survive a tag merge.
+	h.expect("owner", map[string]any{"op": "admin.tag", "secret": "dev-other-token", "tags": map[string]string{"migrated-from": "kv-old/old-name"}}, "")
+	h.expect("owner", map[string]any{"op": "admin.tag", "secret": "dev-other-token", "tags": map[string]string{"usage": "still taggable"}}, "")
+	// A rotation-locked shared credential: only the owner rotates it or unlocks it.
+	h.expect("owner", map[string]any{"op": "admin.tag", "secret": "dev-other-token", "tags": map[string]string{"rotate": "locked"}}, "")
+	put("other", "admin.rotate", "dev-other-token", canaryNewValue+"3", nil, ReasonWrongMode)
+	h.expect("other", map[string]any{"op": "admin.tag", "secret": "dev-other-token", "tags": map[string]string{"rotate": ""}}, ReasonWrongMode)
+	h.expect("owner", map[string]any{"op": "admin.tag", "secret": "dev-other-token", "tags": map[string]string{"rotate": "maybe"}}, ReasonBadRequest)
+	if listed := fmt.Sprint(h.expect("runner", map[string]any{"op": "list"}, "")); !strings.Contains(listed, "rotate:locked") {
+		t.Fatalf("list does not show the rotation lock: %s", listed)
+	}
+	put("owner", "admin.rotate", "dev-other-token", canaryNewValue, nil, "")
 	// A key for one secret does not open another's put.
 	key := h.expect("owner", map[string]any{"op": "admin.put.key", "secret": "dev-one"}, "")
 	pubIn := key["pub_in"].(string)

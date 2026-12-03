@@ -23,6 +23,20 @@ func (s *Service) handleDelegated(msg *nats.Msg) {
 		return
 	}
 	actor := caller + " for owner"
+	if isInspection(header.Action) {
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		s.mu.Lock()
+		err := s.delegatedAuthority(ctx, caller)
+		s.mu.Unlock()
+		var response any
+		if err == nil {
+			response, err = s.runInspection(ctx, header.Action, msg.Data)
+		}
+		s.auditDelegated(actor, header.Action, header.Name, "", err == nil)
+		s.respond(msg, header.Action, response, err)
+		return
+	}
 	async := header.Action == "onboard" || header.Action == "offboard" || header.Action == "rebind"
 	timeout := 10 * time.Second
 	if async {
@@ -52,13 +66,16 @@ func (s *Service) handleDelegated(msg *nats.Msg) {
 		s.mu.Unlock()
 		ok = err == nil
 	}
-	s.auditDelegated(actor, header.Action, header.Name, step, ok)
+	s.auditDelegated(actor, header.Action, header.Name, step, ok, issueAuditMachine(header.Action, msg.Data))
 	s.respond(msg, header.Action, response, err)
 }
 
-func (s *Service) auditDelegated(actor, action, agent, step string, success bool) {
-	s.config.Logger.Info("control delegated action", "tenant", s.config.Tenant, "actor", actor,
-		"action", action, "agent", agent, "step", step, "success", success)
+func (s *Service) auditDelegated(actor, action, agent, step string, success bool, machine ...string) {
+	args := []any{"tenant", s.config.Tenant, "actor", actor, "action", action, "agent", agent, "step", step, "success", success}
+	if len(machine) > 0 && machine[0] != "" {
+		args = append(args, "machine", machine[0])
+	}
+	s.config.Logger.Info("control delegated action", args...)
 }
 
 func (s *Service) delegatedAuthority(ctx context.Context, caller string) error {
@@ -91,6 +108,15 @@ func (s *Service) delegatedOperation(ctx context.Context, actor, action string, 
 			return nil, invalid("delegated version policy requires both versions")
 		}
 		return s.adminAs(ctx, body, actor)
+	case "issue", "issue-check":
+		var request issueRequest
+		if err := decode(body, &request); err != nil {
+			return nil, err
+		}
+		if action == "issue" {
+			return s.issueDelegated(ctx, actor, request)
+		}
+		return s.issueCheck(ctx, request)
 	case "set-reviewer":
 		var request struct {
 			Action      string `json:"action"`
