@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/nats-io/jwt/v2"
 	"github.com/nats-io/nkeys"
@@ -79,7 +80,9 @@ func ServiceUserClaims(profile, tenant, delegate, publicKey string, domains []st
 		// Answers each forwarded approval once (the reply goes back to
 		// csl-secrets, which tells the target); reads its own secrets.
 		claims.Sub.Allow = jwt.StringList{root + "." + CodexApprovalSubject, "_INBOX." + root + "." + delegate + ".>"}
-		claims.Resp = &jwt.ResponsePermission{MaxMsgs: 1}
+		// The answer can come after a person wait of up to csl-secrets'
+		// approver_timeout (15m); an unset expiry is the server's 2m default.
+		claims.Resp = &jwt.ResponsePermission{MaxMsgs: 1, Expires: CodexApproverResponseWindow}
 		claims.Pub.Allow = jwt.StringList{root + ".ctl.secrets." + delegate}
 	default:
 		return nil, fmt.Errorf("unknown service user profile %q (allowed: %s, %s, %s, %s)", profile, ProfileSecrets,
@@ -88,6 +91,10 @@ func ServiceUserClaims(profile, tenant, delegate, publicKey string, domains []st
 	claims.Tags = jwt.TagList{"service:" + profile}
 	return claims, nil
 }
+
+// CodexApproverResponseWindow is how long the approver may answer one
+// forwarded approval: csl-secrets' approver_timeout (15m) plus margin.
+const CodexApproverResponseWindow = 20 * time.Minute
 
 func jsAPIPrefixes(domains []string) []string {
 	prefixes := []string{"$JS.API."}
