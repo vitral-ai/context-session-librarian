@@ -42,6 +42,9 @@ def coverage():
             "connect_enrollment_recovery": {
                 "cli": "csl sync recover-connect-enrollment --json-stdin", "explicit_consent": "--consent",
                 "network": True, "transcript_upload": False, "credential_output": False},
+            "host_environment_binding": {"cli": "csl sync bind-host-environment --json-stdin",
+                "schema_version": 1, "compare_and_set": True, "credential_output": False,
+                "transcript_upload": False},
             "installation_attestation": {"cli": "csl sync attest-installation --json",
                 "fields": ["account_id", "device_id"], "network": True, "transcript_upload": False}, "same_id_resume": {"status": "experimental", "explicit": True,
                 "providers": ["codex", "claude"], "package_version": 3, "history_bases": False,

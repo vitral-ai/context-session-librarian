@@ -124,8 +124,9 @@ class Collector:
 
     def register(self):
         config = self.state.get('settings', {})
+        from csl_sync_host_binding import registration_environment
         body = {'label': config.get('label', 'CSL device'), 'platform': system(),
-                'kind': config.get('kind', 'local'), 'environment': config.get('environment'), 'csl_version': __version__}
+                'kind': config.get('kind', 'local'), 'environment': registration_environment(self.state, self.registry), 'csl_version': __version__}
         receipt = self.registry.call('PUT', '/devices/' + segment(self.state.get('device_id')), body=body,
                                      key=digest(body))
         self.state.set('registered', True)

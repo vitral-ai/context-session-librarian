@@ -173,10 +173,16 @@ def command(args, csl):
             from csl_sync_mutation import read_wire
             from csl_workspace import validate_push, validate_fetch
             workspace_request = (validate_fetch if args.sync_action == 'workspace-fetch' else validate_push)(read_wire(sys.stdin.buffer))
-        if (workspace or args.sync_action in ('attest-installation', 'recover-connect-enrollment', 'standalone-writer')) and not (Path(args.sync_home).expanduser() / 'state.sqlite').is_file():
+        if (workspace or args.sync_action in ('attest-installation', 'recover-connect-enrollment', 'standalone-writer', 'bind-host-environment')) and not (Path(args.sync_home).expanduser() / 'state.sqlite').is_file():
             raise SyncError('sign_in_required')
         state = State(args.sync_home)
         action = args.sync_action
+        if action == 'bind-host-environment':
+            from csl_sync_mutation import read_wire
+            from csl_sync_host_binding import validate, bind
+            request = validate(read_wire(sys.stdin.buffer))
+            print(json.dumps(bind(state, request), separators=(',', ':')), flush=True)
+            return
         if workspace:
             from csl_sync_mutation import submit
             receipt = submit(state, workspace_request)
@@ -353,8 +359,8 @@ def command(args, csl):
             receipt = failure(workspace_request, error)
             print(json.dumps(receipt, separators=(',', ':')), flush=True)
             raise SystemExit(75 if receipt['retryable'] else 1) from None
-        attesting = workspace or args.sync_action in ('attest-installation', 'recover-connect-enrollment', 'standalone-writer')
-        if state is not None and not workspace and args.sync_action not in ('status', 'attest-installation', 'recover-connect-enrollment', 'standalone-writer'): state.set('last_error', error.code)
+        attesting = workspace or args.sync_action in ('attest-installation', 'recover-connect-enrollment', 'standalone-writer', 'bind-host-environment')
+        if state is not None and not workspace and args.sync_action not in ('status', 'attest-installation', 'recover-connect-enrollment', 'standalone-writer', 'bind-host-environment'): state.set('last_error', error.code)
         if args.sync_action == 'sign-in' and error.code == 'sign_in_timeout' and state is not None:
             recovery = recovery_action(state, state.get('settings', {}), {'state': 'signed_out'})
             # Guided setup may invoke the checkout directly without installing csl on PATH.
@@ -378,7 +384,7 @@ def command(args, csl):
             print(json.dumps(failure(workspace_request, SyncError('workspace_outcome_unknown', retryable=True)), separators=(',', ':')), flush=True)
             raise SystemExit(75) from None
         print(json.dumps({'state': 'stopped', 'error': 'sync_failed'}), file=sys.stderr)
-        raise SystemExit(1 if args.sync_action in ('attest-installation', 'recover-connect-enrollment', 'standalone-writer') else 2) from None
+        raise SystemExit(1 if args.sync_action in ('attest-installation', 'recover-connect-enrollment', 'standalone-writer', 'bind-host-environment') else 2) from None
     finally:
         if state is not None: state.close()
 
@@ -529,6 +535,8 @@ def add_commands(subparsers, csl):
     attest.add_argument('--json', required=True, action='store_true', help='Only account_id and device_id on success; no stdout on failure.')
     mutation = actions.add_parser('standalone-writer', help='Serialize a fixed standalone writer operation through the verified running watcher.')
     mutation.add_argument('--json-stdin', required=True, action='store_true', help='Read a closed writer request, at most 16 KiB; no stdout on failure.')
+    binding = actions.add_parser('bind-host-environment', help='Compare-and-set an owner-attested local Host display association, preserving collector identity and checkpoints.')
+    binding.add_argument('--json-stdin', required=True, action='store_true', help='Read a closed v1 binding request, at most 16 KiB; no stdout on failure.')
     for verb in ('workspace-push', 'workspace-fetch'):
         workspace = actions.add_parser(verb, help='Transfer a bounded installed Host workspace through the verified watcher; credentials stay in CSL.')
         workspace.add_argument('--json-stdin', required=True, action='store_true', help='Read one closed request, at most 16 KiB; emit a request-bound receipt.')
