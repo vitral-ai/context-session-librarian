@@ -2182,6 +2182,28 @@ func TestOperatorMode(t *testing.T) {
 		check(map[string]any{"action": "create-tenant", "tenant": "forbidden"}, "forbidden")
 		check(map[string]any{"action": "revoke", "name": "delegated-worker-a"}, "forbidden")
 		check(map[string]any{"action": "pairs", "pair_action": "list"}, "forbidden")
+		t.Run("RoleInPlace", func(t *testing.T) {
+			const lead, member = "role-change-lead", "role-change-member"
+			leadConn := register(lead, "worker")
+			register(member, "worker")
+			check(map[string]any{"action": "role", "name": lead, "role": "boss"}, "invalid")
+			check(map[string]any{"action": "role", "name": "role-change-unknown", "role": "orchestrator"}, "not_found")
+			var promoted Agent
+			if err := json.Unmarshal(check(map[string]any{"action": "role", "name": lead, "role": "orchestrator"}, ""), &promoted); err != nil ||
+				promoted.Role != "orchestrator" || promoted.Delivery != defaultDelivery("orchestrator") {
+				t.Fatalf("role change did not apply in place: %+v", promoted)
+			}
+			// The same identity can now coordinate: its existing credential works.
+			admin(map[string]any{"action": "set-coordinators", "name": member, "coordinators": []string{lead}})
+			call(leadConn, "ctl.status."+lead, map[string]any{}, "")
+			check(map[string]any{"action": "role", "name": lead, "role": "worker"}, "forbidden")
+			admin(map[string]any{"action": "set-coordinators", "name": member, "coordinators": []string{}})
+			var demoted Agent
+			if err := json.Unmarshal(check(map[string]any{"action": "role", "name": lead, "role": "worker"}, ""), &demoted); err != nil ||
+				demoted.Role != "worker" || demoted.Delivery != "immediate" {
+				t.Fatalf("demotion failed: %+v", demoted)
+			}
+		})
 		t.Run("DeliverySettings", func(t *testing.T) {
 			const name = "delivery-scope-worker"
 			worker := register(name, "worker")

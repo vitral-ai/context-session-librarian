@@ -128,6 +128,61 @@ class MachineTests(unittest.TestCase):
         self.assertIsNone(reopened.paused('worker'))
         self.assertEqual(self.connector.spawn.call_count, 2)
 
+    def test_watchdog_picks_up_restarts_and_retires_receivers(self):
+        self.assertEqual(self.apply('onboard', 'codex'), {'state': 'ready', 'step': 'onboarded'})
+        receivers = Receivers(self.connector, self.config)
+        threads = []
+
+        def spawn(*args):
+            thread = Mock()
+            thread.is_alive.return_value = True
+            threads.append(thread)
+            return thread
+
+        self.connector.spawn.side_effect = spawn
+        quiet = set()
+        receivers.supervise_once(quiet)
+        self.assertEqual(len(threads), 1, 'a configured agent is started without a connector restart')
+        first = receivers.running['worker']
+        receivers.supervise_once(quiet)
+        self.assertEqual(len(threads), 1, 'a healthy receiver is left alone')
+        threads[0].is_alive.return_value = False
+        receivers.supervise_once(quiet)
+        self.assertEqual(len(threads), 2, 'an exited receiver is restarted')
+        second = receivers.running['worker']
+        self.assertIsNot(second, first)
+        second.drain.beat -= 1000
+        connection, loop = Mock(), Mock()
+        second.drain.connection, second.drain.loop = connection, loop
+        with patch('csl_nats_machine.asyncio.run_coroutine_threadsafe') as closing:
+            receivers.supervise_once(quiet)
+        closing.assert_called_once_with(connection.close.return_value, loop)
+        self.assertTrue(second.stop.is_set())
+        self.assertEqual(len(threads), 2, 'no twin starts while the stuck thread is alive')
+        receivers.supervise_once(quiet)
+        self.assertEqual(len(threads), 2)
+        with self.assertRaisesRegex(BridgeError, 'still stopping'):
+            receivers.stop('worker')
+        threads[1].is_alive.return_value = False
+        receivers.supervise_once(quiet)
+        self.assertEqual(len(threads), 3, 'a stuck receiver is replaced once its thread exits')
+        self.assertEqual(receivers.retiring, {})
+        with self.store.transaction() as db:
+            db.execute("INSERT INTO nats_provisioning VALUES ('worker','onboard','{}')")
+        threads[2].is_alive.return_value = False
+        receivers.supervise_once(quiet)
+        self.assertEqual(len(threads), 3, 'pending provisioning owns the receiver')
+        with self.store.transaction() as db:
+            db.execute('DELETE FROM nats_provisioning')
+        threads[2].is_alive.return_value = True
+        raw = read_private(self.config)
+        raw['agents'].pop('worker')
+        write_private(self.config, encode(raw))
+        threads[2].is_alive.side_effect = [True, False]
+        receivers.supervise_once(quiet)
+        self.assertNotIn('worker', receivers.running, 'a removed agent is stopped')
+        self.assertEqual(len(threads), 3)
+
     def test_move_commit_removes_only_the_exact_source_mapping(self):
         self.assertEqual(self.apply('onboard', 'codex'), {'state': 'ready', 'step': 'onboarded'})
         receivers = Receivers(self.connector, self.config)
@@ -356,7 +411,9 @@ class MachineTests(unittest.TestCase):
               self.assertLogs('csl_nats', level='WARNING') as warnings):
             start(self.connector, self.config)
         self.assertEqual(set(self.connector.nats_receivers.running), {'claude-healthy', 'codex-healthy'})
-        self.assertEqual(self.connector.spawn.call_count, 2)
+        # Two receivers plus the receiver watchdog.
+        self.assertEqual(self.connector.spawn.call_count, 3)
+        self.connector.spawn.assert_called_with(self.connector.nats_receivers.supervise)
         self.assertIn('claude-missing-key', warnings.output[0])
         self.assertIn('claude-mismatch', warnings.output[1])
         self.assertEqual(read_private(self.config), raw)
@@ -484,9 +541,41 @@ class MachineTests(unittest.TestCase):
             'session_id': str(uuid.uuid4()), 'hook_event_name': 'UserPromptSubmit',
         }))
         self.assertEqual((process.stdout, process.stderr), ('', ''))
+        mailbox = self.root / 'mailboxes' / 'worker'
+        self.assertTrue(mailbox.is_dir())
+        outside = self.root / 'outside-mailbox'
+        outside.mkdir()
+        self.machine.remove_mailbox('worker', outside)
+        self.assertTrue(outside.is_dir(), 'a mailbox outside the CSL mailbox directory is untouched')
         self.assertEqual(self.apply('offboard', 'claude')['state'], 'ready')
         for event, groups in read_private(settings)['hooks'].items():
             self.assertEqual(groups, unrelated['hooks'].get(event, []))
+        self.assertFalse(mailbox.exists(), 'offboard removes the CSL mailbox')
+        self.assertEqual(self.apply('offboard', 'claude')['state'], 'ready')
+
+    def test_install_issued_sets_up_a_laptop_claude_agent_without_the_connector(self):
+        from csl_nats_machine import install_issued
+
+        self.store.close()
+        session = str(uuid.uuid4())
+        with patch('csl_bridge_claude_notify.endpoint', return_value='1:100'):
+            result = install_issued(self.metadata, self.config, 'laptop-worker', 'claude', session, 'fixture-jwt', 'fixture-seed')
+        self.assertEqual(result, {'state': 'ready', 'step': 'onboarded'})
+        endpoint = read_private(self.config)['agents']['laptop-worker']
+        self.assertEqual((endpoint['session'], endpoint['claude_config']), (session, str(self.profile)))
+        creds = Path(endpoint['credentials'])
+        self.assertEqual(creds.stat().st_mode & 0o777, 0o600)
+        self.assertTrue((self.root / 'mailboxes' / 'laptop-worker').is_dir())
+        hooks = read_private(self.profile / 'settings.json')['hooks']
+        self.assertTrue(all(any('laptop-worker' in handler['command'] for group in hooks[event] for handler in group['hooks'])
+                            for event in ('SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop')))
+        self.assertEqual(read_private(self.routes)['senders']['laptop-worker'], str(self.config))
+        self.assertEqual(install_issued(self.metadata, self.config, 'laptop-codex', 'codex', session, 'j', 's'),
+                         {'state': 'failed', 'step': 'unsupported_cli'})
+        with patch('csl_bridge_claude_notify.endpoint', return_value=None):
+            failed = install_issued(self.metadata, self.config, 'laptop-other', 'claude', str(uuid.uuid4()), 'j', 's')
+        self.assertEqual(failed['state'], 'failed')
+        self.assertNotIn('laptop-other', read_private(self.config)['agents'])
 
     def test_interrupted_change_recovers_on_connector_restart(self):
         with patch.object(self.machine, 'sender', side_effect=OSError):

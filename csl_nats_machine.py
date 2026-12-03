@@ -10,6 +10,7 @@ import shlex
 import ssl
 import sqlite3
 import sys
+import time
 from tempfile import NamedTemporaryFile
 from threading import Event, RLock, Thread
 
@@ -21,6 +22,8 @@ from csl_nats_renewal import JWT_START, SEED_START, claims
 
 HOOK_EVENTS = ('SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop')
 PROVISION_WAIT = 8
+WATCHDOG_INTERVAL = 10
+STUCK_AFTER = 180
 SUBSCRIBE_RETRY_DELAY = 2
 LOG = logging.getLogger(__name__)
 APPLY_ERRORS = (BridgeError, OSError, ValueError, KeyError, TypeError, sqlite3.Error,
@@ -77,6 +80,9 @@ def enrollment_credentials(jwt, seed, name):
 class ReceiverDrain:
     request: Event | None = None
     carry_claude: bool = False
+    beat: float = 0.0
+    loop: object = None
+    connection: object = None
 
 
 @dataclass
@@ -93,6 +99,7 @@ class Receivers:
         self.connector = connector
         self.path = path
         self.running = {}
+        self.retiring = {}
         self.lock = RLock()
         with connector.store.transaction() as db:
             db.execute('''CREATE TABLE IF NOT EXISTS nats_move_pauses (
@@ -114,7 +121,11 @@ class Receivers:
             return self.start_receiver(settings, name, endpoint).ready
 
     def start_receiver(self, settings, name, endpoint):
-        stop, ready, drain = Event(), Event(), ReceiverDrain()
+        if (run := self.running.get(name)) and run.thread.is_alive() and not run.stop.is_set():
+            if run.session == endpoint['session']:
+                return run
+            self.stop(name)
+        stop, ready, drain = Event(), Event(), ReceiverDrain(beat=time.monotonic())
         session = endpoint['session']
         if endpoint.get('cli') != 'claude':
             from csl_nats_turns import prepare
@@ -127,8 +138,21 @@ class Receivers:
         self.running[name] = run
         return run
 
+    def retired(self, name):
+        """Forget a retired receiver once its thread has exited; report whether it has."""
+        run = self.retiring.get(name)
+        if run is None:
+            return True
+        if run.thread.is_alive():
+            return False
+        del self.retiring[name]
+        self.connector.nats_turn_routes.pop((name, run.session), None)
+        return True
+
     def stop(self, name):
         with self.lock:
+            if not self.retired(name):
+                raise BridgeError('Receiver is still stopping; retry the same operation')
             if run := self.running.get(name):
                 run.stop.set()
                 run.thread.join(timeout=2.5)
@@ -136,6 +160,75 @@ class Receivers:
                     raise BridgeError('Receiver is still stopping; retry the same operation')
                 self.connector.nats_turn_routes.pop((name, run.session), None)
                 del self.running[name]
+
+    def abandon(self, name):
+        """Retire a receiver that no longer makes progress.
+
+        Its connection is closed so a blocked await fails, and no replacement
+        starts until its thread has exited: two loops on one inbox could
+        deliver or wake twice."""
+        run = self.running.pop(name)
+        run.stop.set()
+        self.retiring[name] = run
+        if run.drain.loop is not None and run.drain.connection is not None:
+            try:
+                asyncio.run_coroutine_threadsafe(run.drain.connection.close(), run.drain.loop)
+            except RuntimeError:
+                pass
+
+    def supervise_once(self, quiet):
+        """Keep running receivers equal to the configured ones, without a connector restart.
+
+        New config entries are started, removed ones stopped, and a receiver
+        whose thread died or whose loop has not advanced for STUCK_AFTER
+        seconds is restarted. Pending provisioning and move pauses are left
+        to their own operations."""
+        from csl_nats import local_receivers
+
+        with self.lock:
+            settings = config(self.path, quarantine=True)
+            pending = {row['name'] for row in self.connector.store.rows('SELECT name FROM nats_provisioning')} \
+                if self.connector.store.rows("SELECT name FROM sqlite_master WHERE name='nats_provisioning'") else set()
+            wanted = local_receivers(self.connector, settings, quiet=quiet)
+            quiet.clear()
+            quiet.update(set(settings['agents']) - set(wanted))
+            now = time.monotonic()
+            for name in list(self.retiring):
+                if not self.retired(name):
+                    LOG.warning('NATS receiver %s has not exited after retirement; csl agents doctor %s', name, name)
+            for name in list(self.running):
+                if name in pending or self.paused(name):
+                    continue
+                run = self.running[name]
+                if name not in wanted:
+                    LOG.info('NATS receiver %s removed from configuration; stopping', name)
+                    try:
+                        self.stop(name)
+                    except BridgeError:
+                        self.abandon(name)
+                elif not run.thread.is_alive():
+                    LOG.warning('NATS receiver %s exited; restarting', name)
+                    del self.running[name]
+                    self.connector.nats_turn_routes.pop((name, run.session), None)
+                elif now - run.drain.beat > STUCK_AFTER:
+                    LOG.warning('NATS receiver %s stuck for %ds; restarting', name, int(now - run.drain.beat))
+                    self.abandon(name)
+                elif run.session != wanted[name]['session']:
+                    LOG.info('NATS receiver %s moved to another session; restarting', name)
+                    self.stop(name)
+            for name, endpoint in wanted.items():
+                if name not in self.running and name not in pending and name not in self.retiring:
+                    if not self.paused(name):
+                        LOG.info('NATS receiver %s started by the watchdog', name)
+                    self.start(settings, name, endpoint)
+
+    def supervise(self):
+        quiet = set()
+        while not self.connector.stop.wait(WATCHDOG_INTERVAL):
+            try:
+                self.supervise_once(quiet)
+            except (BridgeError, OSError, sqlite3.Error) as error:
+                LOG.warning('NATS receiver watchdog deferred (%s)', type(error).__name__)
 
     def move_endpoint(self, name, session):
         configured = read_private(self.path)['agents']
@@ -449,8 +542,20 @@ class Machine:
         else:
             raw['agents'].pop(name, None)
         write_private(self.receivers.path, encode(raw))
+        if not enabled and endpoint and endpoint.get('cli') == 'claude':
+            self.step = 'mailbox_removal'
+            self.remove_mailbox(name, Path(endpoint['mailbox_home']).expanduser())
         with self.connector.store.transaction() as db:
             db.execute('DELETE FROM nats_provisioning WHERE name=?', (name,))
+
+    def remove_mailbox(self, name, mailbox):
+        """Delete the agent's CSL-created mailbox; any other path is left alone."""
+        import shutil
+
+        if mailbox.absolute() != self.mailbox_dir / name or mailbox.is_symlink():
+            return
+        if mailbox.is_dir():
+            shutil.rmtree(mailbox)
 
     def resume_pending(self):
         failed = set()
@@ -539,6 +644,53 @@ class Machine:
         if not ready.wait(PROVISION_WAIT):
             return {'state': 'failed', 'step': 'receiver_ready'}
         return {'state': 'ready', 'step': 'onboarded'}
+
+
+class _OfflineReceivers:
+    """Receiver stand-in for an install outside the connector process.
+
+    The running connector's watchdog starts the receiver from the new
+    mapping, so nothing is started or awaited here."""
+
+    def __init__(self, connector, path):
+        self.connector = connector
+        self.path = path
+
+    def stop(self, name):
+        return None
+
+    def start(self, settings, name, endpoint):
+        started = Event()
+        started.set()
+        return started
+
+
+def install_issued(metadata_path, config_path, name, cli, session, jwt, seed):
+    """Install a credential issued by the owner delegate on a machine without provisioning.
+
+    Same steps as a machine onboard: 0600 credential, mapping, sender route,
+    Claude mailbox, hook wrapper and hook entries. Returns {state, step};
+    the credential is never printed or returned."""
+    from types import SimpleNamespace
+
+    if cli != 'claude':
+        return {'state': 'failed', 'step': 'unsupported_cli'}
+    config_path = Path(config_path).expanduser().absolute()
+    try:
+        settings = config(config_path, load_agents=False)
+        store = Store(settings['connector_home'])
+    except (BridgeError, OSError, sqlite3.Error):
+        return {'state': 'failed', 'step': 'adapter_config'}
+    try:
+        connector = SimpleNamespace(store=store, agents={}, locks={}, waiters={}, nats_turn_routes={})
+        try:
+            machine = Machine(_OfflineReceivers(connector, config_path), metadata_path)
+        except (BridgeError, OSError, KeyError, TypeError, ValueError, sqlite3.Error):
+            return {'state': 'failed', 'step': 'machine_config'}
+        return machine.apply(encode({'action': 'onboard', 'name': name, 'cli': cli, 'thread': session,
+                                     'jwt': jwt, 'seed': seed}).encode())
+    finally:
+        store.close()
 
 
 async def provision_loop(machine_adapter, settings):

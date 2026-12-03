@@ -27,7 +27,7 @@ func agentInboxPrefix(tenant, name string) string {
 }
 
 func isRegisteredName(name string) bool {
-	return agentName.MatchString(name) && name != "owner" && name != "csl-control" && name != "csl-ci" && name != "ci-notices" && name != "hub-notifier"
+	return agentName.MatchString(name) && name != "owner" && name != "csl-control" && name != "csl-ci" && name != "ci-notices" && name != "hub-notifier" && name != "csl-secrets"
 }
 
 func validAgent(agent Agent) bool {
