@@ -49,6 +49,11 @@ type Options struct {
 	// ApproverTimeout bounds the wait for the Codex approver (the device
 	// code's life).
 	ApproverTimeout time.Duration
+	// CodexPersonHint is fixed text added to person-check notices, such as
+	// the tunnel command from the runbook. Never a secret.
+	CodexPersonHint string
+	// CodexApprover is the identity allowed to send login.codex.notice.
+	CodexApprover string
 }
 
 // Service answers csl.<tenant>.ctl.secrets.<caller>.
@@ -65,6 +70,8 @@ type Service struct {
 	reindex chan struct{}
 	conn    *nats.Conn
 	logins  chan struct{}
+	pendMu  sync.Mutex
+	pending map[string]string // login request_id -> target
 }
 
 type ingestKey struct {
@@ -105,6 +112,9 @@ func New(state, store jetstream.KeyValue, vault Vault, opts Options) (*Service, 
 	if opts.CodexLoginCollection == "" {
 		opts.CodexLoginCollection = "codex-login"
 	}
+	if opts.CodexApprover == "" {
+		opts.CodexApprover = "codex-approver"
+	}
 	if opts.ApproverTimeout <= 0 {
 		opts.ApproverTimeout = 5 * time.Minute
 	}
@@ -113,6 +123,7 @@ func New(state, store jetstream.KeyValue, vault Vault, opts Options) (*Service, 
 		slots: make(chan struct{}, opts.MaxInFlight), ingest: map[string]ingestKey{},
 		reindex: make(chan struct{}, 1),
 		logins:  make(chan struct{}, maxPendingLogins),
+		pending: map[string]string{},
 	}, nil
 }
 
@@ -287,6 +298,9 @@ func (s *Service) handle(ctx context.Context, caller string, body []byte, reques
 	case "login.codex":
 		out.mode, out.secret = ModeUse, s.opts.CodexLoginCollection
 		return s.loginCodex(ctx, caller, *request, out, now)
+	case "login.codex.notice":
+		out.secret = s.opts.CodexLoginCollection
+		return s.loginNotice(ctx, caller, *request, out)
 	case "admin.put.key", "admin.put", "admin.rotate", "admin.tag":
 		out.mode = ModeAdmin
 		return s.ingestOp(ctx, caller, *request, now)

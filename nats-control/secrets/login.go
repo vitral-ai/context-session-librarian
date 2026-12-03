@@ -67,12 +67,20 @@ func (s *Service) loginCodex(ctx context.Context, caller string, request Request
 		<-s.logins
 		return refusal
 	}
+	s.pendMu.Lock()
+	s.pending[request.RequestID] = caller
+	s.pendMu.Unlock()
 	go s.forwardLogin(caller, request)
 	return PendingReply{V: ProtocolVersion, RequestID: request.RequestID, Pending: true}
 }
 
 func (s *Service) forwardLogin(caller string, request Request) {
-	defer func() { <-s.logins }()
+	defer func() {
+		s.pendMu.Lock()
+		delete(s.pending, request.RequestID)
+		s.pendMu.Unlock()
+		<-s.logins
+	}()
 	ctx, cancel := context.WithTimeout(context.Background(), s.opts.ApproverTimeout)
 	defer cancel()
 	result := LoginResult{V: ProtocolVersion, RequestID: request.RequestID, State: "failed"}
@@ -116,4 +124,47 @@ func oneLine(message string) string {
 		message = string(runes[:200])
 	}
 	return strings.TrimSpace(message)
+}
+
+var (
+	noticePage    = regexp.MustCompile(`^[a-z0-9_-]{1,40}$`)
+	noticeAccount = regexp.MustCompile(`^[A-Za-z0-9._%+@-]{1,128}$`)
+)
+
+// PersonNotice tells a waiting target (and through its kit, the person)
+// that the approver needs a person check before it can finish.
+type PersonNotice struct {
+	V           int    `json:"v"`
+	RequestID   string `json:"request_id"`
+	State       string `json:"state"`
+	Page        string `json:"page"`
+	Account     string `json:"account,omitempty"`
+	WaitSeconds int    `json:"wait_seconds"`
+	Hint        string `json:"hint,omitempty"`
+}
+
+// loginNotice relays the approver's person-check notice to the target of a
+// pending login on this replica. Only the configured approver may send it.
+func (s *Service) loginNotice(ctx context.Context, caller string, request Request, out *outcome) any {
+	if caller != s.opts.CodexApprover {
+		return refuse(ReasonWrongMode, "only the Codex approver sends login notices")
+	}
+	if !noticePage.MatchString(request.Page) || request.WaitSeconds < 0 || request.WaitSeconds > 3600 ||
+		(request.Account != "" && !noticeAccount.MatchString(request.Account)) {
+		return refuse(ReasonBadRequest, "notice needs page (a-z0-9_-), wait_seconds 0-3600 and an optional account")
+	}
+	s.pendMu.Lock()
+	target, ok := s.pending[request.RequestID]
+	s.pendMu.Unlock()
+	if !ok {
+		return refuse(ReasonBadRequest, "no pending login with that request_id")
+	}
+	out.target = request.RequestID + " " + request.Page + " for " + target
+	notice := PersonNotice{V: ProtocolVersion, RequestID: request.RequestID, State: "person_wait", Page: request.Page,
+		Account: request.Account, WaitSeconds: request.WaitSeconds, Hint: s.opts.CodexPersonHint}
+	payload, _ := json.Marshal(notice)
+	if err := s.conn.Publish("_INBOX.csl."+s.opts.Tenant+"."+target+".secrets."+request.RequestID, payload); err != nil {
+		return s.unavailable("notice delivery", err)
+	}
+	return OK{V: ProtocolVersion, OK: true}
 }

@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -752,6 +753,89 @@ func TestServiceTagKeepsLegacyTags(t *testing.T) {
 	h.expect("owner", map[string]any{"op": "admin.tag", "secret": "dev-google-a-password", "tags": map[string]string{"file-encoding": ""}}, "")
 	if _, ok := h.vault.tags["dev-google-a-password"]["file-encoding"]; ok {
 		t.Fatal("legacy tag not removed")
+	}
+	h.assertAuditClean()
+}
+
+func TestServiceLoginCodexPersonNotice(t *testing.T) {
+	h := newHarness(t)
+	h.service.opts.CodexPersonHint = "ssh -L 9222:localhost:9222 approver"
+	h.putState("agent.codex-approver", map[string]any{"role": "worker", "cli": "none", "machine": "approver", "kind": "machine"})
+	h.setup()
+	if _, err := h.service.Subscribe(h.conn); err != nil {
+		t.Fatal(err)
+	}
+	notice := func(caller string, fields map[string]any) map[string]any {
+		fields["op"] = "login.codex.notice"
+		return h.call(caller, fields)
+	}
+	replies := make(chan []string, 1)
+	release := make(chan struct{})
+	approver, err := h.conn.Subscribe("csl.vi.approve.codex", func(msg *nats.Msg) {
+		var request approverRequest
+		_ = json.Unmarshal(msg.Data, &request)
+		id := request.RequestID
+		got := []string{}
+		for _, try := range []struct {
+			caller string
+			fields map[string]any
+		}{
+			{"runner", map[string]any{"request_id": id, "page": "cloudflare", "wait_seconds": 60}},
+			{"codex-approver", map[string]any{"request_id": "req-unknown", "page": "cloudflare", "wait_seconds": 60}},
+			{"codex-approver", map[string]any{"request_id": id, "page": "Bad Page!", "wait_seconds": 60}},
+			{"codex-approver", map[string]any{"request_id": id, "page": "cloudflare", "account": "dev7@example.test", "wait_seconds": 600}},
+		} {
+			reply := notice(try.caller, try.fields)
+			code, _ := reply["error"].(string)
+			got = append(got, code)
+		}
+		replies <- got
+		<-release
+		_ = msg.Respond([]byte(`{"state":"approved","message":"approved"}`))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer approver.Unsubscribe()
+	h.expect("owner", map[string]any{"op": "admin.role.put", "role": "codex-approve", "grants": []map[string]string{{"collection": "codex-login", "mode": "use"}}}, "")
+	h.expect("owner", map[string]any{"op": "admin.assign.add", "identity": "runner", "role": "codex-approve"}, "")
+	sub, err := h.conn.SubscribeSync("_INBOX.csl.vi.runner.secrets.req-p001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = h.conn.Flush()
+	h.expect("runner", map[string]any{"op": "login.codex", "code": "ABCD-12345", "request_id": "req-p001"}, "")
+	if got := <-replies; !slices.Equal(got, []string{ReasonWrongMode, ReasonBadRequest, ReasonBadRequest, ""}) {
+		t.Fatalf("notice replies: %v", got)
+	}
+	msg, err := sub.NextMsg(5 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var forwarded PersonNotice
+	if err := json.Unmarshal(msg.Data, &forwarded); err != nil {
+		t.Fatal(err)
+	}
+	if forwarded.State != "person_wait" || forwarded.Page != "cloudflare" || forwarded.Account != "dev7@example.test" ||
+		forwarded.WaitSeconds != 600 || forwarded.Hint != h.service.opts.CodexPersonHint {
+		t.Fatalf("notice: %+v", forwarded)
+	}
+	close(release)
+	msg, err = sub.NextMsg(5 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result LoginResult
+	if err := json.Unmarshal(msg.Data, &result); err != nil || result.State != "approved" {
+		t.Fatalf("result: %s", msg.Data)
+	}
+	if extra, err := sub.NextMsg(200 * time.Millisecond); err == nil {
+		t.Fatalf("unexpected extra message: %s", extra.Data)
+	}
+	// After the login ends, a late notice is refused.
+	time.Sleep(50 * time.Millisecond)
+	if reply := notice("codex-approver", map[string]any{"request_id": "req-p001", "page": "cloudflare", "wait_seconds": 60}); reply["error"] != ReasonBadRequest {
+		t.Fatalf("late notice: %v", reply)
 	}
 	h.assertAuditClean()
 }
