@@ -35,7 +35,8 @@ The user-assigned managed identity needs Key Vault Secrets Officer on the vault
 
 ## NATS user `csl-secrets`
 
-- subscribe `csl.<tenant>.ctl.secrets.*` (queue group `csl-secrets`) and `_INBOX.csl.<tenant>.csl-secrets.>`
+- subscribe `csl.<tenant>.ctl.secrets.*` and `csl.<tenant>.ctl.secrets.delegated.<owner_delegate>`
+  (queue group `csl-secrets`), and `_INBOX.csl.<tenant>.csl-secrets.>`
 - respond to requests: response permission (`allow_responses`, max 1)
 - JetStream API (prefix `$JS.<domain>.API` when a domain is set):
   - `CSL_STATE`, read only: `$JS.API.STREAM.INFO.KV_CSL_STATE`,
@@ -46,6 +47,13 @@ The user-assigned managed identity needs Key Vault Secrets Officer on the vault
     `$JS.API.CONSUMER.CREATE.KV_CSL_SECRETS.>`, `$JS.API.CONSUMER.DELETE.KV_CSL_SECRETS.>`
     (key listing for `admin.role.list` / `admin.assign.list`)
 - `csl-secrets` is a reserved name: nats-control refuses to enroll an agent with it.
+
+## Delegate route
+
+The owner delegate's delegated credential (not its ordinary agent credential)
+publishes `csl.<tenant>.ctl.secrets.delegated.<owner_delegate>` with replies on
+`_INBOX.csl.<tenant>.delegated.<owner_delegate>.*`. There it may list roles and
+assignments, reindex, and assign or remove existing roles for other identities.
 
 ## Bucket `CSL_SECRETS`
 

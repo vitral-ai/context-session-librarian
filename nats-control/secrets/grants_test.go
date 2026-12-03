@@ -16,7 +16,7 @@ func TestResolveAccessMergesCurrentAssignments(t *testing.T) {
 	}
 	access := resolveAccess(Assignments{Roles: []Assignment{
 		{Role: "runner"}, {Role: "codes", Until: &future}, {Role: "old", Until: &past}, {Role: "deleted"},
-	}}, roles, now)
+	}}, roles, now, time.Time{})
 	if !slices.Equal(access["dev-core"], []string{ModeCode, ModeUse}) || !slices.Equal(access["dev-acct"], []string{ModeCode}) {
 		t.Fatalf("access: %v", access)
 	}
@@ -24,9 +24,14 @@ func TestResolveAccessMergesCurrentAssignments(t *testing.T) {
 		t.Fatal("expired assignment still grants")
 	}
 	// The expiry instant itself no longer grants.
-	access = resolveAccess(Assignments{Roles: []Assignment{{Role: "codes", Until: &now}}}, roles, now)
+	access = resolveAccess(Assignments{Roles: []Assignment{{Role: "codes", Until: &now}}}, roles, now, time.Time{})
 	if len(access) != 0 {
 		t.Fatalf("assignment at its expiry still grants: %v", access)
+	}
+	// An assignment older than the identity's current registration is void.
+	access = resolveAccess(Assignments{Roles: []Assignment{{Role: "runner", CreatedAt: past}, {Role: "codes", CreatedAt: now}}}, roles, now, now)
+	if _, ok := access["dev-core"]; ok || len(access["dev-acct"]) != 1 {
+		t.Fatalf("stale assignment still grants: %v", access)
 	}
 }
 

@@ -191,9 +191,22 @@ func (h *harness) call(caller string, request map[string]any) map[string]any {
 	return decoded
 }
 
+// delegatedCaller marks a request sent on the owner delegate's route.
+const delegatedCaller = "delegated:lead"
+
 func (h *harness) expect(caller string, request map[string]any, code string) map[string]any {
 	h.t.Helper()
-	reply := h.call(caller, request)
+	var reply map[string]any
+	if caller == delegatedCaller {
+		if _, ok := request["v"]; !ok {
+			request["v"] = 1
+		}
+		body, _ := json.Marshal(request)
+		raw, _ := json.Marshal(h.service.HandleDelegated(h.ctx, body))
+		_ = json.Unmarshal(raw, &reply)
+	} else {
+		reply = h.call(caller, request)
+	}
 	got, _ := reply["error"].(string)
 	if got != code {
 		h.t.Fatalf("%s %v: error=%q message=%v, want %q", caller, request["op"], got, reply["message"], code)
@@ -235,7 +248,7 @@ func (h *harness) setup() {
 		"grants": []map[string]string{{"collection": "dev-google-a", "mode": "code"}}}, "")
 	h.expect("owner", map[string]any{"op": "admin.role.put", "role": "core-admin",
 		"grants": []map[string]string{{"collection": "dev-core", "mode": "admin"}}}, "")
-	h.expect("lead", map[string]any{"op": "admin.assign.add", "identity": "runner", "role": "runner-dev"}, "")
+	h.expect(delegatedCaller, map[string]any{"op": "admin.assign.add", "identity": "runner", "role": "runner-dev"}, "")
 }
 
 func TestServiceGetCodeAndRefusals(t *testing.T) {
@@ -290,6 +303,11 @@ func TestServiceGetCodeAndRefusals(t *testing.T) {
 	// Revocation of the assignment acts at the next request.
 	h.expect("owner", map[string]any{"op": "admin.assign.remove", "identity": "other", "role": "codes-only"}, "")
 	h.expect("other", map[string]any{"op": "code", "secret": "dev-google-a-totp", "pub": pub}, ReasonNotAssigned)
+	// A re-enrolled agent with the same name does not inherit assignments.
+	h.putState("agent.runner", map[string]any{"role": "worker", "cli": "codex", "machine": "fixture",
+		"coordinators": []string{"lead", "coord"}, "registered_at": h.now.Add(time.Second).Format(time.RFC3339)})
+	h.expect("runner", map[string]any{"op": "get", "secret": "dev-google-a-password", "pub": pub}, ReasonNotAssigned)
+	h.putState("agent.runner", map[string]any{"role": "worker", "cli": "codex", "machine": "fixture", "coordinators": []string{"lead", "coord"}})
 	// Revoking the identity acts at the next request too.
 	h.putState("revoked.runner", map[string]any{"blocked": true})
 	h.expect("runner", map[string]any{"op": "get", "secret": "dev-google-a-password", "pub": pub}, ReasonRevoked)
@@ -316,11 +334,17 @@ func TestServiceAdminLimits(t *testing.T) {
 	grants := []map[string]string{{"collection": "dev-google-a", "mode": "use"}}
 	h.expect("runner", map[string]any{"op": "admin.role.put", "role": "mine", "grants": grants}, ReasonWrongMode)
 	h.expect("coord", map[string]any{"op": "admin.role.delete", "role": "runner-dev"}, ReasonWrongMode)
-	// The delegate defines no roles and never assigns to itself.
-	h.expect("lead", map[string]any{"op": "admin.role.put", "role": "mine", "grants": grants}, ReasonWrongMode)
-	h.expect("lead", map[string]any{"op": "admin.role.delete", "role": "runner-dev"}, ReasonWrongMode)
-	h.expect("lead", map[string]any{"op": "admin.assign.add", "identity": "lead", "role": "runner-dev"}, ReasonWrongMode)
-	h.expect("lead", map[string]any{"op": "admin.role.list"}, "")
+	// The delegate's ordinary credential is a normal agent.
+	h.expect("lead", map[string]any{"op": "admin.role.list"}, ReasonWrongMode)
+	h.expect("lead", map[string]any{"op": "admin.assign.add", "identity": "other", "role": "runner-dev"}, ReasonWrongMode)
+	h.expect("lead", map[string]any{"op": "admin.assign.list"}, ReasonWrongMode)
+	// On its delegated route it defines no roles, reads nothing and never assigns to itself.
+	h.expect(delegatedCaller, map[string]any{"op": "admin.role.put", "role": "mine", "grants": grants}, ReasonWrongMode)
+	h.expect(delegatedCaller, map[string]any{"op": "admin.role.delete", "role": "runner-dev"}, ReasonWrongMode)
+	h.expect(delegatedCaller, map[string]any{"op": "admin.assign.add", "identity": "lead", "role": "runner-dev"}, ReasonWrongMode)
+	h.expect(delegatedCaller, map[string]any{"op": "list"}, ReasonWrongMode)
+	h.expect(delegatedCaller, map[string]any{"op": "admin.put.key", "secret": "dev-x"}, ReasonWrongMode)
+	h.expect(delegatedCaller, map[string]any{"op": "admin.role.list"}, "")
 	h.expect("coord", map[string]any{"op": "admin.role.list"}, ReasonWrongMode)
 	h.expect("coord", map[string]any{"op": "admin.reindex"}, ReasonWrongMode)
 	// Coordinator: assignable role to its own team only.
@@ -340,7 +364,7 @@ func TestServiceAdminLimits(t *testing.T) {
 	if len(roles["roles"].(map[string]any)) != 3 {
 		t.Fatalf("roles: %v", roles)
 	}
-	all := h.expect("lead", map[string]any{"op": "admin.assign.list"}, "")
+	all := h.expect(delegatedCaller, map[string]any{"op": "admin.assign.list"}, "")
 	if _, ok := all["assignments"].(map[string]any)["runner"]; !ok {
 		t.Fatalf("assignments: %v", all)
 	}
@@ -410,8 +434,9 @@ func TestServiceIngestion(t *testing.T) {
 	h.expect("owner", map[string]any{"op": "admin.tag", "secret": "dev-google-a-totp", "tags": map[string]string{"type": "stored"}}, ReasonBadRequest)
 	pubT, _, _ := newKey(t)
 	h.expect("runner", map[string]any{"op": "get", "secret": "dev-google-a-totp", "pub": pubT}, ReasonWrongType)
-	// The delegate has no write bypass.
+	// The delegate has no write bypass on either route.
 	h.expect("lead", map[string]any{"op": "admin.put.key", "secret": "dev-lead-token"}, ReasonWrongMode)
+	h.expect(delegatedCaller, map[string]any{"op": "admin.put.key", "secret": "dev-lead-token"}, ReasonWrongMode)
 	h.expect("other", map[string]any{"op": "admin.tag", "secret": "dev-google-a-password", "tags": tags}, ReasonWrongMode)
 	h.expect("owner", map[string]any{"op": "admin.tag", "secret": "dev-other-token", "tags": map[string]string{"collections": "dev-core,dev-google-a"}}, "")
 	// The new tag is indexed at once: runner (dev-google-a use) now sees it.
@@ -455,6 +480,22 @@ func TestServiceOverNATS(t *testing.T) {
 	_ = json.Unmarshal(msg.Data, &reply)
 	if open(t, reply, public, private).Value != canaryPassword {
 		t.Fatal("value mismatch over NATS")
+	}
+	// The delegated route answers only on the delegated inbox.
+	listBody := []byte(`{"v":1,"op":"admin.role.list"}`)
+	dinbox := "_INBOX.csl.vi.delegated.lead.r1"
+	dsub, _ := h.conn.SubscribeSync(dinbox)
+	if err := h.conn.PublishRequest("csl.vi.ctl.secrets.delegated.lead", dinbox, listBody); err != nil {
+		t.Fatal(err)
+	}
+	if msg, err := dsub.NextMsg(5 * time.Second); err != nil || !strings.Contains(string(msg.Data), "runner-dev") {
+		t.Fatalf("delegated route: %v", err)
+	}
+	wrong := "_INBOX.csl.vi.lead.r2"
+	wsub, _ := h.conn.SubscribeSync(wrong)
+	_ = h.conn.PublishRequest("csl.vi.ctl.secrets.delegated.lead", wrong, listBody)
+	if _, err := wsub.NextMsg(300 * time.Millisecond); !errors.Is(err, nats.ErrTimeout) {
+		t.Fatalf("delegated route answered the ordinary inbox: %v", err)
 	}
 	// A reply inbox that is not the caller's own gets no answer.
 	foreign := "_INBOX.csl.vi.other.x1"

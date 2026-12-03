@@ -105,9 +105,29 @@ func New(state, store jetstream.KeyValue, vault Vault, opts Options) (*Service, 
 // Subject is the wildcard subject the service subscribes.
 func (s *Service) Subject() string { return "csl." + s.opts.Tenant + ".ctl." + verb + ".*" }
 
+// DelegatedSubject is the owner delegate's route. Only the delegated
+// credential can publish it; the delegate's ordinary agent credential can
+// publish only ctl.*.<own-name>, which this six-token subject does not match.
+func (s *Service) DelegatedSubject() string {
+	return "csl." + s.opts.Tenant + ".ctl." + verb + ".delegated." + s.opts.OwnerDelegate
+}
+
 // Subscribe starts answering requests on conn. Replicas share a queue group.
-func (s *Service) Subscribe(conn *nats.Conn) (*nats.Subscription, error) {
-	return conn.QueueSubscribe(s.Subject(), queueGroup, s.handleMsg)
+func (s *Service) Subscribe(conn *nats.Conn) ([]*nats.Subscription, error) {
+	first, err := conn.QueueSubscribe(s.Subject(), queueGroup, s.handleMsg)
+	if err != nil {
+		return nil, err
+	}
+	subscriptions := []*nats.Subscription{first}
+	if s.opts.OwnerDelegate != "" {
+		delegated, err := conn.QueueSubscribe(s.DelegatedSubject(), queueGroup, s.handleDelegatedMsg)
+		if err != nil {
+			_ = first.Unsubscribe()
+			return nil, err
+		}
+		subscriptions = append(subscriptions, delegated)
+	}
+	return subscriptions, nil
 }
 
 // Run refreshes the vault index now, then on the interval and on admin.reindex.
@@ -151,6 +171,18 @@ func (s *Service) handleMsg(msg *nats.Msg) {
 	if !control.AgentNameValid(caller) || !strings.HasPrefix(msg.Reply, control.AgentInboxPrefix(s.opts.Tenant, caller)+".") {
 		return
 	}
+	s.dispatch(msg, func(ctx context.Context) any { return s.Handle(ctx, caller, msg.Data) })
+}
+
+func (s *Service) handleDelegatedMsg(msg *nats.Msg) {
+	if s.opts.OwnerDelegate == "" || msg.Subject != s.DelegatedSubject() ||
+		!strings.HasPrefix(msg.Reply, "_INBOX.csl."+s.opts.Tenant+".delegated."+s.opts.OwnerDelegate+".") {
+		return
+	}
+	s.dispatch(msg, func(ctx context.Context) any { return s.HandleDelegated(ctx, msg.Data) })
+}
+
+func (s *Service) dispatch(msg *nats.Msg, handle func(context.Context) any) {
 	select {
 	case s.slots <- struct{}{}:
 	default:
@@ -161,7 +193,7 @@ func (s *Service) handleMsg(msg *nats.Msg) {
 		defer func() { <-s.slots }()
 		ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
 		defer cancel()
-		s.respond(msg, s.Handle(ctx, caller, msg.Data))
+		s.respond(msg, handle(ctx))
 	}()
 }
 
@@ -183,16 +215,34 @@ type outcome struct {
 // Handle answers one request from an authenticated caller. It returns the
 // reply object: a *Refusal or an op-specific reply.
 func (s *Service) Handle(ctx context.Context, caller string, body []byte) any {
+	return s.handleAs(ctx, caller, false, body)
+}
+
+// HandleDelegated answers one request on the owner delegate's route. It may
+// only list roles and assignments, reindex, and assign existing roles to
+// identities other than the delegate.
+func (s *Service) HandleDelegated(ctx context.Context, body []byte) any {
+	if s.opts.OwnerDelegate == "" {
+		return refuse(ReasonWrongMode, "no owner delegate is configured")
+	}
+	return s.handleAs(ctx, s.opts.OwnerDelegate, true, body)
+}
+
+func (s *Service) handleAs(ctx context.Context, caller string, delegated bool, body []byte) any {
 	var request Request
 	out := outcome{}
-	ctx = context.WithValue(ctx, auditScopeKey{}, &auditScope{caller: caller, out: &out})
+	ctx = context.WithValue(ctx, auditScopeKey{}, &auditScope{caller: caller, out: &out, delegated: delegated})
+	auditCaller := caller
+	if delegated {
+		auditCaller = caller + " for owner"
+	}
 	reply := s.handle(ctx, caller, body, &request, &out)
 	result, reason := "ok", ""
 	var refusal *Refusal
 	if errors.As(asError(reply), &refusal) {
 		result, reason = "refused", refusal.Code
 	}
-	if err := s.audit(ctx, caller, out, result, reason); err != nil {
+	if err := s.audit(ctx, auditCaller, out, result, reason); err != nil {
 		s.opts.Logger.Error("secrets audit write failed", "tenant", s.opts.Tenant, "op", out.op, "error", err)
 		if result == "ok" && (out.op == "get" || out.op == "code") {
 			// Never hand out a value or code without an audit record. Writes
@@ -200,7 +250,7 @@ func (s *Service) Handle(ctx context.Context, caller string, body []byte) any {
 			reply, result, reason = refuse(ReasonUnavailable, "audit unavailable, retry"), "refused", ReasonUnavailable
 		}
 	}
-	s.opts.Logger.Info("secrets request", "tenant", s.opts.Tenant, "caller", caller, "op", out.op,
+	s.opts.Logger.Info("secrets request", "tenant", s.opts.Tenant, "caller", auditCaller, "op", out.op,
 		"secret", out.secret, "target", out.target, "result", result, "reason", reason)
 	return reply
 }
@@ -228,7 +278,18 @@ func (s *Service) handle(ctx context.Context, caller string, body []byte, reques
 	if refusal != nil {
 		return refusal
 	}
+	if scope, ok := ctx.Value(auditScopeKey{}).(*auditScope); ok {
+		scope.registeredAt = agent.RegisteredAt
+	}
 	now := s.opts.Clock().UTC()
+	if s.delegated(ctx) {
+		switch request.Op {
+		case "admin.assign.add", "admin.assign.remove", "admin.assign.list", "admin.role.list", "admin.reindex":
+		default:
+			out.mode = ModeAdmin
+			return refuse(ReasonWrongMode, "the delegated route only manages assignments")
+		}
+	}
 	switch request.Op {
 	case "list":
 		return s.list(ctx, caller, now)
@@ -275,15 +336,26 @@ func (s *Service) caller(ctx context.Context, caller string) (control.Agent, *Re
 // isOwner is the owner credential: the only caller with every admin power.
 func isOwner(caller string) bool { return caller == "owner" }
 
-// isManager is the owner or its delegate: they may list everything and assign
-// existing roles to others. Only the owner defines roles, writes outside its
-// own admin collections, or assigns to itself.
-func (s *Service) isManager(caller string) bool {
-	return isOwner(caller) || (s.opts.OwnerDelegate != "" && caller == s.opts.OwnerDelegate)
+// delegated reports whether the request came on the owner delegate's route.
+func (s *Service) delegated(ctx context.Context) bool {
+	scope, ok := ctx.Value(auditScopeKey{}).(*auditScope)
+	return ok && scope.delegated
+}
+
+// isManager is the owner, or the delegate on its delegated route: they may
+// list everything and assign existing roles to others. Only the owner defines
+// roles, writes outside its own admin collections, or assigns to itself. The
+// delegate's ordinary agent credential is a normal agent.
+func (s *Service) isManager(ctx context.Context, caller string) bool {
+	return isOwner(caller) || s.delegated(ctx)
 }
 
 func (s *Service) access(ctx context.Context, caller string, now time.Time) (Access, *Refusal) {
-	access, err := s.grants.access(ctx, caller, now)
+	var registeredAt time.Time
+	if scope, ok := ctx.Value(auditScopeKey{}).(*auditScope); ok {
+		registeredAt = scope.registeredAt
+	}
+	access, err := s.grants.access(ctx, caller, now, registeredAt)
 	if err != nil {
 		s.opts.Logger.Error("secrets grant read failed", "tenant", s.opts.Tenant, "error", err)
 		return nil, refuse(ReasonUnavailable, "grants unavailable, retry")
@@ -414,7 +486,7 @@ func (s *Service) sealReply(plaintext SealedPlaintext, pub *[32]byte) any {
 }
 
 func (s *Service) adminRole(ctx context.Context, caller string, request Request) any {
-	if !s.isManager(caller) || ((request.Op == "admin.role.put" || request.Op == "admin.role.delete") && !isOwner(caller)) {
+	if !s.isManager(ctx, caller) || ((request.Op == "admin.role.put" || request.Op == "admin.role.delete") && !isOwner(caller)) {
 		return refuse(ReasonWrongMode, "role definitions need the owner; listing needs the owner or its delegate")
 	}
 	switch request.Op {
@@ -486,7 +558,7 @@ func (s *Service) coordinates(ctx context.Context, caller, identity string) (boo
 }
 
 func (s *Service) adminAssign(ctx context.Context, caller string, _ control.Agent, request Request, now time.Time) any {
-	admin := s.isManager(caller)
+	admin := s.isManager(ctx, caller)
 	if request.Op == "admin.assign.list" {
 		return s.listAssignments(ctx, caller, admin, request.Identity)
 	}
@@ -546,7 +618,7 @@ func (s *Service) adminAssign(ctx context.Context, caller string, _ control.Agen
 			}
 		}
 		if request.Op == "admin.assign.add" {
-			next.Roles = append(next.Roles, Assignment{Role: request.Role, Until: until})
+			next.Roles = append(next.Roles, Assignment{Role: request.Role, Until: until, CreatedAt: now})
 		}
 		err = s.grants.write(ctx, "assign."+request.Identity, next, revision)
 		if err == nil {
@@ -812,8 +884,10 @@ func (x *index) put(name string, tags map[string]string) {
 type auditScopeKey struct{}
 
 type auditScope struct {
-	caller string
-	out    *outcome
+	caller       string
+	out          *outcome
+	registeredAt time.Time
+	delegated    bool
 }
 
 // intent writes a "started" audit record right before a state change, so no
@@ -823,7 +897,11 @@ func (s *Service) intent(ctx context.Context) *Refusal {
 	if !ok {
 		return refuse(ReasonUnavailable, "audit unavailable, retry")
 	}
-	if err := s.audit(ctx, scope.caller, *scope.out, "started", ""); err != nil {
+	caller := scope.caller
+	if scope.delegated {
+		caller += " for owner"
+	}
+	if err := s.audit(ctx, caller, *scope.out, "started", ""); err != nil {
 		s.opts.Logger.Error("secrets audit write failed", "tenant", s.opts.Tenant, "op", scope.out.op, "error", err)
 		return refuse(ReasonUnavailable, "audit unavailable, retry")
 	}

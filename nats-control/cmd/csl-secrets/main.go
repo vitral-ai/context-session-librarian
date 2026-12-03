@@ -133,16 +133,18 @@ func run(path string, logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	subscription, err := service.Subscribe(conn)
+	subscriptions, err := service.Subscribe(conn)
 	if err != nil {
 		return err
 	}
 	if err := conn.FlushTimeout(5 * time.Second); err != nil {
 		return err
 	}
-	logger.Info("csl-secrets serving", "tenant", cfg.Tenant, "subject", service.Subject())
+	logger.Info("csl-secrets serving", "tenant", cfg.Tenant, "subject", service.Subject(), "delegated", cfg.OwnerDelegate != "")
 	err = service.Run(ctx)
-	_ = subscription.Drain()
+	for _, subscription := range subscriptions {
+		_ = subscription.Drain()
+	}
 	_ = conn.Drain()
 	return err
 }

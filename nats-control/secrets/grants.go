@@ -26,8 +26,9 @@ type Role struct {
 
 // Assignment is one role held by an identity. Standing unless Until is set.
 type Assignment struct {
-	Role  string     `json:"role"`
-	Until *time.Time `json:"until,omitempty"`
+	Role      string     `json:"role"`
+	Until     *time.Time `json:"until,omitempty"`
+	CreatedAt time.Time  `json:"created_at"`
 }
 
 // Assignments is stored at assign.<identity> in CSL_SECRETS.
@@ -63,11 +64,15 @@ func validateRole(name string, role Role) error {
 type Access map[string][]string
 
 // resolveAccess merges every current assignment's role grants. Expired
-// assignments and missing roles grant nothing.
-func resolveAccess(assignments Assignments, roles map[string]Role, now time.Time) Access {
+// assignments, missing roles and assignments made before the identity's
+// current registration (an earlier agent with the same name) grant nothing.
+func resolveAccess(assignments Assignments, roles map[string]Role, now, registeredAt time.Time) Access {
 	access := Access{}
 	for _, assignment := range assignments.Roles {
 		if assignment.Until != nil && !now.Before(*assignment.Until) {
+			continue
+		}
+		if !registeredAt.IsZero() && assignment.CreatedAt.Before(registeredAt) {
 			continue
 		}
 		role, ok := roles[assignment.Role]
@@ -143,7 +148,7 @@ func (g grantStore) assignments(ctx context.Context, identity string) (Assignmen
 
 // access resolves the identity's access at request time, so a revoked
 // assignment or deleted role takes effect at the next request.
-func (g grantStore) access(ctx context.Context, identity string, now time.Time) (Access, error) {
+func (g grantStore) access(ctx context.Context, identity string, now, registeredAt time.Time) (Access, error) {
 	assignments, _, err := g.assignments(ctx, identity)
 	if err != nil {
 		return nil, err
@@ -162,7 +167,7 @@ func (g grantStore) access(ctx context.Context, identity string, now time.Time) 
 		}
 		roles[assignment.Role] = role
 	}
-	return resolveAccess(assignments, roles, now), nil
+	return resolveAccess(assignments, roles, now, registeredAt), nil
 }
 
 func (g grantStore) roleNames(ctx context.Context) ([]string, error) {
