@@ -86,6 +86,19 @@ class TeamTests(unittest.TestCase):
         self.assertIn('w2  unconfirmed', out.getvalue())
         pairs.assert_not_called()
 
+    def test_team_file_role_reaches_the_request(self):
+        path = self.team_file({'coordinator': 'comms-orchestrator', 'machine': 'threadripper', 'cli': 'claude', 'agents': [
+            {'name': 'lead', 'session': T1, 'role': 'orchestrator'},
+            {'name': 'w1', 'session': T2, 'coordinator': 'lead'}]})
+        status, _, sent = self.run_cli(['onboard', '--file', path, '--delegate-creds', '/d', '--nats-config', '/c'], {})
+        self.assertEqual(status, 0)
+        self.assertEqual(sent[0]['role'], 'orchestrator')
+        self.assertNotIn('role', sent[1])
+        self.assertEqual(sent[1]['coordinator'], 'lead')
+        bad = self.team_file({'coordinator': 'x', 'machine': 'm', 'cli': 'claude',
+                              'agents': [{'name': 'w1', 'session': T1, 'role': 'boss'}]})
+        self.assertNotEqual(self.run_cli(['onboard', '--file', bad, '--delegate-creds', '/d', '--nats-config', '/c'], {})[0], 0)
+
     def test_bad_team_file(self):
         path = self.team_file({'agents': [{'name': 'w1', 'thread': T1, 'extra': 1}]})
         status, _, sent = self.run_cli(['onboard', '--file', path], {})

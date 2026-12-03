@@ -68,6 +68,11 @@ def request_for(args):
     if action == 'onboard':
         request.update(cli=args.cli, coordinator=agent_name(args.coordinator, registration=True),
                        pairs=[agent_name(peer, registration=True) for peer in args.pairs])
+        role = getattr(args, 'role', None)
+        if role:
+            if role not in ('worker', 'orchestrator'):
+                raise BridgeError('role must be worker or orchestrator')
+            request['role'] = role
     if action == 'rebind':
         request.update(id=identifier(args.id), from_machine=machine(args.from_machine))
         if request['from_machine'] == request['machine']:
@@ -111,7 +116,7 @@ async def call_owner(path, credentials, request):
 
 
 TEAM_KEYS = {'coordinator', 'machine', 'cli', 'pairs', 'agents', 'mesh'}
-AGENT_KEYS = {'name', 'thread', 'session', 'machine', 'cli', 'coordinator', 'pairs'}
+AGENT_KEYS = {'name', 'thread', 'session', 'machine', 'cli', 'coordinator', 'pairs', 'role'}
 
 
 def team_requests(path):
@@ -137,6 +142,7 @@ def team_requests(path):
                                                               ('name', 'machine', 'cli', 'coordinator'))
         args.thread = merged.get('thread') or merged.get('session')
         args.pairs = merged.get('pairs') or []
+        args.role = merged.get('role')
         if args.cli not in ('codex', 'claude'):
             raise BridgeError(f"Agent {merged.get('name')}: cli must be codex or claude")
         requests.append(request_for(args))

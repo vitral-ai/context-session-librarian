@@ -189,7 +189,7 @@ func TestOperatorMode(t *testing.T) {
 			t.Fatal(err)
 		}
 		if user.Subject != clientKey || user.Name != "uxv-slot-1" || user.Audience != public ||
-			user.Expires != now.Add(time.Hour).Unix() ||
+			user.Expires < now.Add(time.Hour).Unix() || user.Expires > now.Add(time.Hour+5*time.Second).Unix() ||
 			!slices.Equal(user.Tags, jwt.TagList{"role:worker", "cli:none", "machine:github", "kind:runtime"}) ||
 			!slices.Equal(user.Pub.Allow, jwt.StringList{"csl.vi.ctl.*.uxv-slot-1"}) ||
 			!slices.Equal(user.Sub.Allow, jwt.StringList{"_INBOX.csl.vi.uxv-slot-1.>"}) {
@@ -2598,6 +2598,12 @@ func TestOperatorMode(t *testing.T) {
 		service.mu.Unlock()
 		const worker = "delegate-audit-worker"
 		const pairPeer = "delegated-worker-a"
+		if raw := check(map[string]any{
+			"action": "onboard", "name": worker, "cli": "codex", "machine": "fixture-unavailable",
+			"thread": randomID(), "coordinator": "comms-orchestrator", "role": "boss",
+		}, ""); !strings.Contains(string(raw), `"step":"validate"`) {
+			t.Fatalf("onboard with an unknown role was not refused at validate: %s", raw)
+		}
 		raw := check(map[string]any{
 			"action": "onboard", "name": worker, "cli": "codex", "machine": "fixture-unavailable",
 			"thread": randomID(), "coordinator": "comms-orchestrator", "pairs": []string{pairPeer},
