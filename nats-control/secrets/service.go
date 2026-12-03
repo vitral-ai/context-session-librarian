@@ -788,7 +788,15 @@ func (s *Service) ingestOp(ctx context.Context, caller string, request Request, 
 				merged[key] = value
 			}
 		}
-		if refusal := validateTags(merged); refusal != nil {
+		// Tags from an earlier vault (e.g. file-encoding) are kept as they are,
+		// but a request may only set the supported ones.
+		checked := map[string]string{}
+		for key, value := range merged {
+			if _, changed := request.Tags[key]; allowedTags[key] || changed {
+				checked[key] = value
+			}
+		}
+		if refusal := validateTags(checked); refusal != nil {
 			return refusal
 		}
 		if merged["type"] != existing.Type {

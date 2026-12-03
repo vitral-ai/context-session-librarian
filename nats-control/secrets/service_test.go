@@ -736,3 +736,22 @@ func TestServiceLoginCodex(t *testing.T) {
 	}
 	h.assertAuditClean()
 }
+
+func TestServiceTagKeepsLegacyTags(t *testing.T) {
+	h := newHarness(t)
+	h.vault.tags["dev-google-a-password"]["file-encoding"] = "utf-8"
+	h.setup()
+	// A supported change succeeds and the legacy tag is kept.
+	h.expect("owner", map[string]any{"op": "admin.tag", "secret": "dev-google-a-password", "tags": map[string]string{"account": "b@example.test"}}, "")
+	tags := h.vault.tags["dev-google-a-password"]
+	if tags["account"] != "b@example.test" || tags["file-encoding"] != "utf-8" {
+		t.Fatalf("tags: %v", tags)
+	}
+	// A request still cannot set an unsupported tag, but may remove a legacy one.
+	h.expect("owner", map[string]any{"op": "admin.tag", "secret": "dev-google-a-password", "tags": map[string]string{"file-encoding": "latin-1"}}, ReasonBadRequest)
+	h.expect("owner", map[string]any{"op": "admin.tag", "secret": "dev-google-a-password", "tags": map[string]string{"file-encoding": ""}}, "")
+	if _, ok := h.vault.tags["dev-google-a-password"]["file-encoding"]; ok {
+		t.Fatal("legacy tag not removed")
+	}
+	h.assertAuditClean()
+}
