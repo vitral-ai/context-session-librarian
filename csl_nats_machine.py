@@ -499,6 +499,12 @@ class Machine:
             # process (fork_local, then install_issued); keep its profile durably.
             db.execute('''CREATE TABLE IF NOT EXISTS nats_forked_profiles
                 (session TEXT PRIMARY KEY, profile TEXT NOT NULL)''')
+            # Where a fork start left the fork running (tmux -L <name>, its pane),
+            # so offboard can say what to close. CSL never stops it.
+            # One row per started fork session, so a later fork reusing the name
+            # never drops the protection of an earlier one.
+            db.execute('''CREATE TABLE IF NOT EXISTS nats_started_fork_sessions
+                (name TEXT NOT NULL, session TEXT NOT NULL, pane TEXT NOT NULL, PRIMARY KEY (name, session))''')
 
     def claude_profile(self, session):
         from csl_bridge_claude_notify import endpoint
@@ -613,8 +619,8 @@ class Machine:
         if not enabled and endpoint and endpoint.get('cli') == 'claude':
             self.step = 'mailbox_removal'
             self.remove_mailbox(name, Path(endpoint['mailbox_home']).expanduser())
-            self.step = 'fork_session_stop'
-            self.stop_started_fork(name, identifier(endpoint['session']))
+            self.step = 'fork_session_report'
+            self.report_started_fork(name, identifier(endpoint['session']))
         if not enabled and endpoint:
             self.step = 'credential_removal'
             self.remove_credentials(name, Path(endpoint['credentials']).expanduser())
@@ -662,8 +668,8 @@ class Machine:
             undo('hook_entries', lambda: self.hooks(profile, home, raw['tenant'], name, session, False))
             undo('mailbox_removal', lambda: self.remove_mailbox(name, home))
             if session:
-                # A fork this machine started (tmux -L <name> running claude --resume <session>).
-                undo('fork_session_stop', lambda: self.stop_started_fork(name, identifier(session)))
+                # Report (never stop) a fork session this machine started.
+                undo('fork_session_report', lambda: self.report_started_fork(name, identifier(session)))
         undo('sender_routes', lambda: self.sender(name, False))
 
         def unmap():
@@ -774,29 +780,41 @@ class Machine:
         command = [claude, '--resume', session]
         if Path(profile).absolute() != (Path.home() / '.claude').absolute():
             command = ['env', f'CLAUDE_CONFIG_DIR={profile}'] + command
-        subprocess.run([tmux, '-L', name, 'new-session', '-d', '-s', name, '-c', cwd, '--'] + command,
-                       check=True, timeout=10, capture_output=True)
+        if subprocess.run([tmux, '-L', name, 'list-sessions'], timeout=10, capture_output=True).returncode == 0:
+            # Never add a session to a server someone else runs under this name.
+            raise BridgeError(f'A tmux server named {name} already exists; not starting the fork in it')
+        # -P prints the new pane's id and process from the creation itself.
+        created = subprocess.run([tmux, '-L', name, 'new-session', '-d', '-P', '-F', '#{pane_id} #{pane_pid}',
+                                  '-s', name, '-c', cwd, '--'] + command,
+                                 check=True, timeout=10, capture_output=True, text=True)
+        fields = created.stdout.split()
+        pane = fields[0] if fields and fields[0].startswith('%') else ''
+        with self.connector.store.transaction() as db:
+            db.execute('''INSERT INTO nats_started_fork_sessions VALUES (?,?,?)
+                ON CONFLICT(name, session) DO UPDATE SET pane=excluded.pane''', (name, session, pane))
 
-    def stop_started_fork(self, name, session):
-        """Stop the tmux server a fork started (tmux -L <name> running claude --resume <session>).
+    def report_started_fork(self, name, session):
+        """Report, never stop, the fork session this machine started for name and session.
 
-        Any other server of that name, or a session a person opened, is left alone."""
-        import shutil
-
-        tmux = shutil.which('tmux')
-        if not tmux:
-            return
-        panes = subprocess.run([tmux, '-L', name, 'list-panes', '-a', '-F', '#{pane_start_command}'],
-                               timeout=10, capture_output=True, text=True)
-        if panes.returncode == 0 and f'--resume {session}' in panes.stdout:
-            subprocess.run([tmux, '-L', name, 'kill-server'], timeout=10, capture_output=True)
+        Offboard sends no signal and runs no tmux command: the owner or coordinator
+        closes the session. Returns the notice (also logged), or None. The record
+        is kept: CSL cannot tell when the owner closed the session, so it keeps
+        protecting the fork's transcript on every later report or retry."""
+        rows = self.connector.store.rows('SELECT pane FROM nats_started_fork_sessions WHERE name=? AND session=?',
+                                         (name, session))
+        if not rows:
+            return None
+        pane = f" (pane {rows[0]['pane']})" if rows[0]['pane'] else ''
+        notice = f'session left running: tmux -L {name}{pane}; close it'
+        LOG.warning('Fork %s %s', name, notice)
+        return notice
 
     def discard_fork(self, name, session):
-        """Undo a fork whose enrollment failed: stop its session, remove its transcript."""
-        import shutil
-
+        """Undo a fork whose enrollment failed: remove its transcript, unless its session
+        was started and is left running (reported, never stopped)."""
         session = identifier(session)
-        self.stop_started_fork(name, session)
+        if self.report_started_fork(name, session) is not None:
+            return  # left running: its transcript and profile stay for the owner
         rows = self.connector.store.rows('SELECT profile FROM nats_forked_profiles WHERE session=?', (session,))
         if rows and Path(rows[0]['profile']) in self.claude_configs:
             for transcript in (Path(rows[0]['profile']) / 'projects').glob(f'*/{session}.jsonl'):
