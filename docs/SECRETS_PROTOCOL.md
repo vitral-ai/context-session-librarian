@@ -62,6 +62,14 @@ Three kinds of caller, decided by comms-orchestrator for phase A (PR #255):
 - Nobody but the owner assigns a role to itself.
 - Anything else is refused with `wrong_mode`.
 
+### Identity kinds (phase B, PR #278)
+
+The registry's agent kind narrows what any role grants:
+
+- **Runtime and machine identities**: every `admin.*` op is refused with `wrong_mode`.
+- **Forks** (an agent with `forked_from`): hold no roles; `get` and `code` answer `not_assigned`.
+- **The person identity**: every op is refused with `wrong_mode` for now.
+
 `pub` is the kit's ephemeral X25519 public key, 32 bytes, standard base64
 with padding. One fresh key per request; the kit never reuses or stores it.
 
