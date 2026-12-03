@@ -453,6 +453,27 @@ class Receivers:
         return {'state': 'resumed'}
 
 
+def check_launcher(path):
+    """The launcher runs as `<this python> <launcher> bridge ...` in Claude hooks, so it
+    must be the CSL Python entry (the release's csl file), not a shell wrapper."""
+    path = Path(path).expanduser().absolute()
+    if not path.is_file():
+        raise BridgeError('Machine provisioning requires a CSL launcher')
+    with open(path, 'rb') as stream:
+        first = stream.readline(256)
+    if first.startswith(b'#!') and b'python' not in first:
+        raise BridgeError(f'Machine launcher {path} is not a Python script; point "launcher" at the CSL '
+                          'release csl file, not a shell wrapper')
+    return path
+
+
+def machine_without_provisioning(path):
+    """True when the metadata at path has no machine credentials (a laptop); checks the launcher."""
+    metadata = read_private(path)
+    check_launcher(metadata.get('launcher', ''))
+    return 'credentials' not in metadata
+
+
 class Machine:
     def __init__(self, receivers, path):
         self.receivers = receivers
@@ -469,9 +490,7 @@ class Machine:
         self.mailbox_dir = Path(metadata['mailbox_dir']).expanduser().absolute()
         self.claude_configs = tuple(Path(path).expanduser().absolute() for path in metadata['claude_configs'])
         self.routes = Path(metadata['sender_routes']).expanduser().absolute()
-        self.launcher = Path(metadata['launcher']).expanduser().absolute()
-        if not self.launcher.is_file():
-            raise BridgeError('Machine provisioning requires a CSL launcher')
+        self.launcher = check_launcher(metadata['launcher'])
         self.step = 'validate'
         with self.connector.store.transaction() as db:
             db.execute('''CREATE TABLE IF NOT EXISTS nats_provisioning
@@ -1067,7 +1086,9 @@ def discard_issued_local(machine, name):
 
 
 def discard_issued(metadata_path, config_path, name):
-    """Roll back an issued install of name outside the connector; returns the steps left."""
+    """Remove the local pieces of name (a failed issued install, or an offboarded laptop
+    agent) outside the connector: hook entries, mailbox, sender route, mapping,
+    credential and any pending change. Returns the steps left."""
     from types import SimpleNamespace
 
     config_path = Path(config_path).expanduser().absolute()
