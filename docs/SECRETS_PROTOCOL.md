@@ -50,7 +50,9 @@ Kinds of caller (phase A, PR #255; the assigner role by Luis's decision):
 - **Role `secrets-role-assigner`** (Luis's decision; held by comms-orchestrator),
   checked on the ordinary agent credential: `admin.assign.add` and
   `admin.assign.remove` for existing roles and any identity except the caller,
-  plus `admin.assign.list`. It never defines roles. `csl secrets assign`,
+  plus `admin.assign.list`. It never defines roles, and only the owner assigns
+  or removes `secrets-role-assigner` itself (otherwise two holders could hand
+  each other any role). `csl secrets assign`,
   `unassign` and `assignments` send these on the caller's own `ctl.secrets`.
 - **Ordinary agent credentials**, comms-orchestrator's included: no admin power
   except what a role grants:
