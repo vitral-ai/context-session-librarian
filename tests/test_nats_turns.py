@@ -13,7 +13,7 @@ import uuid
 from csl_bridge_hooks import surface_nats
 from csl_bridge_store import BridgeError, Store
 from csl_nats import Client, ControlRejected, receive_loop
-from csl_nats_turns import complete, prepare, record, report
+from csl_nats_turns import causal_original, codex_completion, complete, prepare, record, report
 
 
 class ControllerTurnTests(unittest.IsolatedAsyncioTestCase):
@@ -45,6 +45,62 @@ class ControllerTurnTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls[1].args, ('ctl.turn', original))
         self.assertEqual([call.args[1]['state'] for call in calls], ['running', 'running', 'idle'])
         self.assertEqual(reopened.rows('SELECT tenant FROM nats_turn_events'), [{'tenant': 'other'}])
+
+    async def test_optional_completion_replays_exactly_and_old_control_gets_plain_idle(self):
+        completion = {'provider': 'codex', 'turn_id': str(uuid.uuid4())}
+        with self.store.transaction() as db:
+            record(db, self.route, 'idle', completion)
+        request = AsyncMock(side_effect=TimeoutError)
+        client = SimpleNamespace(request=request, turn_completion_v1=True)
+        with self.assertRaises(TimeoutError):
+            await report(client, self.store, self.route)
+        original = request.await_args.args[1]
+        self.assertEqual(original['completion'], completion)
+        request.side_effect = lambda operation, body, **kwargs: body
+        with self.store.transaction() as db:
+            record(db, self.route, 'idle', completion)
+        reopened = Store(self.store.home)
+        self.addCleanup(reopened.close)
+        self.assertTrue(await report(client, reopened, self.route))
+        self.assertEqual(request.await_args_list[1].args, ('ctl.turn', original))
+        with self.store.transaction() as db:
+            record(db, self.route, 'idle', completion)
+        client.turn_completion_v1 = False
+        self.assertTrue(await report(client, reopened, self.route))
+        self.assertEqual(set(request.await_args.args[1]), {'id', 'state', 'at'})
+
+    def test_codex_completion_requires_exact_unambiguous_full_input_and_leaves_unknown_fields_out(self):
+        handoff, incoming, tid = (str(uuid.uuid4()) for _ in range(3))
+        turn = {'id': tid, 'status': 'completed', 'itemsView': 'full', 'startedAt': 1796294808,
+                'durationMs': 15000, 'items': [
+                    {'type': 'userMessage', 'clientId': handoff},
+                    {'type': 'agentMessage', 'phase': 'commentary', 'text': 'Preparing'},
+                    {'type': 'agentMessage', 'phase': 'final_answer', 'text': 'é' * 600},
+                ]}
+        evidence = codex_completion(turn, handoff, incoming)
+        self.assertEqual(evidence['incoming_ids'], [incoming])
+        self.assertEqual(evidence['handoff_id'], handoff)
+        self.assertIs(evidence['tool_activity'], False)
+        self.assertEqual(evidence['duration_ms'], 15000)
+        self.assertEqual(len(evidence['final_text'].encode()), 1024)
+        self.assertIsNone(codex_completion(dict(turn, itemsView='summary'), handoff, incoming))
+        for later_input in ({'type': 'userMessage'}, {'type': 'userMessage', 'clientId': incoming}):
+            self.assertIsNone(codex_completion(dict(turn, items=[*turn['items'], later_input]), handoff, incoming))
+        incomplete = dict(turn, durationMs=None, items=[turn['items'][0], {'type': 'unknown'}])
+        self.assertEqual(set(codex_completion(incomplete, handoff, incoming)),
+                         {'provider', 'turn_id', 'handoff_id', 'incoming_ids', 'started_at'})
+        called_tool = dict(turn, items=[*turn['items'], {'type': 'mcpToolCall'}])
+        with patch('csl_bridge_store.contains_findings', return_value=True):
+            evidence = codex_completion(called_tool, handoff, incoming)
+        self.assertIs(evidence['tool_activity'], True)
+        self.assertNotIn('final_text', evidence)
+
+    def test_digest_attribution_uses_one_original_and_omits_multiple(self):
+        task = {'id': str(uuid.uuid4()), 'kind': 'message', 'message_kind': 'task'}
+        digest = {'id': str(uuid.uuid4()), 'kind': 'digest', 'items': [task]}
+        self.assertEqual(causal_original(digest), task['id'])
+        self.assertIsNone(causal_original(dict(digest, items=[task, dict(task, id=str(uuid.uuid4()))])))
+        self.assertIsNone(causal_original(dict(task, message_kind='urgent')))
 
     async def test_wall_clock_rollback_after_ack_and_restart_keeps_increasing_time(self):
         now = datetime(2026, 11, 29, 12, tzinfo=timezone.utc)

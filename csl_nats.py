@@ -524,6 +524,7 @@ class Client:
                 hello = await client.request('ctl.hello', {'client_version': build_version()})
                 client.ordered_complete = isinstance(hello, dict) and hello.get('ordered_complete') is True
                 client.message_kinds = isinstance(hello, dict) and hello.get('message_kinds') is True
+                client.turn_completion_v1 = isinstance(hello, dict) and hello.get('turn_completion_v1') is True
                 return client
             except (Error, OSError):
                 if client:
@@ -918,8 +919,12 @@ def deliver_codex(connector, thread, envelope, fingerprint, *, config_path, reco
             selected = set(request['digest_items'])
             envelope = dict(envelope, items=[item for item in envelope['items'] if item['id'] in selected])
         text = '\n\n'.join(delivery_parts(envelope, config_path))
+        runtime = getattr(connector, 'runtime', None)
         result = connector.invoke(NATIVE_PEER, request, native_text=text)
         receipt = Store.native_delivery({'state': result['state'], 'result': result}, envelope['id'], thread)
+        if receipt and receipt.get('woken') and runtime is not None and connector.runtime is runtime:
+            if incoming := csl_nats_turns.causal_original(envelope):
+                connector.nats_causal_turns[(target, thread)] = (runtime, receipt['turn_id'], envelope['id'], incoming)
         return receipt['turn_id'] if receipt else None
 
 
