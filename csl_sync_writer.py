@@ -119,7 +119,7 @@ class Writer:
             raise SyncError('invalid_registry_session_id')
         if type(generation) is not int or generation < 0:
             raise SyncError('writer_fenced')
-        row = self.registry.call('GET', '/sessions/' + registry_id)
+        row = self.registry.call('GET', '/sessions/' + registry_id, writer_busy=True)
         if (row.get('id') != registry_id or row.get('provider') != provider or row.get('native_id') != identifier or
                 row.get('snapshot_id') != snapshot):
             raise SyncError('writer_snapshot_changed')
@@ -145,7 +145,7 @@ class Writer:
             except SyncError as error:
                 if error.status != 409 or error.code != 'revision_conflict':
                     raise
-            row = self.registry.call('GET', '/sessions/' + registry_id)
+            row = self.registry.call('GET', '/sessions/' + registry_id, writer_busy=True)
             if (row.get('id') != registry_id or row.get('provider') != provider or
                     row.get('native_id') != identifier or row.get('snapshot_id') != snapshot):
                 raise SyncError('writer_snapshot_changed')
@@ -249,7 +249,7 @@ class Writer:
             raise SyncError('writer_fenced')
         if previous and (previous.get('snapshot_id') != snapshot and previous.get('state') in ('releasing','released')):
             raise SyncError('writer_request_conflict')
-        row = self.registry.call('GET', '/sessions/' + registry_id)
+        row = self.registry.call('GET', '/sessions/' + registry_id, writer_busy=True)
         if (row.get('id') != registry_id or row.get('provider') != provider or
                 row.get('native_id') != identifier or row.get('snapshot_id') != snapshot):
             raise SyncError('writer_snapshot_changed')

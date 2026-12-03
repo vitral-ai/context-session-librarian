@@ -163,6 +163,14 @@ class WriterTests(unittest.TestCase):
         self.assertEqual(len(posts), 2)
         self.assertEqual(posts[0], posts[1])
 
+    def test_writer_preflight_and_conflict_readback_opt_into_busy_retry(self):
+        self.conflict_api(action='release', conflicts=1)
+        with patch('time.sleep'):
+            self.run_conflict_action('release')
+        reads = [options for method, _, options in self.calls if method == 'GET']
+        self.assertGreaterEqual(len(reads), 3)  # preflight, conflict reconciliation, final release
+        self.assertTrue(all(options.get('writer_busy') is True for options in reads))
+
     def test_revision_conflict_release_reconciles_completed_without_second_post(self):
         posts = self.conflict_api(action='release', completed=True)
         self.assertEqual(self.run_conflict_action('release')['state'], 'released')

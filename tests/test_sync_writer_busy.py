@@ -95,6 +95,54 @@ class WriterBusyTests(unittest.TestCase):
                 self.assertEqual(len(self.requests), 1)
                 self.assertFalse(self.waits)
 
+    def sequence(self, replies, *, refresh_seconds=0):
+        self.registry.tokens = SimpleNamespace(access_token=lambda **kw: self.token(kw, refresh_seconds))
+        def open_request(request, **options):
+            self.requests.append((request.full_url, request.data, dict(request.header_items())))
+            status, code, after = replies[min(len(self.requests)-1, len(replies)-1)]
+            if status == 200:
+                return io.BytesIO(b'{"state":"released"}')
+            headers = Message()
+            headers['Retry-After'] = str(after)
+            raise urllib.error.HTTPError(request.full_url, status, 'fixture', headers,
+                io.BytesIO(json.dumps({'error': {'code': code}}).encode()))
+        self.http.opener.open = open_request
+
+    def token(self, options, refresh_seconds):
+        if options.get('force_refresh'):
+            self.clock += refresh_seconds
+        return 'synthetic'
+
+    def test_mixed_generic_and_busy_share_eight_attempts(self):
+        self.sequence([(503, 'unavailable', 1)]*2 + [(429, 'account_busy', 1)]*8)
+        with self.assertRaisesRegex(SyncError, 'account_busy'):
+            self.registry.call('POST', '/sessions/ss_fixture/writer/acquire', body={}, key='same')
+        self.assertEqual(len(self.requests), 8)
+        self.assertEqual(self.requests, [self.requests[0]]*8)
+
+    def test_refresh_and_busy_share_attempt_and_time_budget(self):
+        self.sequence([(429, 'account_busy', 5)]*4 + [(401, 'unauthenticated', 0)] +
+                      [(429, 'account_busy', 5)]*8)
+        with self.assertRaisesRegex(SyncError, 'account_busy'):
+            self.registry.call('POST', '/sessions/ss_fixture/writer/acquire', body={}, key='same')
+        self.assertEqual(len(self.requests), 8)
+        self.assertLessEqual(self.clock, 45)
+        self.assertEqual(self.requests, [self.requests[0]]*8)
+
+    def test_refresh_elapsed_time_does_not_reset_deadline(self):
+        self.sequence([(429, 'account_busy', 10), (401, 'unauthenticated', 0),
+                       (429, 'account_busy', 10)], refresh_seconds=30)
+        with self.assertRaisesRegex(SyncError, 'account_busy'):
+            self.registry.call('POST', '/sessions/ss_fixture/writer/acquire', body={}, key='same')
+        self.assertEqual(len(self.requests), 3)
+        self.assertLessEqual(self.clock, 45)
+
+    def test_explicit_writer_preflight_read_uses_busy_policy(self):
+        self.serve(4, after='1')
+        self.registry.call('GET', '/sessions/ss_fixture', writer_busy=True)
+        self.assertEqual(len(self.requests), 5)
+        self.assertEqual(self.requests, [self.requests[0]]*5)
+
     def test_http_date_and_invalid_retry_after(self):
         with patch('csl_sync_http.time.time', return_value=0):
             self.assertEqual(retry_after_seconds('Thu, 01 Jan 1970 00:00:05 GMT'), 5)

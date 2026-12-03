@@ -180,10 +180,11 @@ request ID, snapshot and generation stay unchanged. A different snapshot or
 writer refuses; exhausted contention keeps the local fence and returns retryable
 `revision_conflict`, so only the original intent may resume. Unknown outcomes
 retain the existing exact-request recovery; other errors are not retried here.
-Ordinary release/acquire and target-bound handoff POSTs retry definitive
+Ordinary writer preflight/readback GETs, release/acquire and target-bound
+handoff POSTs retry definitive
 `429 account_busy` refusals using the same body and request key. The bounded
 retry honors `Retry-After` plus jitter (up to eight attempts within 45 seconds
-per call). Exhaustion returns retryable `account_busy`: account busy, will retry
+per call, shared across mixed errors and credential refresh). Exhaustion returns retryable `account_busy`: account busy, will retry
 with the original intent. A delay beyond the budget returns immediately without
 retrying early. This does not retry an ambiguous release or create a new request.
 

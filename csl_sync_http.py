@@ -51,6 +51,17 @@ def retry_after_seconds(value):
     return None
 
 
+class WriterRetryBudget:
+    """One Registry call, including HTTP retries and credential refresh."""
+    def __init__(self):
+        self.deadline = time.monotonic() + 45
+        self.attempts = 0
+        self.failure = None
+
+    def exhausted(self):
+        return self.attempts >= 8 or time.monotonic() >= self.deadline
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None
@@ -70,9 +81,15 @@ class HTTP:
         """Optional boundary for a subclass to retain validated public metadata."""
 
     def request(self, url, method='GET', *, data=None, headers=None, retry=False, writer_busy=False):
-        deadline = time.monotonic() + 45 if writer_busy else None
-        attempt, busy_attempts = 0, 0
+        budget = (writer_busy if isinstance(writer_busy, WriterRetryBudget) else
+                  WriterRetryBudget() if writer_busy else None)
+        deadline = budget.deadline if budget else None
+        attempt = 0
         while True:
+            if budget:
+                if budget.exhausted():
+                    raise budget.failure or SyncError('account_busy', status=429, retryable=True)
+                budget.attempts += 1
             try:
                 request = urllib.request.Request(url, data=data, method=method, headers=headers or {})
                 self.request_created(request)
@@ -113,17 +130,19 @@ class HTTP:
                 self.error_metadata(failure, detail)
             except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException):
                 failure = SyncError('registry_unavailable', retryable=True)
-            if writer_busy and failure.status == 429 and failure.code == 'account_busy':
-                busy_attempts += 1
-                base = failure.retry_after if failure.retry_after is not None else min(2 ** (busy_attempts - 1), 8)
+            if budget:
+                budget.failure = failure
+            if budget and failure.status == 429 and failure.code == 'account_busy':
+                base = failure.retry_after if failure.retry_after is not None else min(2 ** (budget.attempts - 1), 8)
                 wait = base + random.uniform(0.1, 0.5)
-                if busy_attempts >= 8 or time.monotonic() + wait >= deadline:
+                if budget.exhausted() or time.monotonic() + wait >= deadline:
                     raise failure from None  # account_busy + retryable: keep the exact intent.
                 self.sleep(wait)
                 if time.monotonic() >= deadline:
                     raise failure from None
                 continue
-            if not retry or not failure.retryable or attempt + 1 >= self.attempts:
+            if (not retry or not failure.retryable or attempt + 1 >= self.attempts or
+                    (budget and budget.exhausted())):
                 raise failure from None
             wait = failure.retry_after if failure.retry_after is not None else min(2 ** attempt, 8)
             if deadline is not None and time.monotonic() + wait >= deadline:
@@ -174,7 +193,7 @@ class Registry:
         self.endpoint = checked_url(endpoint)
         self.tokens, self.http = tokens, http or HTTP()
 
-    def call(self, method, path, *, body=None, binary=None, headers=None, key=None):
+    def call(self, method, path, *, body=None, binary=None, headers=None, key=None, writer_busy=False):
         if not path.startswith('/'):
             raise SyncError('invalid_registry_path')
         supplied = dict(headers or {})
@@ -189,13 +208,17 @@ class Registry:
             supplied['Content-Type'] = 'application/json'
         elif binary is not None:
             supplied['Content-Type'] = 'application/octet-stream'
+        writer_busy = writer_busy or (method == 'POST' and re.fullmatch(
+            r'/sessions/[A-Za-z0-9_-]+/writer/(?:release|acquire|handoff/(?:release|acquire))', path))
+        budget = WriterRetryBudget() if writer_busy else None
         for auth_attempt in range(2):
+            if budget and budget.exhausted():
+                raise budget.failure or SyncError('account_busy', status=429, retryable=True)
             supplied['Authorization'] = 'Bearer ' + self.tokens.access_token()
             try:
                 return self.http.request(self.endpoint + path, method, data=binary, headers=supplied,
                                          retry=(method in ('GET', 'PUT', 'DELETE') or bool(key)),
-                                         **({'writer_busy': True} if method == 'POST' and re.fullmatch(
-                                             r'/sessions/[A-Za-z0-9_-]+/writer/(?:release|acquire|handoff/(?:release|acquire))', path) else {}))
+                                         **({'writer_busy': budget} if budget else {}))
             except SyncError as error:
                 if error.code == 'session_revoked':
                     self.tokens.revoke_locally()
