@@ -115,13 +115,14 @@ class WatchTests(unittest.TestCase):
 
         failure = '{"state":"stopped","error":"refresh_outcome_unknown","retryable":false}'
         with (patch('csl_sync_watch.run_pass', return_value=(2, '', failure, 123)) as run,
-              patch('csl_sync_watch.time.sleep') as pause,
+              # Keep subprocess timeout polling on the real shared time module.
+              patch('csl_sync_watch.time', sleep=Mock(), monotonic=time.monotonic) as clock,
               redirect_stderr(io.StringIO()) as stderr,
               self.assertRaises(SystemExit) as exited):
             main(['sync', '--home', str(self.state.root), 'watch'])
         self.assertEqual(exited.exception.code, WATCH_TERMINAL_EXIT)
         run.assert_called_once()
-        pause.assert_not_called()
+        clock.sleep.assert_not_called()
         self.assertEqual(json.loads(stderr.getvalue()), {
             'state': 'stopped', 'error': 'refresh_outcome_unknown', 'retryable': False,
         })
