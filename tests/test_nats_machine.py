@@ -128,6 +128,61 @@ class MachineTests(unittest.TestCase):
         self.assertIsNone(reopened.paused('worker'))
         self.assertEqual(self.connector.spawn.call_count, 2)
 
+    def test_watchdog_picks_up_restarts_and_retires_receivers(self):
+        self.assertEqual(self.apply('onboard', 'codex'), {'state': 'ready', 'step': 'onboarded'})
+        receivers = Receivers(self.connector, self.config)
+        threads = []
+
+        def spawn(*args):
+            thread = Mock()
+            thread.is_alive.return_value = True
+            threads.append(thread)
+            return thread
+
+        self.connector.spawn.side_effect = spawn
+        quiet = set()
+        receivers.supervise_once(quiet)
+        self.assertEqual(len(threads), 1, 'a configured agent is started without a connector restart')
+        first = receivers.running['worker']
+        receivers.supervise_once(quiet)
+        self.assertEqual(len(threads), 1, 'a healthy receiver is left alone')
+        threads[0].is_alive.return_value = False
+        receivers.supervise_once(quiet)
+        self.assertEqual(len(threads), 2, 'an exited receiver is restarted')
+        second = receivers.running['worker']
+        self.assertIsNot(second, first)
+        second.drain.beat -= 1000
+        connection, loop = Mock(), Mock()
+        second.drain.connection, second.drain.loop = connection, loop
+        with patch('csl_nats_machine.asyncio.run_coroutine_threadsafe') as closing:
+            receivers.supervise_once(quiet)
+        closing.assert_called_once_with(connection.close.return_value, loop)
+        self.assertTrue(second.stop.is_set())
+        self.assertEqual(len(threads), 2, 'no twin starts while the stuck thread is alive')
+        receivers.supervise_once(quiet)
+        self.assertEqual(len(threads), 2)
+        with self.assertRaisesRegex(BridgeError, 'still stopping'):
+            receivers.stop('worker')
+        threads[1].is_alive.return_value = False
+        receivers.supervise_once(quiet)
+        self.assertEqual(len(threads), 3, 'a stuck receiver is replaced once its thread exits')
+        self.assertEqual(receivers.retiring, {})
+        with self.store.transaction() as db:
+            db.execute("INSERT INTO nats_provisioning VALUES ('worker','onboard','{}')")
+        threads[2].is_alive.return_value = False
+        receivers.supervise_once(quiet)
+        self.assertEqual(len(threads), 3, 'pending provisioning owns the receiver')
+        with self.store.transaction() as db:
+            db.execute('DELETE FROM nats_provisioning')
+        threads[2].is_alive.return_value = True
+        raw = read_private(self.config)
+        raw['agents'].pop('worker')
+        write_private(self.config, encode(raw))
+        threads[2].is_alive.side_effect = [True, False]
+        receivers.supervise_once(quiet)
+        self.assertNotIn('worker', receivers.running, 'a removed agent is stopped')
+        self.assertEqual(len(threads), 3)
+
     def test_move_commit_removes_only_the_exact_source_mapping(self):
         self.assertEqual(self.apply('onboard', 'codex'), {'state': 'ready', 'step': 'onboarded'})
         receivers = Receivers(self.connector, self.config)
@@ -356,7 +411,9 @@ class MachineTests(unittest.TestCase):
               self.assertLogs('csl_nats', level='WARNING') as warnings):
             start(self.connector, self.config)
         self.assertEqual(set(self.connector.nats_receivers.running), {'claude-healthy', 'codex-healthy'})
-        self.assertEqual(self.connector.spawn.call_count, 2)
+        # Two receivers plus the receiver watchdog.
+        self.assertEqual(self.connector.spawn.call_count, 3)
+        self.connector.spawn.assert_called_with(self.connector.nats_receivers.supervise)
         self.assertIn('claude-missing-key', warnings.output[0])
         self.assertIn('claude-mismatch', warnings.output[1])
         self.assertEqual(read_private(self.config), raw)
@@ -487,6 +544,37 @@ class MachineTests(unittest.TestCase):
         self.assertEqual(self.apply('offboard', 'claude')['state'], 'ready')
         for event, groups in read_private(settings)['hooks'].items():
             self.assertEqual(groups, unrelated['hooks'].get(event, []))
+
+    def test_inspect_and_doctor_report_and_fix_safe_local_state(self):
+        with patch('csl_bridge_claude_notify.endpoint', return_value='1:100'):
+            self.assertEqual(self.apply('onboard', 'claude')['state'], 'ready')
+        thread = Mock()
+        thread.is_alive.return_value = True
+        self.connector.spawn.return_value = thread
+        machine = Machine(Receivers(self.connector, self.config), self.metadata)
+        settings = self.profile / 'settings.json'
+
+        def ask(action, name='worker'):
+            return machine.apply(encode({'action': action, 'name': name}).encode())
+
+        with patch('csl_bridge_claude_notify.endpoint', return_value=None):
+            reply = ask('inspect')
+            self.assertEqual(reply['state'], 'ready')
+            self.assertEqual(reply['inspect'], {'session': self.thread, 'cwd': None, 'process': 'absent',
+                                                'adapter': 'stopped', 'hooks': 'ok', 'cross_session': None})
+            self.assertEqual(ask('inspect', 'nobody')['inspect']['adapter'], 'not_configured')
+            raw = read_private(settings)
+            raw['hooks'].pop('Stop')
+            write_private(settings, encode(raw))
+            report = ask('doctor')['doctor']
+        states = {finding['check']: finding['state'] for finding in report['findings']}
+        self.assertEqual(states, {'adapter': 'fixed', 'hooks': 'fixed', 'session': 'needs_person',
+                                  'cross_session': 'needs_person'})
+        self.assertEqual(report['inspect']['hooks'], 'ok')
+        self.assertEqual(report['inspect']['adapter'], 'connecting')
+        self.assertNotIn('seed', encode(report))
+        with self.assertRaises(Exception):
+            machine.apply_request({'action': 'inspect', 'name': 'worker', 'extra': 1})
 
     def test_interrupted_change_recovers_on_connector_restart(self):
         with patch.object(self.machine, 'sender', side_effect=OSError):

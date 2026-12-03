@@ -10,6 +10,7 @@ import shlex
 import ssl
 import sqlite3
 import sys
+import time
 from tempfile import NamedTemporaryFile
 from threading import Event, RLock, Thread
 
@@ -21,6 +22,8 @@ from csl_nats_renewal import JWT_START, SEED_START, claims
 
 HOOK_EVENTS = ('SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop')
 PROVISION_WAIT = 8
+WATCHDOG_INTERVAL = 10
+STUCK_AFTER = 180
 SUBSCRIBE_RETRY_DELAY = 2
 LOG = logging.getLogger(__name__)
 APPLY_ERRORS = (BridgeError, OSError, ValueError, KeyError, TypeError, sqlite3.Error,
@@ -77,6 +80,9 @@ def enrollment_credentials(jwt, seed, name):
 class ReceiverDrain:
     request: Event | None = None
     carry_claude: bool = False
+    beat: float = 0.0
+    loop: object = None
+    connection: object = None
 
 
 @dataclass
@@ -93,6 +99,7 @@ class Receivers:
         self.connector = connector
         self.path = path
         self.running = {}
+        self.retiring = {}
         self.lock = RLock()
         with connector.store.transaction() as db:
             db.execute('''CREATE TABLE IF NOT EXISTS nats_move_pauses (
@@ -114,7 +121,11 @@ class Receivers:
             return self.start_receiver(settings, name, endpoint).ready
 
     def start_receiver(self, settings, name, endpoint):
-        stop, ready, drain = Event(), Event(), ReceiverDrain()
+        if (run := self.running.get(name)) and run.thread.is_alive() and not run.stop.is_set():
+            if run.session == endpoint['session']:
+                return run
+            self.stop(name)
+        stop, ready, drain = Event(), Event(), ReceiverDrain(beat=time.monotonic())
         session = endpoint['session']
         if endpoint.get('cli') != 'claude':
             from csl_nats_turns import prepare
@@ -127,8 +138,21 @@ class Receivers:
         self.running[name] = run
         return run
 
+    def retired(self, name):
+        """Forget a retired receiver once its thread has exited; report whether it has."""
+        run = self.retiring.get(name)
+        if run is None:
+            return True
+        if run.thread.is_alive():
+            return False
+        del self.retiring[name]
+        self.connector.nats_turn_routes.pop((name, run.session), None)
+        return True
+
     def stop(self, name):
         with self.lock:
+            if not self.retired(name):
+                raise BridgeError('Receiver is still stopping; retry the same operation')
             if run := self.running.get(name):
                 run.stop.set()
                 run.thread.join(timeout=2.5)
@@ -136,6 +160,75 @@ class Receivers:
                     raise BridgeError('Receiver is still stopping; retry the same operation')
                 self.connector.nats_turn_routes.pop((name, run.session), None)
                 del self.running[name]
+
+    def abandon(self, name):
+        """Retire a receiver that no longer makes progress.
+
+        Its connection is closed so a blocked await fails, and no replacement
+        starts until its thread has exited: two loops on one inbox could
+        deliver or wake twice."""
+        run = self.running.pop(name)
+        run.stop.set()
+        self.retiring[name] = run
+        if run.drain.loop is not None and run.drain.connection is not None:
+            try:
+                asyncio.run_coroutine_threadsafe(run.drain.connection.close(), run.drain.loop)
+            except RuntimeError:
+                pass
+
+    def supervise_once(self, quiet):
+        """Keep running receivers equal to the configured ones, without a connector restart.
+
+        New config entries are started, removed ones stopped, and a receiver
+        whose thread died or whose loop has not advanced for STUCK_AFTER
+        seconds is restarted. Pending provisioning and move pauses are left
+        to their own operations."""
+        from csl_nats import local_receivers
+
+        with self.lock:
+            settings = config(self.path, quarantine=True)
+            pending = {row['name'] for row in self.connector.store.rows('SELECT name FROM nats_provisioning')} \
+                if self.connector.store.rows("SELECT name FROM sqlite_master WHERE name='nats_provisioning'") else set()
+            wanted = local_receivers(self.connector, settings, quiet=quiet)
+            quiet.clear()
+            quiet.update(set(settings['agents']) - set(wanted))
+            now = time.monotonic()
+            for name in list(self.retiring):
+                if not self.retired(name):
+                    LOG.warning('NATS receiver %s has not exited after retirement; csl agents doctor %s', name, name)
+            for name in list(self.running):
+                if name in pending or self.paused(name):
+                    continue
+                run = self.running[name]
+                if name not in wanted:
+                    LOG.info('NATS receiver %s removed from configuration; stopping', name)
+                    try:
+                        self.stop(name)
+                    except BridgeError:
+                        self.abandon(name)
+                elif not run.thread.is_alive():
+                    LOG.warning('NATS receiver %s exited; restarting', name)
+                    del self.running[name]
+                    self.connector.nats_turn_routes.pop((name, run.session), None)
+                elif now - run.drain.beat > STUCK_AFTER:
+                    LOG.warning('NATS receiver %s stuck for %ds; restarting', name, int(now - run.drain.beat))
+                    self.abandon(name)
+                elif run.session != wanted[name]['session']:
+                    LOG.info('NATS receiver %s moved to another session; restarting', name)
+                    self.stop(name)
+            for name, endpoint in wanted.items():
+                if name not in self.running and name not in pending and name not in self.retiring:
+                    if not self.paused(name):
+                        LOG.info('NATS receiver %s started by the watchdog', name)
+                    self.start(settings, name, endpoint)
+
+    def supervise(self):
+        quiet = set()
+        while not self.connector.stop.wait(WATCHDOG_INTERVAL):
+            try:
+                self.supervise_once(quiet)
+            except (BridgeError, OSError, sqlite3.Error) as error:
+                LOG.warning('NATS receiver watchdog deferred (%s)', type(error).__name__)
 
     def move_endpoint(self, name, session):
         configured = read_private(self.path)['agents']
@@ -519,8 +612,136 @@ class Machine:
         self.forked_profiles[forked] = profile
         return forked
 
+    def adapter_state(self, name):
+        receivers = self.receivers
+        with receivers.lock:
+            if name in receivers.retiring and not receivers.retired(name):
+                return 'retiring'
+            if receivers.paused(name):
+                return 'paused'
+            run = receivers.running.get(name)
+            if run is None:
+                return 'stopped'
+            if not run.thread.is_alive():
+                return 'exited'
+            if time.monotonic() - run.drain.beat > STUCK_AFTER:
+                return 'stuck'
+            return 'ready' if run.ready.is_set() else 'connecting'
+
+    def hooks_present(self, profile, home, tenant, name, session):
+        try:
+            hooks = read_private(profile / 'settings.json').get('hooks', {})
+        except FileNotFoundError:
+            return False
+        for event in HOOK_EVENTS:
+            command = shlex.join([sys.executable, str(self.launcher), 'bridge',
+                                  '--home', str(home), 'hook', '--agent', name, '--event', event,
+                                  '--nats-tenant', tenant, '--nats-hook-session', session])
+            handler = {'type': 'command', 'command': command, 'timeout': 10}
+            if not any(handler in group.get('hooks', []) for group in hooks.get(event, [])):
+                return False
+        return True
+
+    def inspect(self, name):
+        """Local facts about one agent: no secrets, no message content."""
+        from csl_bridge_claude_notify import endpoint as live_endpoint, owned_json
+
+        raw = read_private(self.receivers.path)
+        configured = raw['agents'].get(name)
+        if not configured:
+            return {'session': None, 'cwd': None, 'process': 'absent', 'adapter': 'not_configured',
+                    'hooks': 'n/a', 'cross_session': None}
+        session = identifier(configured['session'])
+        result = {'session': session, 'cwd': None, 'process': 'absent',
+                  'adapter': self.adapter_state(name), 'hooks': 'n/a', 'cross_session': None}
+        if configured.get('cli') == 'claude':
+            profile = Path(configured['claude_config']).expanduser()
+            home = Path(configured['mailbox_home']).expanduser()
+            try:
+                live = live_endpoint(profile, session, missing_ok=True)
+            except (BridgeError, OSError, ValueError):
+                live = None
+            if live:
+                record = live[0]
+                result.update(process='live', cwd=record.get('cwd') if isinstance(record.get('cwd'), str) else None)
+            others = []
+            for path in (profile / 'sessions').glob('*.json'):
+                try:
+                    record = owned_json(path)
+                except (BridgeError, OSError, ValueError):
+                    continue
+                if (record.get('name') == name and record.get('kind') == 'interactive'
+                        and record.get('sessionId') != session and isinstance(record.get('sessionId'), str)):
+                    others.append(identifier(record['sessionId']))
+            if others:
+                result['wrong_session'] = sorted(others)
+            result['hooks'] = 'ok' if self.hooks_present(profile, home, raw['tenant'], name, session) else 'missing'
+            try:
+                value = read_private(profile / 'settings.json').get('crossSessionInbound')
+            except FileNotFoundError:
+                value = None
+            result['cross_session'] = value if isinstance(value, str) else None
+        else:
+            try:
+                thread = self.connector.ready().call('thread/read', {'threadId': session, 'includeTurns': False},
+                                                     timeout=1)['thread']
+                status = thread['status']['type']
+                result['process'] = 'live' if status in ('idle', 'active') else 'not_loaded'
+                result['cwd'] = thread.get('cwd') if isinstance(thread.get('cwd'), str) else None
+            except (BridgeError, OSError, KeyError, TypeError, RuntimeRejected, RuntimeUnavailable):
+                result['process'] = 'unknown'
+        return result
+
+    def doctor(self, name):
+        """Fix what is safe for one agent and name what is left for a person."""
+        findings = []
+        facts = self.inspect(name)
+        if facts['adapter'] == 'not_configured':
+            return {'inspect': facts, 'findings': [
+                {'check': 'mapping', 'state': 'needs_person', 'detail': 'no adapter mapping on this machine; onboard it'}]}
+        if facts['adapter'] in ('stopped', 'exited', 'stuck'):
+            self.receivers.supervise_once(set())
+            after = self.adapter_state(name)
+            state = 'fixed' if after in ('ready', 'connecting') else 'needs_person'
+            findings.append({'check': 'adapter', 'state': state, 'detail': facts['adapter'] + ' -> ' + after})
+        elif facts['adapter'] == 'retiring':
+            findings.append({'check': 'adapter', 'state': 'needs_person',
+                             'detail': 'a stuck receiver thread has not exited; restart the connector'})
+        else:
+            findings.append({'check': 'adapter', 'state': 'ok', 'detail': facts['adapter']})
+        configured = read_private(self.receivers.path)['agents'][name]
+        if facts['hooks'] == 'missing':
+            raw = read_private(self.receivers.path)
+            self.hooks(Path(configured['claude_config']).expanduser(), Path(configured['mailbox_home']).expanduser(),
+                       raw['tenant'], name, facts['session'], True)
+            findings.append({'check': 'hooks', 'state': 'fixed', 'detail': 'hook entries added'})
+        elif facts['hooks'] == 'ok':
+            findings.append({'check': 'hooks', 'state': 'ok', 'detail': ''})
+        if facts['process'] != 'live':
+            findings.append({'check': 'session', 'state': 'needs_person',
+                             'detail': f"session {facts['session']} is {facts['process']}; csl agents open {name}"})
+        else:
+            findings.append({'check': 'session', 'state': 'ok', 'detail': 'live'})
+        if facts.get('wrong_session'):
+            findings.append({'check': 'window', 'state': 'needs_person',
+                             'detail': 'a window named ' + name + ' is open on ' + ', '.join(facts['wrong_session'])
+                             + '; close it and csl agents open ' + name})
+        if configured.get('cli') == 'claude':
+            if facts['cross_session'] == 'accept':
+                findings.append({'check': 'cross_session', 'state': 'ok', 'detail': 'accept'})
+            else:
+                findings.append({'check': 'cross_session', 'state': 'needs_person',
+                                 'detail': 'wake-ups wait behind the deliver? prompt; set crossSessionInbound '
+                                           'to accept in ' + str(Path(configured['claude_config']) / 'settings.json')})
+        return {'inspect': self.inspect(name), 'findings': findings}
+
     def apply_request(self, request):
         action, name = request['action'], agent_name(request['name'], registration=True)
+        if action in ('inspect', 'doctor'):
+            if set(request) != {'action', 'name'}:
+                raise BridgeError('Unexpected inspection fields')
+            self.step = action
+            return {'state': 'ready', 'step': action, action: getattr(self, action)(name)}
         if action == 'fork':
             if set(request) != {'action', 'name', 'as'}:
                 raise BridgeError('Unexpected fork fields')

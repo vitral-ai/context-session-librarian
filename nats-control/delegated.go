@@ -23,6 +23,20 @@ func (s *Service) handleDelegated(msg *nats.Msg) {
 		return
 	}
 	actor := caller + " for owner"
+	if isInspection(header.Action) {
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		defer cancel()
+		s.mu.Lock()
+		err := s.delegatedAuthority(ctx, caller)
+		s.mu.Unlock()
+		var response any
+		if err == nil {
+			response, err = s.runInspection(ctx, header.Action, msg.Data)
+		}
+		s.auditDelegated(actor, header.Action, header.Name, "", err == nil)
+		s.respond(msg, header.Action, response, err)
+		return
+	}
 	async := header.Action == "onboard" || header.Action == "offboard" || header.Action == "rebind"
 	timeout := 10 * time.Second
 	if async {
