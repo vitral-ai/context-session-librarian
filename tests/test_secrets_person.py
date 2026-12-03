@@ -16,6 +16,10 @@ try:
     import nkeys  # noqa: F401
 except ImportError:
     nkeys = None
+try:
+    import nats  # noqa: F401
+except ImportError:
+    nats = None
 
 
 def fake_jwt(public, name='person-x', **extra):
@@ -149,6 +153,7 @@ class PersonTests(unittest.TestCase):
             result = run(['secrets', 'person', 'renew', 'person-x', '--creds', str(self.creds), '--nats-config', '/c'])
         return result, sent
 
+    @unittest.skipIf(nats is None, 'nats-py not installed')
     def test_renew_replaces_key(self):
         old = self.installed()
         (status, out, err), sent = self.renew(lambda public: {'jwt': fake_jwt(public), 'expires_at': '2027-01-01'})
@@ -159,6 +164,7 @@ class PersonTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(self.creds.stat().st_mode), 0o600)
         self.assertEqual(json.loads(out)['state'], 'renewed')
 
+    @unittest.skipIf(nats is None, 'nats-py not installed')
     def test_renew_refuses_seed_or_wrong_key_and_keeps_creds(self):
         old = self.installed()
         before = self.creds.read_text()

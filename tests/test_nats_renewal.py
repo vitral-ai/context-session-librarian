@@ -18,6 +18,10 @@ try:
     import nkeys
 except ImportError:
     nkeys = None
+try:
+    import nats
+except ImportError:
+    nats = None
 
 
 def token(**payload):
@@ -56,7 +60,7 @@ class RenewalTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await renew_if_due(self.client, self.path))
         self.client.request.assert_not_awaited()
 
-    @unittest.skipIf(nkeys is None, 'nkeys is not installed')
+    @unittest.skipIf(nkeys is None or nats is None, 'nkeys and nats-py are not installed')
     async def test_owner_connection_snapshot_accepts_non_expiring_jwt(self):
         from collections import UserString
         from nats.aio.client import Client as SDKClient
