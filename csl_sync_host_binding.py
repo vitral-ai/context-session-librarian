@@ -80,6 +80,9 @@ def execute(state, request):
     from csl_sync_auth import Tokens
     from csl_sync_engine import Collector
     from csl_sync_http import Registry
+    settings = state.get('settings', {})
+    if settings.get('kind') != 'local':
+        raise SyncError('host_binding_unsupported_kind')
     identity = attest_installation(state)
     if identity != {'account_id': request['account_id'], 'device_id': request['device_id']}:
         raise SyncError('host_binding_owner_mismatch')
@@ -94,10 +97,12 @@ def execute(state, request):
         raise SyncError('host_binding_conflict')
     state.set('host_binding', dict(identity, binding=request['binding']))
     published = False
-    settings = state.get('settings', {})
     try:
-        Collector(state, Registry(settings['endpoint'], Tokens(state.root, settings)), None).register()
-        published = True
+        receipt = Collector(state, Registry(settings['endpoint'], Tokens(state.root, settings)), None).register()
+        expected_environment = request['binding']['environment_id'] if request['binding'] else settings.get('environment')
+        published = (isinstance(receipt, dict) and receipt.get('id') == request['device_id']
+                     and receipt.get('kind') == 'local' and 'environment' in receipt
+                     and receipt['environment'] == expected_environment)
     except (SyncError, OSError):
         # Local persistence is definitive. The next ordinary pass retries the
         # same device registration; no checkpoints or auth state are reset.

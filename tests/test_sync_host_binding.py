@@ -49,9 +49,12 @@ class BindingTests(unittest.TestCase):
                 (self.state.root / 'credentials.json').read_bytes())
 
     def apply(self, q=None, identity=None, publish_error=None):
+        q = q or self.q
+        environment = q['binding']['environment_id'] if q['binding'] else self.settings['environment']
         with patch('csl_sync.attest_installation', return_value=identity or self.identity), \
-                patch.object(Collector, 'register', side_effect=publish_error) as register:
-            answer = bind(self.state, q or self.q)
+                patch.object(Collector, 'register', side_effect=publish_error,
+                             return_value=dict(id=self.device, kind='local', environment=environment)) as register:
+            answer = bind(self.state, q)
         return answer, register
 
     def test_cas_replay_detach_preserves_all_collector_state(self):
@@ -79,6 +82,24 @@ class BindingTests(unittest.TestCase):
         self.assertTrue(answer['persisted']); self.assertFalse(answer['published'])
         self.assertEqual(self.state.get('host_binding')['binding'], BINDING)
         self.assertTrue(self.apply()[0]['published'])
+
+    def test_nonlocal_profile_refuses_before_attestation_and_persistence(self):
+        for kind in ('environment', 'workload', None):
+            self.state.set('settings', dict(self.settings, kind=kind))
+            with patch('csl_sync.attest_installation') as attest, self.assertRaisesRegex(SyncError, 'host_binding_unsupported_kind'):
+                bind(self.state, self.q)
+            attest.assert_not_called()
+            self.assertIsNone(self.state.get('host_binding'))
+
+    def test_publication_requires_exact_registry_device_kind_and_environment(self):
+        for receipt in ({}, {'id': self.device, 'kind': 'local'},
+                        dict(id='other', kind='local', environment=BINDING['environment_id']),
+                        dict(id=self.device, kind='workload', environment=BINDING['environment_id']),
+                        dict(id=self.device, kind='local', environment='other')):
+            with self.subTest(receipt=receipt), patch('csl_sync.attest_installation', return_value=self.identity), \
+                    patch.object(Collector, 'register', return_value=receipt):
+                answer = bind(self.state, self.q)
+                self.assertTrue(answer['persisted']); self.assertFalse(answer['published'])
 
     def test_registration_projects_only_exact_personal_identity_including_reconsent(self):
         self.apply()
@@ -132,7 +153,7 @@ class BindingTests(unittest.TestCase):
                 calls.append(('PUT', self.path, data))
                 # Neither the supervisor nor its worker ever drops the lock.
                 with self.assert_locked(): pass
-                self.reply({'device_id': device})
+                self.reply({'id': device, 'kind': data['kind'], 'environment': data['environment']})
             def assert_locked(self):
                 from contextlib import contextmanager
                 @contextmanager
