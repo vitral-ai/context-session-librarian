@@ -8,6 +8,23 @@ The version records below refer to their original published tags, which are unch
 
 ## Version records
 
+### v0.5.18 — bounded writer retries and workspace refusals release candidate
+
+Writer release/acquire retries retain the same request and local fence while
+reconciling revision conflicts or account concurrency refusals. The Registry
+retry-admission budget is shared across mixed replies and credential refresh;
+credential rotation retains its own timeout and recovery rules. Workspace pin
+capacity refusals are terminal and remain bound to the original request.
+The release also inherits agent fork, identity, OIDC and secrets tooling changes
+listed in CHANGELOG. Workspace use requires the paired Host and Registry.
+Publish after independent release review, exact hosted/native checks and paired
+workspace validation against the merged store. Notify the coordinator before
+publication. For retained installs, fetch tags, switch to `v0.5.18` and re-run
+`./install.sh` with the same prefix (`./install.sh PREFIX` for a custom prefix).
+Verify `csl --version` reports 0.5.18 and `csl sync workspace-push --help`,
+`csl sync workspace-fetch --help` and `csl-resume-action --help` work. Preserve
+profiles and authentication.
+
 ### v0.5.17 — collector-mediated workspace transfer release candidate
 
 The installed Host can push and fetch bounded workspace manifests and objects
