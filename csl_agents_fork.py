@@ -102,7 +102,7 @@ def local_fork(args, send, source, new, request):
     args.metadata, args.role, args.delivery = metadata, None, None
     result = issue_onboard(args, {'action': 'onboard', 'name': new, 'cli': 'claude', 'machine': row['machine'],
                                   'thread': forked['session'], 'coordinator': coordinator,
-                                  'pairs': request.get('pairs', [])})
+                                  'pairs': request.get('pairs', []), 'forked_from': source})
     if result.get('state') == 'onboarded':
         return {'state': 'forked', 'id': forked['session'], 'cli': 'claude'}
     return result

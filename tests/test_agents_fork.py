@@ -107,7 +107,7 @@ class ForkTests(unittest.TestCase):
         self.assertEqual(status, 0, lines)
         self.assertEqual(calls[0][2:], ('src1', 'new1'))
         self.assertEqual(calls[1], {'action': 'onboard', 'name': 'new1', 'cli': 'claude', 'machine': 'laptop',
-                                    'thread': NEW, 'coordinator': 'lead', 'pairs': []})
+                                    'thread': NEW, 'coordinator': 'lead', 'pairs': [], 'forked_from': 'src1'})
         self.assertEqual(json.loads(lines[0]), {'state': 'forked', 'id': NEW, 'cli': 'claude'})
         self.assertEqual(lines[1], f'open: claude --resume {NEW}')
 
