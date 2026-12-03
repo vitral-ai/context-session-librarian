@@ -57,6 +57,7 @@ type Request struct {
 	Role                  string            `json:"role,omitempty"`
 	Grants                []Grant           `json:"grants,omitempty"`
 	CoordinatorAssignable bool              `json:"coordinator_assignable,omitempty"`
+	AssignsRoles          bool              `json:"assigns_roles,omitempty"`
 	Identity              string            `json:"identity,omitempty"`
 	Until                 string            `json:"until,omitempty"`
 	Tags                  map[string]string `json:"tags,omitempty"`

@@ -157,7 +157,7 @@ func newHarness(t *testing.T) *harness {
 	h := &harness{t: t, ctx: ctx, conn: conn, state: state, store: store, vault: vault, logs: logs,
 		now: time.Unix(59, 0).UTC()}
 	service, err := New(state, store, vault, Options{
-		Tenant: "vi", OwnerDelegate: "lead", PersonIdentity: "laptop-person", Logger: slog.New(slog.NewJSONHandler(logs, nil)),
+		Tenant: "vi", PersonIdentity: "laptop-person", Logger: slog.New(slog.NewJSONHandler(logs, nil)),
 		Clock: func() time.Time { return h.now },
 	})
 	if err != nil {
@@ -191,22 +191,12 @@ func (h *harness) call(caller string, request map[string]any) map[string]any {
 	return decoded
 }
 
-// delegatedCaller marks a request sent on the owner delegate's route.
-const delegatedCaller = "delegated:lead"
+// assigner holds the role-assigner role from setup.
+const assigner = "lead"
 
 func (h *harness) expect(caller string, request map[string]any, code string) map[string]any {
 	h.t.Helper()
-	var reply map[string]any
-	if caller == delegatedCaller {
-		if _, ok := request["v"]; !ok {
-			request["v"] = 1
-		}
-		body, _ := json.Marshal(request)
-		raw, _ := json.Marshal(h.service.HandleDelegated(h.ctx, body))
-		_ = json.Unmarshal(raw, &reply)
-	} else {
-		reply = h.call(caller, request)
-	}
+	reply := h.call(caller, request)
 	got, _ := reply["error"].(string)
 	if got != code {
 		h.t.Fatalf("%s %v: error=%q message=%v, want %q", caller, request["op"], got, reply["message"], code)
@@ -248,7 +238,9 @@ func (h *harness) setup() {
 		"grants": []map[string]string{{"collection": "dev-google-a", "mode": "code"}}}, "")
 	h.expect("owner", map[string]any{"op": "admin.role.put", "role": "core-admin",
 		"grants": []map[string]string{{"collection": "dev-core", "mode": "admin"}}}, "")
-	h.expect(delegatedCaller, map[string]any{"op": "admin.assign.add", "identity": "runner", "role": "runner-dev"}, "")
+	h.expect("owner", map[string]any{"op": "admin.role.put", "role": "role-assigner", "assigns_roles": true}, "")
+	h.expect("owner", map[string]any{"op": "admin.assign.add", "identity": assigner, "role": "role-assigner"}, "")
+	h.expect(assigner, map[string]any{"op": "admin.assign.add", "identity": "runner", "role": "runner-dev"}, "")
 }
 
 func TestServiceGetCodeAndRefusals(t *testing.T) {
@@ -334,17 +326,26 @@ func TestServiceAdminLimits(t *testing.T) {
 	grants := []map[string]string{{"collection": "dev-google-a", "mode": "use"}}
 	h.expect("runner", map[string]any{"op": "admin.role.put", "role": "mine", "grants": grants}, ReasonWrongMode)
 	h.expect("coord", map[string]any{"op": "admin.role.delete", "role": "runner-dev"}, ReasonWrongMode)
-	// The delegate's ordinary credential is a normal agent.
-	h.expect("lead", map[string]any{"op": "admin.role.list"}, ReasonWrongMode)
-	h.expect("lead", map[string]any{"op": "admin.assign.add", "identity": "other", "role": "runner-dev"}, ReasonWrongMode)
-	h.expect("lead", map[string]any{"op": "admin.assign.list"}, ReasonWrongMode)
-	// On its delegated route it defines no roles, reads nothing and never assigns to itself.
-	h.expect(delegatedCaller, map[string]any{"op": "admin.role.put", "role": "mine", "grants": grants}, ReasonWrongMode)
-	h.expect(delegatedCaller, map[string]any{"op": "admin.role.delete", "role": "runner-dev"}, ReasonWrongMode)
-	h.expect(delegatedCaller, map[string]any{"op": "admin.assign.add", "identity": "lead", "role": "runner-dev"}, ReasonWrongMode)
-	h.expect(delegatedCaller, map[string]any{"op": "list"}, ReasonWrongMode)
-	h.expect(delegatedCaller, map[string]any{"op": "admin.put.key", "secret": "dev-x"}, ReasonWrongMode)
-	h.expect(delegatedCaller, map[string]any{"op": "admin.role.list"}, "")
+	// A role assigner defines no roles, writes no secrets and never assigns to itself.
+	h.expect(assigner, map[string]any{"op": "admin.role.put", "role": "mine", "grants": grants}, ReasonWrongMode)
+	h.expect(assigner, map[string]any{"op": "admin.role.delete", "role": "runner-dev"}, ReasonWrongMode)
+	h.expect(assigner, map[string]any{"op": "admin.assign.add", "identity": assigner, "role": "runner-dev"}, ReasonWrongMode)
+	h.expect(assigner, map[string]any{"op": "admin.put.key", "secret": "dev-x"}, ReasonWrongMode)
+	h.expect(assigner, map[string]any{"op": "admin.role.list"}, "")
+	// It assigns broad roles to others, but never role-assigner roles.
+	h.expect(assigner, map[string]any{"op": "admin.assign.add", "identity": "other", "role": "core-admin"}, "")
+	h.expect(assigner, map[string]any{"op": "admin.assign.remove", "identity": "other", "role": "core-admin"}, "")
+	h.expect(assigner, map[string]any{"op": "admin.assign.add", "identity": "other", "role": "role-assigner"}, ReasonWrongMode)
+	h.expect("owner", map[string]any{"op": "admin.assign.add", "identity": "coord", "role": "role-assigner"}, "")
+	h.expect(assigner, map[string]any{"op": "admin.assign.remove", "identity": "coord", "role": "role-assigner"}, ReasonWrongMode)
+	h.expect("owner", map[string]any{"op": "admin.assign.remove", "identity": "coord", "role": "role-assigner"}, "")
+	// A role-assigner role is never coordinator-assignable.
+	h.expect("owner", map[string]any{"op": "admin.role.put", "role": "bad-assigner", "assigns_roles": true, "coordinator_assignable": true}, ReasonBadRequest)
+	// Runtime and machine identities get no assigner power from the role.
+	h.putState("agent.svc-runtime", map[string]any{"role": "worker", "cli": "none", "machine": "fixture", "kind": "runtime"})
+	h.expect("owner", map[string]any{"op": "admin.assign.add", "identity": "svc-runtime", "role": "role-assigner"}, "")
+	h.expect("svc-runtime", map[string]any{"op": "admin.role.list"}, ReasonWrongMode)
+	h.expect("svc-runtime", map[string]any{"op": "admin.assign.add", "identity": "other", "role": "codes-only"}, ReasonWrongMode)
 	h.expect("coord", map[string]any{"op": "admin.role.list"}, ReasonWrongMode)
 	h.expect("coord", map[string]any{"op": "admin.reindex"}, ReasonWrongMode)
 	// Coordinator: assignable role to its own team only.
@@ -361,13 +362,18 @@ func TestServiceAdminLimits(t *testing.T) {
 	h.expect("owner", map[string]any{"op": "admin.assign.add", "identity": "owner", "role": "runner-dev"}, ReasonBadRequest)
 	h.expect("owner", map[string]any{"op": "admin.role.put", "role": "bad", "grants": []map[string]string{{"collection": "x", "mode": "read"}}}, ReasonBadRequest)
 	roles := h.expect("owner", map[string]any{"op": "admin.role.list"}, "")
-	if len(roles["roles"].(map[string]any)) != 3 {
+	if len(roles["roles"].(map[string]any)) != 4 {
 		t.Fatalf("roles: %v", roles)
 	}
-	all := h.expect(delegatedCaller, map[string]any{"op": "admin.assign.list"}, "")
+	all := h.expect(assigner, map[string]any{"op": "admin.assign.list"}, "")
 	if _, ok := all["assignments"].(map[string]any)["runner"]; !ok {
 		t.Fatalf("assignments: %v", all)
 	}
+	// Removing the role takes the power away at the next request.
+	h.expect("owner", map[string]any{"op": "admin.assign.remove", "identity": assigner, "role": "role-assigner"}, "")
+	h.expect(assigner, map[string]any{"op": "admin.role.list"}, ReasonWrongMode)
+	h.expect(assigner, map[string]any{"op": "admin.assign.list"}, ReasonWrongMode)
+	h.expect(assigner, map[string]any{"op": "admin.assign.add", "identity": "other", "role": "runner-dev"}, ReasonWrongMode)
 	// Deleting a role revokes it at the next request.
 	pub, _, _ := newKey(t)
 	h.expect("runner", map[string]any{"op": "get", "secret": "dev-google-a-password", "pub": pub}, "")
@@ -434,9 +440,8 @@ func TestServiceIngestion(t *testing.T) {
 	h.expect("owner", map[string]any{"op": "admin.tag", "secret": "dev-google-a-totp", "tags": map[string]string{"type": "stored"}}, ReasonBadRequest)
 	pubT, _, _ := newKey(t)
 	h.expect("runner", map[string]any{"op": "get", "secret": "dev-google-a-totp", "pub": pubT}, ReasonWrongType)
-	// The delegate has no write bypass on either route.
-	h.expect("lead", map[string]any{"op": "admin.put.key", "secret": "dev-lead-token"}, ReasonWrongMode)
-	h.expect(delegatedCaller, map[string]any{"op": "admin.put.key", "secret": "dev-lead-token"}, ReasonWrongMode)
+	// A role assigner has no write bypass.
+	h.expect(assigner, map[string]any{"op": "admin.put.key", "secret": "dev-lead-token"}, ReasonWrongMode)
 	h.expect("other", map[string]any{"op": "admin.tag", "secret": "dev-google-a-password", "tags": tags}, ReasonWrongMode)
 	h.expect("owner", map[string]any{"op": "admin.tag", "secret": "dev-other-token", "tags": map[string]string{"collections": "dev-core,dev-google-a"}}, "")
 	// The new tag is indexed at once: runner (dev-google-a use) now sees it.
@@ -492,22 +497,6 @@ func TestServiceOverNATS(t *testing.T) {
 	_ = json.Unmarshal(msg.Data, &reply)
 	if open(t, reply, public, private).Value != canaryPassword {
 		t.Fatal("value mismatch over NATS")
-	}
-	// The delegated route answers only on the delegated inbox.
-	listBody := []byte(`{"v":1,"op":"admin.role.list"}`)
-	dinbox := "_INBOX.csl.vi.delegated.lead.r1"
-	dsub, _ := h.conn.SubscribeSync(dinbox)
-	if err := h.conn.PublishRequest("csl.vi.ctl.secrets.delegated.lead", dinbox, listBody); err != nil {
-		t.Fatal(err)
-	}
-	if msg, err := dsub.NextMsg(5 * time.Second); err != nil || !strings.Contains(string(msg.Data), "runner-dev") {
-		t.Fatalf("delegated route: %v", err)
-	}
-	wrong := "_INBOX.csl.vi.lead.r2"
-	wsub, _ := h.conn.SubscribeSync(wrong)
-	_ = h.conn.PublishRequest("csl.vi.ctl.secrets.delegated.lead", wrong, listBody)
-	if _, err := wsub.NextMsg(300 * time.Millisecond); !errors.Is(err, nats.ErrTimeout) {
-		t.Fatalf("delegated route answered the ordinary inbox: %v", err)
 	}
 	// A reply inbox that is not the caller's own gets no answer.
 	foreign := "_INBOX.csl.vi.other.x1"
@@ -716,7 +705,7 @@ func TestServiceLoginCodex(t *testing.T) {
 	h.expect("runner", map[string]any{"op": "login.codex", "code": code, "request_id": "bad.id"}, ReasonBadRequest)
 	h.expect("other", map[string]any{"op": "login.codex", "code": code, "request_id": "req-0003"}, ReasonNotAssigned)
 	h.expect("coord", map[string]any{"op": "login.codex", "code": code, "request_id": "req-0004"}, ReasonWrongMode)
-	h.expect(delegatedCaller, map[string]any{"op": "login.codex", "code": code, "request_id": "req-0005"}, ReasonWrongMode)
+	h.expect(assigner, map[string]any{"op": "login.codex", "code": code, "request_id": "req-0005"}, ReasonNotAssigned)
 	h.expect("laptop-person", map[string]any{"op": "login.codex", "code": code, "request_id": "req-0006"}, ReasonWrongMode)
 
 	// No approver within the timeout: the result is failed.
