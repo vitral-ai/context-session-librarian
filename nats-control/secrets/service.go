@@ -71,7 +71,7 @@ type Service struct {
 	conn    *nats.Conn
 	logins  chan struct{}
 	pendMu  sync.Mutex
-	pending map[string]string // login request_id -> target
+	pending map[string]pendingLogin // server attempt id -> open login
 }
 
 type ingestKey struct {
@@ -123,7 +123,7 @@ func New(state, store jetstream.KeyValue, vault Vault, opts Options) (*Service, 
 		slots: make(chan struct{}, opts.MaxInFlight), ingest: map[string]ingestKey{},
 		reindex: make(chan struct{}, 1),
 		logins:  make(chan struct{}, maxPendingLogins),
-		pending: map[string]string{},
+		pending: map[string]pendingLogin{},
 	}, nil
 }
 

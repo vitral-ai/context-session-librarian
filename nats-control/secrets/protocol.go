@@ -65,6 +65,7 @@ type Request struct {
 	Code                  string            `json:"code,omitempty"`
 	RequestID             string            `json:"request_id,omitempty"`
 	Page                  string            `json:"page,omitempty"`
+	Attempt               string            `json:"attempt_id,omitempty"`
 	Account               string            `json:"account,omitempty"`
 	WaitSeconds           int               `json:"wait_seconds,omitempty"`
 	SealedIn              string            `json:"sealed_in,omitempty"`

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"regexp"
 	"slices"
 	"strings"
@@ -31,6 +32,25 @@ type approverRequest struct {
 	Target    string `json:"target"`
 	Code      string `json:"code"`
 	RequestID string `json:"request_id"`
+	// Attempt is minted by csl-secrets for this one forward. The approver
+	// echoes it on every notice and on its reply; nothing else is routed.
+	Attempt string `json:"attempt_id"`
+}
+
+// pendingLogin is one open login.codex attempt.
+type pendingLogin struct {
+	caller    string
+	requestID string
+}
+
+var attemptID = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+func (s *Service) newAttempt() (string, error) {
+	raw := make([]byte, 16)
+	if _, err := io.ReadFull(s.opts.Random, raw); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(raw), nil
 }
 
 // loginCodex checks the caller's codex-login grant, answers pending at once,
@@ -65,41 +85,55 @@ func (s *Service) loginCodex(ctx context.Context, caller string, request Request
 	}
 	// Reserve the request id atomically: a second login with an id that is
 	// still pending is refused, so notices and cleanup never cross callers.
-	s.pendMu.Lock()
-	if _, taken := s.pending[request.RequestID]; taken {
-		s.pendMu.Unlock()
+	attempt, err := s.newAttempt()
+	if err != nil {
 		<-s.logins
-		return refuse(ReasonBadRequest, "request_id is already pending; use a new one")
+		return s.unavailable("attempt id", err)
 	}
-	s.pending[request.RequestID] = caller
+	s.pendMu.Lock()
+	for _, open := range s.pending {
+		if open.requestID == request.RequestID {
+			s.pendMu.Unlock()
+			<-s.logins
+			return refuse(ReasonBadRequest, "request_id is already pending; use a new one")
+		}
+	}
+	s.pending[attempt] = pendingLogin{caller: caller, requestID: request.RequestID}
 	s.pendMu.Unlock()
 	if refusal := s.intent(ctx); refusal != nil {
-		s.releasePending(request.RequestID, caller)
+		s.releasePending(attempt)
 		<-s.logins
 		return refusal
 	}
-	go s.forwardLogin(caller, request)
+	go s.forwardLogin(caller, request, attempt)
 	return PendingReply{V: ProtocolVersion, RequestID: request.RequestID, Pending: true}
 }
 
-func (s *Service) forwardLogin(caller string, request Request) {
+func (s *Service) forwardLogin(caller string, request Request, attempt string) {
 	defer func() {
-		s.releasePending(request.RequestID, caller)
+		s.releasePending(attempt)
 		<-s.logins
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), s.opts.ApproverTimeout)
 	defer cancel()
 	result := LoginResult{V: ProtocolVersion, RequestID: request.RequestID, State: "failed"}
-	body, _ := json.Marshal(approverRequest{Target: caller, Code: request.Code, RequestID: request.RequestID})
+	body, _ := json.Marshal(approverRequest{Target: caller, Code: request.Code, RequestID: request.RequestID, Attempt: attempt})
 	reply, err := s.conn.RequestWithContext(ctx, "csl."+s.opts.Tenant+".approve.codex", body)
 	if err != nil {
 		result.Message = "approver did not answer"
 	} else {
-		var answer struct{ State, Message string }
-		if json.Unmarshal(reply.Data, &answer) == nil && slices.Contains(loginState, answer.State) {
-			result.State, result.Message = answer.State, oneLine(answer.Message)
-		} else {
+		var answer struct {
+			State   string `json:"state"`
+			Message string `json:"message"`
+			Attempt string `json:"attempt_id"`
+		}
+		switch {
+		case json.Unmarshal(reply.Data, &answer) != nil || !slices.Contains(loginState, answer.State):
 			result.Message = "approver answer unreadable"
+		case answer.Attempt != attempt:
+			result.Message = "approver answer is for another attempt"
+		default:
+			result.State, result.Message = answer.State, oneLine(answer.Message)
 		}
 	}
 	out := outcome{op: "login.codex.result", secret: s.opts.CodexLoginCollection, mode: ModeUse,
@@ -155,16 +189,20 @@ func (s *Service) loginNotice(ctx context.Context, caller string, request Reques
 	if caller != s.opts.CodexApprover {
 		return refuse(ReasonWrongMode, "only the Codex approver sends login notices")
 	}
+	if !attemptID.MatchString(request.Attempt) {
+		return refuse(ReasonBadRequest, "notice needs the attempt id from the forwarded request")
+	}
 	if !noticePage.MatchString(request.Page) || request.WaitSeconds < 0 || request.WaitSeconds > 3600 ||
 		(request.Account != "" && !noticeAccount.MatchString(request.Account)) {
 		return refuse(ReasonBadRequest, "notice needs page (a-z0-9_-), wait_seconds 0-3600 and an optional account")
 	}
 	s.pendMu.Lock()
-	target, ok := s.pending[request.RequestID]
+	open, ok := s.pending[request.Attempt]
 	s.pendMu.Unlock()
-	if !ok {
-		return refuse(ReasonBadRequest, "no pending login with that request_id")
+	if !ok || open.requestID != request.RequestID {
+		return refuse(ReasonBadRequest, "no open login attempt matches")
 	}
+	target := open.caller
 	out.target = request.RequestID + " " + request.Page + " for " + target
 	notice := PersonNotice{V: ProtocolVersion, RequestID: request.RequestID, State: "person_wait", Page: request.Page,
 		Account: request.Account, WaitSeconds: request.WaitSeconds, Hint: s.opts.CodexPersonHint}
@@ -175,11 +213,9 @@ func (s *Service) loginNotice(ctx context.Context, caller string, request Reques
 	return OK{V: ProtocolVersion, OK: true}
 }
 
-// releasePending drops a pending login only if it is still the caller's.
-func (s *Service) releasePending(requestID, caller string) {
+// releasePending closes one attempt; attempt ids are never reused.
+func (s *Service) releasePending(attempt string) {
 	s.pendMu.Lock()
 	defer s.pendMu.Unlock()
-	if s.pending[requestID] == caller {
-		delete(s.pending, requestID)
-	}
+	delete(s.pending, attempt)
 }
