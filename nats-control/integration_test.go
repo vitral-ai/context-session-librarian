@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -90,6 +91,10 @@ func TestOperatorMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	readGate := &conversationReadGate{
+		KeyValue: service.state, started: make(chan struct{}, 2), release: make(chan struct{}),
+	}
+	service.state = readGate
 	if _, err := service.Subscribe(); err != nil {
 		t.Fatal(err)
 	}
@@ -116,6 +121,72 @@ func TestOperatorMode(t *testing.T) {
 	peer := register("worker-a", "worker")
 	revoked := make(chan struct{})
 	third := register("worker-b", "worker", nats.NoReconnect(), nats.ClosedHandler(func(_ *nats.Conn) { close(revoked) }))
+	t.Run("ConversationReadIsolation", func(t *testing.T) {
+		readCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		id := stableID("conversation-read-isolation")
+		record := messageRecord{
+			Envelope:   Envelope{ID: id, Kind: "message", From: "sender", To: "worker-a"},
+			AcceptedAt: time.Now().UTC(), Sequence: 1,
+		}
+		if _, err := service.writeExpiring(readCtx, "message."+id, record, 0, messageAge); err != nil {
+			t.Fatal(err)
+		}
+		if err := service.ensureMessageState(readCtx, record); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			for _, key := range []string{"message." + id, "msg." + id, "revoked.worker-a"} {
+				if err := service.state.Delete(ctx, key); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+		readGate.enabled.Store(true)
+		defer func() {
+			if readGate.enabled.Swap(false) {
+				close(readGate.release)
+			}
+		}()
+		request := []byte(`{"with":"sender"}`)
+		type result struct {
+			msg *nats.Msg
+			err error
+		}
+		replies := make(chan result, 2)
+		for _, verb := range []string{"unread", "history"} {
+			go func() {
+				msg, err := peer.RequestWithContext(readCtx, "csl.vi.ctl."+verb+".worker-a", request)
+				replies <- result{msg, err}
+			}()
+		}
+		for range 2 {
+			select {
+			case <-readGate.started:
+			case <-readCtx.Done():
+				t.Fatal("the two conversation reads did not enter their scans")
+			}
+		}
+		assertResponseCode(t, fixtureRequest(t, readCtx, peer, "csl.vi.ctl.unread.worker-a",
+			map[string]string{"with": "sender"}), "busy")
+		assertResponseCode(t, fixtureRequest(t, readCtx, peer, "csl.vi.ctl.receipt.worker-a",
+			map[string]string{"id": id, "state": "acked"}), "")
+		service.mu.Lock()
+		_, err := service.writeExpiring(readCtx, "revoked.worker-a", revocation{Blocked: true}, 0, messageAge)
+		service.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		readGate.enabled.Store(false)
+		close(readGate.release)
+		for range 2 {
+			reply := <-replies
+			if reply.err != nil {
+				t.Fatal(reply.err)
+			}
+			assertResponseCode(t, reply.msg.Data, "forbidden")
+		}
+	})
 	// A runtime identity: cli none, no delivery, no mailbox consumer, no coordinators.
 	if raw := admin(map[string]any{"action": "register", "name": "uxv-slot-1", "role": "worker", "cli": "none",
 		"machine": "github", "kind": "runtime"}); !strings.Contains(string(raw), `"jwt"`) {
@@ -3761,6 +3832,29 @@ func TestOperatorMode(t *testing.T) {
 			t.Fatalf("snapshot missed %d records", len(want))
 		}
 	})
+}
+
+type conversationReadGate struct {
+	jetstream.KeyValue
+	enabled atomic.Bool
+	started chan struct{}
+	release chan struct{}
+}
+
+func (kv *conversationReadGate) WatchFiltered(ctx context.Context, filters []string, opts ...jetstream.WatchOpt) (jetstream.KeyWatcher, error) {
+	if kv.enabled.Load() && slices.Equal(filters, []string{"message.*"}) {
+		select {
+		case kv.started <- struct{}{}:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		select {
+		case <-kv.release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return kv.KeyValue.WatchFiltered(ctx, filters, opts...)
 }
 
 type cancelSnapshotKV struct {
