@@ -70,6 +70,22 @@ class TeamTests(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertEqual(pairs.call_args.args[0].mesh, 'w1,w2')
 
+    def test_unconfirmed_counts_as_failure(self):
+        path = self.team_file({'coordinator': 'lead', 'machine': 'threadripper', 'cli': 'claude', 'mesh': True,
+                               'agents': [{'name': 'w1', 'thread': T1}, {'name': 'w2', 'thread': T2}]})
+
+        def one(args, request):
+            print('not json' if request['name'] == 'w2' else json.dumps({'state': 'onboarded'}))
+            return 0
+
+        out = io.StringIO()
+        with mock.patch.object(enrollment, 'execute_one', one), mock.patch('csl_agents_ops.pairs_command') as pairs, \
+                redirect_stdout(out):
+            with self.assertRaisesRegex(SystemExit, '1 of 2 failed'):
+                main(['agents', 'onboard', '--file', path, '--owner-creds', '/o', '--nats-config', '/c'])
+        self.assertIn('w2  unconfirmed', out.getvalue())
+        pairs.assert_not_called()
+
     def test_bad_team_file(self):
         path = self.team_file({'agents': [{'name': 'w1', 'thread': T1, 'extra': 1}]})
         status, _, sent = self.run_cli(['onboard', '--file', path], {})

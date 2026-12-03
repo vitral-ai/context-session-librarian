@@ -165,6 +165,8 @@ def execute_many(args, requests, mesh):
             except ValueError:
                 result = None
             state = result.get('state', 'ok') if isinstance(result, dict) else 'unconfirmed'
+            if state == 'unconfirmed':
+                failed += 1  # outcome unknown: no mesh, nonzero exit
             print(f"{request['action']:<9} {request['name']}  {state}")
         except BridgeError as error:
             failed += 1
