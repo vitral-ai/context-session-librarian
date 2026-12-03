@@ -104,8 +104,7 @@ func (s *Service) monitorMirrors(ctx context.Context) error {
 		}
 	}
 	cancel()
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.lockScheduled("mirror_update")()
 	const key = "monitor.mirrors"
 	state, revision, err := readState[mirrorWatch](ctx, s.state, key)
 	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {

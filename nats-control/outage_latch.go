@@ -97,8 +97,7 @@ func (s *Service) AcknowledgeOutageEvents(ctx context.Context, events []OutageEv
 	if len(events) == 0 {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.lockScheduled("outage_ack")()
 	state, revision, err := s.readOutages(ctx)
 	if err != nil {
 		return err

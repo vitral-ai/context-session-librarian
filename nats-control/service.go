@@ -134,6 +134,25 @@ func (s *Service) subject(tail string) string {
 	return "csl." + s.config.Tenant + "." + tail
 }
 
+const scheduledLockLogThreshold = 100 * time.Millisecond
+
+// lockScheduled attributes long mutex waits and holds in scheduled work.
+// Return a deferred unlock so logging never extends the critical section.
+func (s *Service) lockScheduled(section string) func() {
+	started := time.Now()
+	s.mu.Lock()
+	acquired := time.Now()
+	return func() {
+		releasing := time.Now()
+		s.mu.Unlock()
+		wait, hold := acquired.Sub(started), releasing.Sub(acquired)
+		if logger := s.config.Logger; logger != nil && (wait >= scheduledLockLogThreshold || hold >= scheduledLockLogThreshold) {
+			logger.Info("slow control scheduled lock", "tenant", s.config.Tenant, "section", section,
+				"acquired_at", acquired.UTC(), "releasing_at", releasing.UTC(), "lock_wait", wait, "lock_hold", hold)
+		}
+	}
+}
+
 func (s *Service) Subscribe() ([]*nats.Subscription, error) {
 	first, err := s.conn.Subscribe(s.subject("ctl.*.*"), s.handleControl)
 	if err != nil {
