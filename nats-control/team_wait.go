@@ -17,8 +17,30 @@ type teamMessage struct {
 	NeedsAnswer *bool     `json:"needs_answer,omitempty"`
 }
 
+func acknowledgementOnly(body string) bool {
+	parts := strings.FieldsFunc(strings.ToLower(body), func(r rune) bool {
+		return strings.ContainsRune(",.!;:\n", r)
+	})
+	acknowledged := false
+	for _, part := range parts {
+		switch strings.Join(strings.Fields(part), " ") {
+		case "":
+			continue
+		case "ok", "okay", "ack", "acknowledged", "noted", "thanks", "thank you", "done", "closed", "received",
+			"no reply needed", "no response needed", "no action needed", "need no reply":
+			acknowledged = true
+		default:
+			return false
+		}
+	}
+	return acknowledged
+}
+
 func teamNeedsAnswer(body string) bool {
 	body = strings.TrimSpace(body)
+	if acknowledgementOnly(body) {
+		return false
+	}
 	if strings.HasSuffix(body, "?") {
 		return true
 	}
@@ -82,9 +104,9 @@ func (s *Service) notifyTeamWaiting(ctx context.Context, worker, coordinator str
 		!now.Before(agent.AdapterSeen.Add(teamOfflineAfter)) {
 		return nil
 	}
-	if last.NeedsAnswer == nil {
-		// Earlier versions indexed the quote only. Classify the original
-		// message so a question mark beyond the quote still counts.
+	if last.NeedsAnswer == nil || (*last.NeedsAnswer && acknowledgementOnly(last.Body)) {
+		// Reclassify legacy entries using the full body because the preview
+		// can omit substantive content or trailing question punctuation.
 		original, _, err := readState[messageRecord](ctx, s.state, "message."+last.ID)
 		if errors.Is(err, jetstream.ErrKeyNotFound) {
 			return nil

@@ -3004,6 +3004,46 @@ func TestOperatorMode(t *testing.T) {
 		check(map[string]any{"action": "pairs", "pair_action": "deny", "a": "delegated-worker-a", "b": "delegated-worker-b"}, "forbidden")
 	})
 
+	t.Run("AcknowledgementReminders", func(t *testing.T) {
+		orch := register("ack-orch", "orchestrator")
+		register("ack-worker", "worker")
+		admin(map[string]any{"action": "pairs", "pair_action": "allow", "a": "ack-orch", "b": "ack-worker"})
+		service.mu.Lock()
+		oldClock := service.clock
+		now := later(oldClock(), service.lastAccepted).Add(time.Second)
+		service.clock = func() time.Time { return now }
+		service.mu.Unlock()
+		t.Cleanup(func() {
+			service.mu.Lock()
+			service.clock = oldClock
+			service.mu.Unlock()
+		})
+		for _, fixture := range []struct {
+			body string
+			want bool
+		}{
+			{"ok", false}, {"Closed, no reply needed.", false}, {"OK, can you deploy?", true},
+		} {
+			call(orch, "send.ack-orch", Envelope{V: 1, ID: randomID(), To: "ack-worker", Kind: "message",
+				CreatedAt: now, Urgency: "normal", Body: fixture.body, ClientVersion: "1.3.0+abc"}, "")
+			session, _, err := readState[PairSession](ctx, service.state, "session.ack-orch.ack-worker")
+			if err != nil || session.LastFrom != "ack-orch" {
+				t.Fatalf("acknowledgement failed to advance the pair session: %+v, %v", session, err)
+			}
+			id := stableID("unanswered.ack-worker.ack-orch." + session.LastMsgAt.UTC().Format(time.RFC3339Nano))
+			service.mu.Lock()
+			now = now.Add(unansweredDelay + time.Second)
+			service.mu.Unlock()
+			if err := service.Tick(ctx); err != nil {
+				t.Fatal(err)
+			}
+			record, _, err := readState[messageRecord](ctx, service.state, "message."+id)
+			if fixture.want && (err != nil || record.Sequence == 0) || !fixture.want && !errors.Is(err, jetstream.ErrKeyNotFound) {
+				t.Fatalf("reminder for %q: want=%t record=%+v err=%v", fixture.body, fixture.want, record, err)
+			}
+		}
+	})
+
 	t.Run("MessagePurpose", func(t *testing.T) {
 		service.mu.Lock()
 		originalVerify := service.config.VerifyPairs

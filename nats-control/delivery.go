@@ -820,7 +820,7 @@ func (s *Service) deliveryTick(ctx context.Context) error {
 			return err
 		}
 	}
-	if err := s.sendReminders(ctx, now); err != nil {
+	if err := s.sendReminders(ctx, now, entries); err != nil {
 		return err
 	}
 	return errors.Join(heldErr, s.advanceWatches(ctx, entries, now), s.pruneFiles(ctx, entries), s.noticeQueued(ctx, entries, now), s.refreshHierarchy(ctx))
@@ -927,7 +927,21 @@ func (s *Service) flushGroup(ctx context.Context, recipient string, entries []me
 	return nil
 }
 
-func (s *Service) sendReminders(ctx context.Context, now time.Time) error {
+func (s *Service) sendReminders(ctx context.Context, now time.Time, entries []messageEntry) error {
+	type observation struct {
+		from, to string
+		accepted int64
+	}
+	acknowledgements := make(map[observation]bool)
+	for _, entry := range entries {
+		record := entry.record
+		env := record.Envelope
+		purpose := env.messagePurpose()
+		if (purpose == "task" || purpose == "urgent") && !record.AcceptedAt.Before(now.Add(-pairIdleLimit)) &&
+			len(env.Attachments) == 0 && acknowledgementOnly(env.Body) {
+			acknowledgements[observation{env.From, env.To, record.AcceptedAt.UnixNano()}] = true
+		}
+	}
 	keys, err := stateKeys(ctx, s.state, "session.*.*")
 	if err != nil {
 		return err
@@ -947,7 +961,7 @@ func (s *Service) sendReminders(ctx context.Context, now time.Time) error {
 		if peer == name {
 			name = names[2]
 		}
-		if !session.needsReminder(peer, now) {
+		if !session.needsReminder(peer, now) || acknowledgements[observation{peer, name, session.LastMsgAt.UnixNano()}] {
 			continue
 		}
 		for _, endpoint := range names[1:] {
