@@ -135,6 +135,39 @@ class NatsToolsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(stdout.getvalue()), response)
         self.assertIn('operation_id=' + operation, stderr.getvalue())
 
+    def test_delivery_verifies_named_readback_on_both_routes(self):
+        expected = {'name': 'bob', 'delivery': 'grouped:15'}
+        argv = ['agents', 'delivery', 'bob', 'grouped:15', '--nats-config', '/private/config']
+        client = SimpleNamespace(request=AsyncMock(return_value=expected), connection=SimpleNamespace(close=AsyncMock()))
+        with (patch('csl_nats_tools.config', return_value={}),
+              patch.object(Client, 'connect_active', new=AsyncMock(return_value=client)),
+              redirect_stdout(io.StringIO()) as stdout):
+            self.assertEqual(main([*argv, '--from', 'alice']), 0)
+        self.assertEqual([call.args for call in client.request.await_args_list],
+                         [('ctl.settings', expected), ('ctl.settings', {'name': 'bob'})])
+        self.assertEqual(json.loads(stdout.getvalue()), expected)
+        with (patch('csl_move_operator.call_delegate', new=AsyncMock(return_value=expected)) as delegated,
+              redirect_stdout(io.StringIO()) as stdout):
+            self.assertEqual(main([*argv, '--delegate-creds', '/private/delegate']), 0)
+        self.assertEqual([call.args[2] for call in delegated.await_args_list],
+                         [{'action': 'delivery', **expected}, {'action': 'delivery', 'name': 'bob'}])
+        self.assertEqual(json.loads(stdout.getvalue()), expected)
+
+    def test_delivery_refuses_invalid_mode_or_mismatched_readback(self):
+        client = SimpleNamespace(
+            request=AsyncMock(side_effect=[{'name': 'bob', 'delivery': 'immediate'},
+                                           {'name': 'bob', 'delivery': 'grouped:15'}]),
+            connection=SimpleNamespace(close=AsyncMock()))
+        argv = ['agents', 'delivery', 'bob', '--nats-config', '/private/config', '--from', 'alice']
+        with (patch('csl_nats_tools.config', return_value={}),
+              patch.object(Client, 'connect_active', new=AsyncMock(return_value=client)) as connect):
+            with self.assertRaisesRegex(SystemExit, 'positive integer'):
+                main([*argv, 'grouped:01'])
+            connect.assert_not_awaited()
+            with self.assertRaisesRegex(SystemExit, 'readback did not match'):
+                main([*argv, 'immediate'])
+        self.assertEqual(client.request.await_count, 2)
+
     def test_expect_rejects_invalid_requests_before_connecting(self):
         for args, error in (
             (['--clear', '--until', '2099-11-29T13:01:00Z'], '--until requires --reason'),

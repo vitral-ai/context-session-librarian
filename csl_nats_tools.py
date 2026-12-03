@@ -266,6 +266,8 @@ def call(path, source, operation, *, validate_settings=None):
 
 
 def command(args):
+    if args.hub_action == 'delivery':
+        return delivery_command(args)
     builders = {'watch': watch_request, 'expect': expect_request}
     request_body = builders[args.hub_action](args) if args.hub_action in builders else None
     move = None
@@ -338,6 +340,47 @@ def command(args):
         print(encode(result))
         if args.hub_action == 'check' and any(row['state'] != 'replied' for row in result['agents']):
             raise BridgeError('One or more delivery checks did not reach replied')
+
+
+def delivery_command(args):
+    target = agent_name(args.name, registration=True)
+    mode = args.delivery
+    if mode != 'immediate':
+        minutes = re.fullmatch(r'grouped:([1-9][0-9]{0,8})', mode)
+        if not minutes or int(minutes[1]) > (2**63 - 1) // 60_000_000_000:
+            raise BridgeError('Delivery must be immediate or grouped:N with a positive integer minute count')
+    if not args.nats_config:
+        raise BridgeError('Delivery configuration requires NATS enrollment or --nats-config')
+
+    async def update(request):
+        expected = {'name': target, 'delivery': mode}
+        changed = await request(expected)
+        if changed != expected:
+            raise BridgeError('Delivery update returned an unexpected agent or mode')
+        readback = await request({'name': target})
+        if readback != expected:
+            raise BridgeError('Delivery mode readback did not match the requested agent and mode')
+        return readback
+
+    if args.delegate_creds:
+        if args.source not in (None, 'comms-orchestrator'):
+            raise BridgeError('Delegated delivery uses the comms-orchestrator credential')
+        from csl_move_operator import call_delegate
+
+        async def delegated(body):
+            return await call_delegate(args.nats_config, args.delegate_creds, {'action': 'delivery', **body})
+
+        result = run_cli(update(delegated))
+    else:
+        from csl_agents import nats_source
+
+        async def operation(client):
+            async def settings(body):
+                return await client.request('ctl.settings', body)
+            return await update(settings)
+
+        result = call(args.nats_config, nats_source(args.source, args.nats_config), operation)
+    print(encode(result))
 
 
 def add_options(parser):
