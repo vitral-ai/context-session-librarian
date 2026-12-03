@@ -303,11 +303,20 @@ async def delegate_requests(path, credentials, bodies):
     raise BridgeError('Could not connect to the delegated secrets route')
 
 
+def service_message(message, code):
+    """The service's one-line message, printable and bounded; empty if it only repeats the code."""
+    text = ''.join(ch if ch.isprintable() else ' ' for ch in str(message or '')).strip()
+    text = ' '.join(text.split())[:200]
+    return '' if text in ('', code) else text
+
+
 def refusal_text(code, message=''):
     reason = REASONS.get(code)
+    detail = service_message(message, code)
     if reason is None:
-        return f'refused ({code}): {message}' if message else f'refused ({code})'
-    return f'refused ({code}): {reason}'
+        return f'refused ({code}): {detail}' if detail else f'refused ({code})'
+    # The service's message tells refusals with one code apart (e.g. runtime kind vs. missing grant).
+    return f'refused ({code}): {reason} (service: {detail})' if detail else f'refused ({code}): {reason}'
 
 
 # --- sinks -------------------------------------------------------------------
