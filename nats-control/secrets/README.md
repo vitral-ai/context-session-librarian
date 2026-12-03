@@ -35,7 +35,7 @@ The user-assigned managed identity needs Key Vault Secrets Officer on the vault
 
 ## NATS user `csl-secrets`
 
-- subscribe `csl.<tenant>.ctl.secrets.*` (queue group `csl-secrets`) and `_INBOX.csl-secrets.>`
+- subscribe `csl.<tenant>.ctl.secrets.*` (queue group `csl-secrets`) and `_INBOX.csl.<tenant>.csl-secrets.>`
 - respond to requests: response permission (`allow_responses`, max 1)
 - JetStream API (prefix `$JS.<domain>.API` when a domain is set):
   - `CSL_STATE`, read only: `$JS.API.STREAM.INFO.KV_CSL_STATE`,
@@ -45,6 +45,7 @@ The user-assigned managed identity needs Key Vault Secrets Officer on the vault
     `$JS.API.DIRECT.GET.KV_CSL_SECRETS.>`, `$KV.CSL_SECRETS.>`,
     `$JS.API.CONSUMER.CREATE.KV_CSL_SECRETS.>`, `$JS.API.CONSUMER.DELETE.KV_CSL_SECRETS.>`
     (key listing for `admin.role.list` / `admin.assign.list`)
+- `csl-secrets` is a reserved name: nats-control refuses to enroll an agent with it.
 
 ## Bucket `CSL_SECRETS`
 

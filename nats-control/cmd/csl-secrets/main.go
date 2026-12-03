@@ -89,8 +89,10 @@ func run(path string, logger *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	// Scoped by the service's NATS user: _INBOX.csl.<tenant>.csl-secrets.>
 	options := []nats.Option{
-		nats.Name("csl-secrets"), nats.UserCredentials(cfg.Credentials), nats.CustomInboxPrefix("_INBOX.csl-secrets"),
+		nats.CustomInboxPrefix("_INBOX.csl." + cfg.Tenant + ".csl-secrets"),
+		nats.Name("csl-secrets"), nats.UserCredentials(cfg.Credentials),
 		nats.MaxReconnects(-1), nats.ReconnectWait(2 * time.Second),
 		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) { logger.Warn("nats disconnected", "error", err) }),
 		nats.ReconnectHandler(func(conn *nats.Conn) { logger.Info("nats reconnected", "server", conn.ConnectedUrlRedacted()) }),
