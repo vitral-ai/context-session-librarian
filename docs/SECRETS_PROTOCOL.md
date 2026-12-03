@@ -116,7 +116,16 @@ approver (a service user signed in to the plan account in its own browser profil
 The approver replies once `{state, message}`; a timeout becomes `failed`.
 csl-secrets then publishes the final `{"v": 1, "request_id": ..., "state":
 "approved|person_needed|failed", "message": ...}` to that inbox subject. The kit
-waits at most 5 minutes (the device code's life). A malformed code is `bad_request`.
+waits at most 15 minutes. A malformed code is `bad_request`.
+
+Person check: when OpenAI shows a Cloudflare check (`security_wait` that does not clear,
+or `captcha`) and the approver runs with `--person-wait`, it keeps the page open in its
+headful browser (Xvfb on the approver VM), logs `codex_person_check`, and publishes one
+notice `{"v": 1, "request_id", "page", "wait_seconds"}` on `csl.<tenant>.approve.codex.notice`.
+The person views that browser through an SSH tunnel and completes the check; the approver
+only reads the page, then carries on by itself. If the check is still there when the wait
+ends, the reply is `person_needed` ("not completed in time"). csl-secrets must allow the
+approver's reply for the person wait plus the normal run (about 15 minutes).
 Audit and logs keep `request_id` and an 8-hex sha256 prefix of the code, never the code.
 
 ## Ingestion (`admin.put`, `admin.rotate`)

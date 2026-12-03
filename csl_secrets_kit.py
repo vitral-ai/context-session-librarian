@@ -473,7 +473,8 @@ def login_secret(session, target, purpose=None):
 DEVICE_CODE = re.compile(r'\b([A-Z0-9]{4}-[A-Z0-9]{5})\b')
 ANSI = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07')
 CODEX_LOGIN = ['codex', 'login', '--device-auth']
-CODE_WAIT, APPROVAL_WAIT, FINISH_WAIT = 60, 300, 120
+# APPROVAL_WAIT covers a person completing a Cloudflare check in the approver's browser (up to 10 min).
+CODE_WAIT, APPROVAL_WAIT, FINISH_WAIT = 60, 900, 120
 
 
 def login_codex(args, session):
