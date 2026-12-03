@@ -8,7 +8,37 @@ The version records below refer to their original published tags, which are unch
 
 ## Version records
 
-### v0.5.21 — collector Host environment association release candidate
+### v0.5.22 — collector Host association and isolated login notices
+
+Supersedes v0.5.21, which must not be installed. The inherited Codex login notice
+relay now atomically refuses an occupied request ID and routes notices and replies
+by a fresh server-minted attempt ID. The paired approver requires and echoes it;
+completed attempts reject stale notices even after the caller reuses a request ID.
+Approver IDs are validated before browser/evidence work and evidence filenames use
+the trusted attempt ID. Include the person-check wait/resume path, laptop Python
+launcher validation and delegated local offboarding from protected #321/#324/#325.
+Laptop forks print the resume command without starting tmux or Claude, wait for
+the owner-opened delivery ACK. Offboarding and discard only report running forks
+for the owner to close; they send no signal or tmux command and preserve a live
+fork's transcript/profile across repeated discard.
+Scheduled NATS control-lock wait/hold attribution and delivery snapshots collected
+outside that mutex are included. An optional approver person-wait flag supports
+the relay-view tunnel and is removed when the wait ends.
+The collector Host environment association and its credential lifecycle checks
+remain unchanged. Release publication now uses `scripts/publish_release.sh` to
+require an identical reviewed/merged tree, exact successful checks, canonical
+repository operations and the exact annotated tag target before publication.
+
+For retained installs, fetch tags, switch to `v0.5.22` and rerun `./install.sh`
+with the original prefix. Profiles, selection, checkpoints and writer fences are
+preserved. Verify the exact installed version and binding/workspace/Resume help.
+Host installed pairing remains separate and is held until after v0.4.19.
+
+### v0.5.21 — superseded; do not use
+
+Do not install this release. It inherited the pending-login request-ID routing
+issue corrected in v0.5.22. Its original collector scope follows for history.
+
 
 An enrolled Host can compare-and-set a separate owner/device-bound environment
 link on its existing signed-in local collector. The running watcher serializes

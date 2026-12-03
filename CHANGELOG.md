@@ -1,6 +1,33 @@
 # Changelog
 
-## 0.5.21
+## 0.5.22
+
+- Replace superseded v0.5.21; do not install that release. Preserve its collector
+  Host environment binding, auth lifecycle handling and existing profile state.
+- Refuse duplicate pending Codex login request IDs atomically and route notices
+  and replies by a fresh server-minted attempt ID. The paired approver requires
+  and echoes that ID; completed attempts cannot receive stale notices after reuse.
+- Validate approver request IDs before use and name evidence files by the trusted
+  attempt ID, refusing path-like IDs before browser or evidence work.
+- Include the configured approver's validated person-check notice relay and
+  bounded wait-and-resume handling for a human browser check.
+- Reject shell wrappers as laptop CSL launchers before issuing credentials;
+  delegated laptop offboarding can remove its local hooks, mailbox and mapping.
+- Keep laptop forks owner-opened: print the resume command, start no local tmux
+  or Claude process, and wait for the delivery ACK. Offboarding and discard report
+  running forks for the owner to close, without signaling processes or tmux;
+  repeated discard preserves a still-running fork's transcript and profile.
+- Attribute long scheduled NATS control-lock waits and holds in diagnostic logs,
+  and collect scheduled delivery snapshots outside that mutex.
+- Add an optional approver person-wait flag for the relay-view tunnel, removed
+  after approval, timeout or failure.
+- Gate release publication on an exact reviewed tree, successful exact workflow
+  runs and canonical repository/tag readback, stopping on any failed gate.
+
+## 0.5.21 — superseded; do not use
+
+This release inherited a pending-login notice routing defect; use v0.5.22 instead.
+
 
 - Add owner-attested Host environment binding for existing local collector profiles,
   serialized through the running watcher or installation lock. Preserve the same
