@@ -2322,6 +2322,83 @@ func TestOperatorMode(t *testing.T) {
 			t.Fatalf("missing rollback or failed enrollment audit: rollback=%t audit=%t", abandoned, partialAudit)
 		}
 
+		t.Run("LaptopIssue", func(t *testing.T) {
+			service.mu.Lock()
+			service.config.UnprovisionedMachines = []string{"laptop"}
+			service.mu.Unlock()
+			const laptopAgent = "laptop-issued-worker"
+			thread := randomID()
+			issue := map[string]any{"action": "issue", "name": laptopAgent, "cli": "claude", "machine": "fixture",
+				"role": "worker", "thread": thread, "coordinator": "comms-orchestrator", "delivery": "grouped:5"}
+			refused := check(issue, "forbidden")
+			if !bytes.Contains(refused, []byte("csl agents onboard "+laptopAgent)) {
+				t.Fatalf("provisioned refusal does not name onboard: %s", refused)
+			}
+			if _, _, err := readState[Agent](ctx, service.state, "agent."+laptopAgent); !errors.Is(err, jetstream.ErrKeyNotFound) {
+				t.Fatal("refused issue registered the agent")
+			}
+			issue["machine"] = "laptop"
+			var issued issueResult
+			if err := json.Unmarshal(check(issue, ""), &issued); err != nil || issued.JWT == "" || issued.Seed == "" || issued.TestID == "" {
+				t.Fatalf("issue did not return a credential and test: %v", err)
+			}
+			record, _, err := readState[Agent](ctx, service.state, "agent."+laptopAgent)
+			if err != nil || record.Machine != "laptop" || record.Delivery != "grouped:5" || record.RegisteredAt.IsZero() ||
+				!slices.Contains(record.Coordinators, "comms-orchestrator") {
+				t.Fatalf("issued registration is wrong: %+v %v", record, err)
+			}
+			if allowed, _, _, err := service.pairAllowed(ctx, laptopAgent, "comms-orchestrator"); err != nil || !allowed {
+				t.Fatal("issue did not allow the coordinator pair")
+			}
+			check(issue, "forbidden")
+			check(map[string]any{"action": "issue", "name": "delegated-worker-a", "cli": "codex", "machine": "laptop",
+				"role": "worker", "thread": randomID()}, "forbidden")
+			var pending sendResult
+			if json.Unmarshal(check(map[string]any{"action": "issue-check", "name": laptopAgent, "id": issued.TestID}, ""), &pending) != nil ||
+				pending.State != "pending" {
+				t.Fatalf("test reported before ACK: %+v", pending)
+			}
+			conn := fixtureConnect(t, url, laptopAgent, issued.credentials)
+			key, err := nkeys.FromSeed([]byte(issued.Seed))
+			if err != nil {
+				t.Fatal(err)
+			}
+			signature, err := key.Sign([]byte("csl-onboard:" + issued.TestID))
+			key.Wipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			call(conn, "ctl.receipt."+laptopAgent, map[string]string{"id": issued.TestID, "state": "acked",
+				"proof": base64.StdEncoding.EncodeToString(signature)}, "")
+			var acked sendResult
+			if json.Unmarshal(check(map[string]any{"action": "issue-check", "name": laptopAgent, "id": issued.TestID}, ""), &acked) != nil ||
+				acked.State != "acked" {
+				t.Fatalf("ACK not reported: %+v", acked)
+			}
+			check(map[string]any{"action": "issue-check", "name": "delegated-worker-a", "id": issued.TestID}, "not_found")
+			logged, err := os.ReadFile(auditPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Contains(logged, []byte(`"actor":"comms-orchestrator for owner","action":"issue","agent":"`+laptopAgent+`","step":"","success":true,"machine":"laptop"`)) {
+				t.Fatal("issue audit lacks actor, agent and machine")
+			}
+			offboard := make(chan []byte, 1)
+			go func() {
+				offboard <- fixtureRequest(t, ctx, delegate, subject, map[string]any{"action": "offboard", "name": laptopAgent})
+			}()
+			var result enrollmentResult
+			if !awaitEnrollment(ctx, func() (bool, error) {
+				select {
+				case raw := <-offboard:
+					return true, json.Unmarshal(raw, &result)
+				default:
+					return false, service.ApplyRevocations(ctx)
+				}
+			}) || result.State != "offboarded" {
+				t.Fatalf("laptop offboard failed: %+v", result)
+			}
+		})
 		assertBrokerDenies(ordinary, subject)
 		assertBrokerDenies(delegate, "csl.vi.ctl.admin.owner")
 		t.Run("DrainLease", func(t *testing.T) {

@@ -234,8 +234,11 @@ func (s *Service) enrollmentAs(ctx context.Context, body []byte, actor string) (
 		if err != nil {
 			return failed("revoke"), nil
 		}
-		if ok, step := s.provisionRetry(ctx, agent.Machine, provisionRequest{Action: "offboard", Name: request.Name, CLI: agent.CLI}); !ok {
-			return enrollmentResult{State: "failed", Step: "remove_mapping", Detail: step}, nil
+		// A machine without provisioning removes its own mapping (CLI side).
+		if !s.unprovisioned(agent.Machine) {
+			if ok, step := s.provisionRetry(ctx, agent.Machine, provisionRequest{Action: "offboard", Name: request.Name, CLI: agent.CLI}); !ok {
+				return enrollmentResult{State: "failed", Step: "remove_mapping", Detail: step}, nil
+			}
 		}
 		if !awaitEnrollment(ctx, func() (bool, error) {
 			record, _, err := readState[revocation](ctx, s.state, "revoked."+request.Name)
