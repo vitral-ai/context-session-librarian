@@ -39,6 +39,8 @@ type Agent struct {
 	RebindID      string    `json:"rebind_id,omitempty"`
 	HistoryPins   []string  `json:"history_pins,omitempty"`
 	RegisteredAt  time.Time `json:"registered_at,omitzero"`
+	Kind          string    `json:"kind,omitempty"`
+	ForkedFrom    string    `json:"forked_from,omitempty"`
 }
 
 func defaultDelivery(role string) string {

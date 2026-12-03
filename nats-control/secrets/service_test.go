@@ -157,7 +157,7 @@ func newHarness(t *testing.T) *harness {
 	h := &harness{t: t, ctx: ctx, conn: conn, state: state, store: store, vault: vault, logs: logs,
 		now: time.Unix(59, 0).UTC()}
 	service, err := New(state, store, vault, Options{
-		Tenant: "vi", OwnerDelegate: "lead", Logger: slog.New(slog.NewJSONHandler(logs, nil)),
+		Tenant: "vi", OwnerDelegate: "lead", PersonIdentity: "laptop-person", Logger: slog.New(slog.NewJSONHandler(logs, nil)),
 		Clock: func() time.Time { return h.now },
 	})
 	if err != nil {
@@ -610,4 +610,51 @@ func TestServiceRefusesWritesAndValuesWithoutAudit(t *testing.T) {
 	}
 	pub, _, _ := newKey(t)
 	h.expect("runner", map[string]any{"op": "get", "secret": "dev-google-a-password", "pub": pub}, ReasonUnavailable)
+}
+
+func TestServiceIdentityKinds(t *testing.T) {
+	h := newHarness(t)
+	h.putState("agent.hosted-slot", map[string]any{"role": "worker", "cli": "none", "machine": "fixture", "kind": "runtime"})
+	h.putState("agent.build-host", map[string]any{"role": "worker", "cli": "none", "machine": "fixture", "kind": "machine"})
+	h.putState("agent.laptop-person", map[string]any{"role": "worker", "cli": "none", "machine": "laptop", "kind": "machine"})
+	h.putState("agent.runner-fork", map[string]any{"role": "worker", "cli": "codex", "machine": "fixture", "forked_from": "runner"})
+	h.setup()
+	pub, public, private := newKey(t)
+
+	// Runtime and machine identities use roles like anyone else...
+	h.expect("owner", map[string]any{"op": "admin.assign.add", "identity": "hosted-slot", "role": "runner-dev"}, "")
+	reply := h.expect("hosted-slot", map[string]any{"op": "get", "secret": "dev-google-a-password", "pub": pub}, "")
+	if open(t, reply, public, private).Value != canaryPassword {
+		t.Fatal("runtime get value mismatch")
+	}
+	// ...but never manage anything, even with an admin-mode grant.
+	h.expect("owner", map[string]any{"op": "admin.assign.add", "identity": "build-host", "role": "core-admin"}, "")
+	for _, op := range []map[string]any{
+		{"op": "admin.assign.list", "identity": "build-host"},
+		{"op": "admin.put.key", "secret": "dev-x"},
+		{"op": "admin.role.list"},
+	} {
+		h.expect("build-host", op, ReasonWrongMode)
+		h.expect("hosted-slot", op, ReasonWrongMode)
+	}
+
+	// Forks get no secret roles: refused at assignment, and void if stored anyway.
+	h.expect("owner", map[string]any{"op": "admin.assign.add", "identity": "runner-fork", "role": "runner-dev"}, ReasonBadRequest)
+	body, _ := json.Marshal(Assignments{Roles: []Assignment{{Role: "runner-dev", CreatedAt: h.now}}})
+	if _, err := h.store.Put(h.ctx, "assign.runner-fork", body); err != nil {
+		t.Fatal(err)
+	}
+	h.expect("runner-fork", map[string]any{"op": "get", "secret": "dev-google-a-password", "pub": pub}, ReasonNotAssigned)
+	if listed := h.expect("runner-fork", map[string]any{"op": "list"}, ""); len(listed["secrets"].([]any)) != 0 {
+		t.Fatalf("fork lists secrets: %v", listed)
+	}
+
+	// The person identity is refused everything today and holds no roles.
+	h.expect("owner", map[string]any{"op": "admin.assign.add", "identity": "laptop-person", "role": "runner-dev"}, ReasonBadRequest)
+	h.expect("laptop-person", map[string]any{"op": "list"}, ReasonWrongMode)
+	h.expect("laptop-person", map[string]any{"op": "code", "secret": "dev-google-a-totp", "pub": pub}, ReasonWrongMode)
+
+	// Assignments go only to enrolled identities.
+	h.expect("owner", map[string]any{"op": "admin.assign.add", "identity": "not-enrolled", "role": "runner-dev"}, ReasonBadRequest)
+	h.assertAuditClean()
 }

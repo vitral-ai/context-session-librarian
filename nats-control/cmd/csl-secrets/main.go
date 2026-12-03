@@ -31,6 +31,7 @@ type config struct {
 	ManagedIdentityClient string `json:"managed_identity_client_id"`
 	DevCredentialFallback bool   `json:"dev_credential_fallback"`
 	OwnerDelegate         string `json:"owner_delegate"`
+	PersonIdentity        string `json:"person_identity"`
 	ReindexInterval       string `json:"reindex_interval"`
 	AuditTTL              string `json:"audit_ttl"`
 	MaxInFlight           int    `json:"max_in_flight"`
@@ -127,7 +128,7 @@ func run(path string, logger *slog.Logger) error {
 		return err
 	}
 	service, err := secrets.New(state, store, vault, secrets.Options{
-		Tenant: cfg.Tenant, OwnerDelegate: cfg.OwnerDelegate, Logger: logger,
+		Tenant: cfg.Tenant, OwnerDelegate: cfg.OwnerDelegate, PersonIdentity: cfg.PersonIdentity, Logger: logger,
 		ReindexInterval: reindex, AuditTTL: auditTTL, MaxInFlight: cfg.MaxInFlight,
 	})
 	if err != nil {
