@@ -131,9 +131,10 @@ func TestOperatorMode(t *testing.T) {
 		issuer := newFakeIssuer(t)
 		authAccount, _ := nkeys.CreateAccount()
 		defer authAccount.Wipe()
-		callout := CalloutConfig{Issuer: authAccount, Verifier: issuer.verifier(now)}
+		callout := CalloutConfig{Issuer: authAccount, Verifier: issuer.verifier(now), replays: &replayGuard{}}
 		binding := map[string]any{"repository": "vitral-ai/uxv", "environment": "dev",
-			"job_workflow_ref": "vitral-ai/uxv/.github/workflows/slot.yml@refs/heads/main", "audience": "csl-vi"}
+			"job_workflow_ref": "vitral-ai/uxv/.github/workflows/slot.yml@refs/heads/main", "audience": "csl-vi",
+			"repository_id": "1001", "repository_owner_id": "2002"}
 		exchange := func(token string) (*jwt.AuthorizationResponseClaims, string) {
 			t.Helper()
 			client, _ := nkeys.CreateUser()
@@ -194,6 +195,10 @@ func TestOperatorMode(t *testing.T) {
 			!slices.Equal(user.Sub.Allow, jwt.StringList{"_INBOX.csl.vi.uxv-slot-1.>"}) {
 			t.Fatalf("runtime credential: %+v", user)
 		}
+		refused("replayed token", "uxv-slot-1:"+good)
+		renamed := githubTokenClaims(now)
+		renamed["repository_id"] = "9999"
+		refused("re-created repository", "uxv-slot-1:"+issuer.sign(t, issuer.kid, renamed))
 		other := githubTokenClaims(now)
 		other["environment"] = "prod"
 		refused("other environment", "uxv-slot-1:"+issuer.sign(t, issuer.kid, other))
@@ -203,8 +208,25 @@ func TestOperatorMode(t *testing.T) {
 		refused("conversation agent", "worker-a:"+good)
 		refused("no runtime name", good)
 		refused("unknown runtime", "uxv-slot-9:"+good)
+		if err := writeState(ctx, service.state, "revoked.uxv-slot-1", revocation{Blocked: true}, 0); err != nil {
+			t.Fatal(err)
+		}
+		refused("revoked runtime", "uxv-slot-1:"+issuer.sign(t, issuer.kid, githubTokenClaims(now)))
+		if err := service.state.Delete(ctx, "revoked.uxv-slot-1"); err != nil {
+			t.Fatal(err)
+		}
+		client, _ := nkeys.CreateUser()
+		clientKey, _ = client.PublicKey()
+		forged := jwt.NewAuthorizationRequestClaims("server-key")
+		forged.UserNkey, forged.Server = clientKey, jwt.ServerID{ID: "server-id"}
+		forged.ConnectOptions.Token = "uxv-slot-1:" + issuer.sign(t, issuer.kid, githubTokenClaims(now))
+		notServer, _ := nkeys.CreateAccount()
+		encoded, _ := forged.Encode(notServer)
+		if _, err := service.authorize(ctx, callout, []byte(encoded)); err == nil {
+			t.Fatal("authorization request not signed by a server was answered")
+		}
 		admin(map[string]any{"action": "runtime-binding", "name": "uxv-slot-1"})
-		refused("deleted binding", "uxv-slot-1:"+good)
+		refused("deleted binding", "uxv-slot-1:"+issuer.sign(t, issuer.kid, githubTokenClaims(now)))
 	})
 	// Non-conversation identities: a runtime cannot renew (or use any control verb);
 	// a machine identity may only renew its own credential.

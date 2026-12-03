@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nats-io/jwt/v2"
@@ -25,6 +26,10 @@ type RuntimeBinding struct {
 	Environment    string `json:"environment"`
 	JobWorkflowRef string `json:"job_workflow_ref"`
 	Audience       string `json:"audience"`
+	// RepositoryID and RepositoryOwnerID pin the numeric GitHub ids, so a
+	// renamed or re-created repository with the same name does not match.
+	RepositoryID      string `json:"repository_id,omitempty"`
+	RepositoryOwnerID string `json:"repository_owner_id,omitempty"`
 }
 
 func (b RuntimeBinding) valid() bool {
@@ -35,7 +40,34 @@ func (b RuntimeBinding) valid() bool {
 
 func (b RuntimeBinding) matches(claims githubClaims) bool {
 	return claims.Repository == b.Repository && claims.Environment == b.Environment &&
-		claims.JobWorkflowRef == b.JobWorkflowRef
+		claims.JobWorkflowRef == b.JobWorkflowRef &&
+		(b.RepositoryID == "" || claims.RepositoryID == b.RepositoryID) &&
+		(b.RepositoryOwnerID == "" || claims.OwnerID == b.RepositoryOwnerID)
+}
+
+// replayGuard remembers exchanged token ids until they expire, so one OIDC
+// token yields at most one credential on this control instance.
+type replayGuard struct {
+	mu   sync.Mutex
+	seen map[string]time.Time
+}
+
+func (g *replayGuard) first(id string, expires, now time.Time) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.seen == nil {
+		g.seen = map[string]time.Time{}
+	}
+	for seen, until := range g.seen {
+		if now.After(until) {
+			delete(g.seen, seen)
+		}
+	}
+	if _, used := g.seen[id]; used {
+		return false
+	}
+	g.seen[id] = expires.Add(oidcSkew)
+	return true
 }
 
 // CalloutConfig enables the OIDC exchange over NATS auth callout.
@@ -47,6 +79,7 @@ type CalloutConfig struct {
 	// IssuerAccount is the AUTH account public key when Issuer is a signing key.
 	IssuerAccount string
 	Verifier      *OIDCVerifier
+	replays       *replayGuard
 }
 
 // runtimeBinding sets or deletes runtime.binding.<name> for a registered runtime identity.
@@ -89,6 +122,7 @@ func (s *Service) SubscribeCallout(config CalloutConfig) (*nats.Subscription, er
 	if config.Conn == nil || config.Issuer == nil || config.Verifier == nil {
 		return nil, errors.New("auth callout needs a connection, an issuer and a verifier")
 	}
+	config.replays = &replayGuard{}
 	return config.Conn.Subscribe(AuthCalloutSubject, func(msg *nats.Msg) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -109,15 +143,18 @@ func (s *Service) authorize(ctx context.Context, config CalloutConfig, body []by
 	if err != nil {
 		return nil, err
 	}
-	if !nkeys.IsValidPublicUserKey(request.UserNkey) || request.Server.ID == "" {
-		return nil, errors.New("authorization request without user or server")
+	if !nkeys.IsValidPublicServerKey(request.Issuer) || !nkeys.IsValidPublicUserKey(request.UserNkey) || request.Server.ID == "" {
+		return nil, errors.New("authorization request is not from a server or names no user")
+	}
+	if config.replays == nil {
+		config.replays = &replayGuard{}
 	}
 	response := jwt.NewAuthorizationResponseClaims(request.UserNkey)
 	response.Audience = request.Server.ID
 	if config.IssuerAccount != "" {
 		response.IssuerAccount = config.IssuerAccount
 	}
-	name, user, err := s.exchange(ctx, config.Verifier, request)
+	name, user, err := s.exchange(ctx, config, request)
 	if err != nil {
 		response.Error = "not authorized"
 	} else {
@@ -139,7 +176,7 @@ func errorText(err error) string {
 	return err.Error()
 }
 
-func (s *Service) exchange(ctx context.Context, verifier *OIDCVerifier, request *jwt.AuthorizationRequestClaims) (string, string, error) {
+func (s *Service) exchange(ctx context.Context, config CalloutConfig, request *jwt.AuthorizationRequestClaims) (string, string, error) {
 	name, token, found := strings.Cut(request.ConnectOptions.Token, ":")
 	if !found || !isRegisteredName(name) || token == "" {
 		return "", "", errors.New("connect token is not <runtime>:<oidc token>")
@@ -158,12 +195,15 @@ func (s *Service) exchange(ctx context.Context, verifier *OIDCVerifier, request 
 	if err != nil {
 		return name, "", errors.New("runtime identity has no workflow binding")
 	}
-	claims, err := verifier.Verify(ctx, token, binding.Audience)
+	claims, err := config.Verifier.Verify(ctx, token, binding.Audience)
 	if err != nil {
 		return name, "", err
 	}
 	if !binding.matches(claims) {
 		return name, "", errors.New("workflow does not match the binding")
+	}
+	if claims.ID == "" || !config.replays.first(claims.ID, time.Unix(claims.Expires, 0), s.clock()) {
+		return name, "", errors.New("token id missing or already exchanged")
 	}
 	user, err := runtimeUserJWT(s.config.Signer, s.config.Account, s.config.Tenant, name, agent, request.UserNkey, s.clock())
 	return name, user, err

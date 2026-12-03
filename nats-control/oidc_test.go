@@ -72,6 +72,7 @@ func githubTokenClaims(now time.Time) map[string]any {
 		"iss": GitHubOIDCIssuer, "aud": "csl-vi", "iat": now.Unix(), "nbf": now.Unix(), "exp": now.Add(5 * time.Minute).Unix(),
 		"repository": "vitral-ai/uxv", "environment": "dev",
 		"job_workflow_ref": "vitral-ai/uxv/.github/workflows/slot.yml@refs/heads/main", "sub": "repo:vitral-ai/uxv:environment:dev",
+		"jti": randomID(), "repository_id": "1001", "repository_owner_id": "2002",
 	}
 }
 

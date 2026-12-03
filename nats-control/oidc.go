@@ -35,6 +35,9 @@ type githubClaims struct {
 	Environment    string          `json:"environment"`
 	JobWorkflowRef string          `json:"job_workflow_ref"`
 	Subject        string          `json:"sub"`
+	ID             string          `json:"jti"`
+	RepositoryID   string          `json:"repository_id"`
+	OwnerID        string          `json:"repository_owner_id"`
 }
 
 func (c githubClaims) audiences() []string {
