@@ -1365,6 +1365,8 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
         progress = None
         try:
             client = await Client.connect_active(settings, agent)
+            if drain is not None:
+                drain.loop, drain.connection = asyncio.get_running_loop(), client.connection
             inbox = await client.pull()
             hierarchy = HierarchySubscription(client, Hierarchy(
                 Path.home() / 'agent-notes' / 'AGENTS-HIERARCHY.md', settings['tenant']))

@@ -152,9 +152,21 @@ class MachineTests(unittest.TestCase):
         second = receivers.running['worker']
         self.assertIsNot(second, first)
         second.drain.beat -= 1000
-        receivers.supervise_once(quiet)
-        self.assertEqual(len(threads), 3, 'a stuck receiver is restarted')
+        connection, loop = Mock(), Mock()
+        second.drain.connection, second.drain.loop = connection, loop
+        with patch('csl_nats_machine.asyncio.run_coroutine_threadsafe') as closing:
+            receivers.supervise_once(quiet)
+        closing.assert_called_once_with(connection.close.return_value, loop)
         self.assertTrue(second.stop.is_set())
+        self.assertEqual(len(threads), 2, 'no twin starts while the stuck thread is alive')
+        receivers.supervise_once(quiet)
+        self.assertEqual(len(threads), 2)
+        with self.assertRaisesRegex(BridgeError, 'still stopping'):
+            receivers.stop('worker')
+        threads[1].is_alive.return_value = False
+        receivers.supervise_once(quiet)
+        self.assertEqual(len(threads), 3, 'a stuck receiver is replaced once its thread exits')
+        self.assertEqual(receivers.retiring, {})
         with self.store.transaction() as db:
             db.execute("INSERT INTO nats_provisioning VALUES ('worker','onboard','{}')")
         threads[2].is_alive.return_value = False

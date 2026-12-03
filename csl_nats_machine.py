@@ -81,6 +81,8 @@ class ReceiverDrain:
     request: Event | None = None
     carry_claude: bool = False
     beat: float = 0.0
+    loop: object = None
+    connection: object = None
 
 
 @dataclass
@@ -97,6 +99,7 @@ class Receivers:
         self.connector = connector
         self.path = path
         self.running = {}
+        self.retiring = {}
         self.lock = RLock()
         with connector.store.transaction() as db:
             db.execute('''CREATE TABLE IF NOT EXISTS nats_move_pauses (
@@ -135,8 +138,21 @@ class Receivers:
         self.running[name] = run
         return run
 
+    def retired(self, name):
+        """Forget a retired receiver once its thread has exited; report whether it has."""
+        run = self.retiring.get(name)
+        if run is None:
+            return True
+        if run.thread.is_alive():
+            return False
+        del self.retiring[name]
+        self.connector.nats_turn_routes.pop((name, run.session), None)
+        return True
+
     def stop(self, name):
         with self.lock:
+            if not self.retired(name):
+                raise BridgeError('Receiver is still stopping; retry the same operation')
             if run := self.running.get(name):
                 run.stop.set()
                 run.thread.join(timeout=2.5)
@@ -146,10 +162,19 @@ class Receivers:
                 del self.running[name]
 
     def abandon(self, name):
-        """Retire a receiver thread that no longer makes progress; it exits at its next check."""
+        """Retire a receiver that no longer makes progress.
+
+        Its connection is closed so a blocked await fails, and no replacement
+        starts until its thread has exited: two loops on one inbox could
+        deliver or wake twice."""
         run = self.running.pop(name)
         run.stop.set()
-        self.connector.nats_turn_routes.pop((name, run.session), None)
+        self.retiring[name] = run
+        if run.drain.loop is not None and run.drain.connection is not None:
+            try:
+                asyncio.run_coroutine_threadsafe(run.drain.connection.close(), run.drain.loop)
+            except RuntimeError:
+                pass
 
     def supervise_once(self, quiet):
         """Keep running receivers equal to the configured ones, without a connector restart.
@@ -168,6 +193,9 @@ class Receivers:
             quiet.clear()
             quiet.update(set(settings['agents']) - set(wanted))
             now = time.monotonic()
+            for name in list(self.retiring):
+                if not self.retired(name):
+                    LOG.warning('NATS receiver %s has not exited after retirement; csl agents doctor %s', name, name)
             for name in list(self.running):
                 if name in pending or self.paused(name):
                     continue
@@ -189,7 +217,7 @@ class Receivers:
                     LOG.info('NATS receiver %s moved to another session; restarting', name)
                     self.stop(name)
             for name, endpoint in wanted.items():
-                if name not in self.running and name not in pending:
+                if name not in self.running and name not in pending and name not in self.retiring:
                     if not self.paused(name):
                         LOG.info('NATS receiver %s started by the watchdog', name)
                     self.start(settings, name, endpoint)
