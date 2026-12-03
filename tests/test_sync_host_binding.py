@@ -120,6 +120,38 @@ class BindingTests(unittest.TestCase):
         self.assertEqual(registration_environment(self.state, registry), 'user supplied')
         registry.http.request.assert_not_called()
 
+    def test_bound_registration_refreshes_identity_lookup_then_publishes(self):
+        from csl_sync_http import Registry
+        self.apply()
+        tokens, http = Mock(), Mock()
+        tokens.access_token.side_effect = lambda force_refresh=False: 'NEW' if force_refresh else 'ACCESS'
+        http.request.side_effect = [SyncError('unauthenticated', status=401),
+            dict(kind='collector', **self.identity),
+            dict(id=self.device, kind='local', environment=BINDING['environment_id'])]
+        Collector(self.state, Registry(self.settings['endpoint'], tokens, http=http), None).register()
+        self.assertEqual(tokens.access_token.call_args_list.count(unittest.mock.call(force_refresh=True)), 1)
+        tokens.revoke_locally.assert_not_called()
+        self.assertEqual([c.args[0] for c in http.request.call_args_list], [
+            'https://identity.invalid/session-registry/authorize',
+            'https://identity.invalid/session-registry/authorize',
+            self.settings['endpoint'] + '/devices/' + self.device])
+        published = json.loads(http.request.call_args.kwargs['data'])
+        self.assertEqual(published['environment'], BINDING['environment_id'])
+        self.assertFalse(http.request.call_args_list[0].kwargs['retry'])
+
+    def test_bound_registration_revokes_local_credentials_before_propagating(self):
+        from csl_sync_auth import Tokens
+        from csl_sync_http import Registry
+        self.apply()
+        before = self.state.get('host_binding')
+        tokens, http = Tokens(self.state.root, self.settings), Mock()
+        http.request.side_effect = SyncError('session_revoked', status=401)
+        with self.assertRaisesRegex(SyncError, 'session_revoked'):
+            Collector(self.state, Registry(self.settings['endpoint'], tokens, http=http), None).register()
+        self.assertEqual(http.request.call_count, 1)
+        self.assertEqual(json.loads((self.state.root / 'credentials.json').read_text()), {'refresh_state': 'revoked'})
+        self.assertEqual(self.state.get('host_binding'), before)
+
     def test_closed_input_and_response_reject_type_and_identity_drift(self):
         from csl_sync_host_binding import validate_response
         for changes in ({'schema_version': True}, {'extra': 1}, {'account_id': 'A'*24},

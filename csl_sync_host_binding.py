@@ -59,13 +59,13 @@ def registration_environment(state, registry):
     if (not isinstance(record, dict) or set(record) != {'account_id', 'device_id', 'binding'}
             or not valid_binding(record['binding'])):
         raise SyncError('host_binding_conflict')
-    from csl_sync_http import checked_url
+    from csl_sync_http import Registry, checked_url
     # Fresh consent marks registration pending. Identity attestation itself does
     # not depend on that local flag, so the same identity can republish its link.
     token_url = urllib.parse.urlsplit(checked_url(settings['token_endpoint']))
-    endpoint = urllib.parse.urlunsplit((token_url.scheme, token_url.netloc, '/session-registry/authorize', '', ''))
-    identity = registry.http.request(endpoint, 'POST', data=b'{"action":"write"}',
-        headers={'Authorization': 'Bearer ' + registry.tokens.access_token(), 'Content-Type': 'application/json'}, retry=False)
+    origin = urllib.parse.urlunsplit((token_url.scheme, token_url.netloc, '', '', ''))
+    identity = Registry(origin, registry.tokens, http=registry.http).call(
+        'POST', '/session-registry/authorize', body={'action': 'write'})
     if (identity.get('kind') != 'collector' or identity.get('device_id') != state.get('device_id')):
         raise SyncError('host_binding_owner_mismatch')
     if record['device_id'] != identity['device_id'] or record['account_id'] != identity.get('account_id'):
