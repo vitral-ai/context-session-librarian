@@ -77,7 +77,7 @@ func TestServiceUserProfilesAreFixed(t *testing.T) {
 		t.Fatal(err)
 	}
 	claims, _ = jwt.DecodeUserClaims(token)
-	if claims.Name != "codex-approver" || !slices.Equal(claims.Pub.Allow, []string{"csl.vi.ctl.secrets.codex-approver"}) ||
+	if claims.Name != "codex-approver" || !slices.Equal(claims.Pub.Allow, []string{"csl.vi.ctl.secrets.codex-approver", "csl.vi.approve.codex.notice"}) ||
 		!slices.Equal(claims.Sub.Allow, []string{"csl.vi.approve.codex", "_INBOX.csl.vi.codex-approver.>"}) ||
 		claims.Resp == nil || claims.Resp.MaxMsgs != 1 || claims.Expires != 0 {
 		t.Fatalf("codex-approver permissions wrong: pub=%v sub=%v", claims.Pub.Allow, claims.Sub.Allow)

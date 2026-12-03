@@ -21,6 +21,9 @@ const (
 	ProfileCodexApprover = "codex-approver"
 	// CodexApprovalSubject is the queue csl-secrets forwards login.codex to.
 	CodexApprovalSubject = "approve.codex"
+	// CodexApprovalNoticeSubject carries the approver's person-needed notice
+	// (one per check it waits on); it holds no secret value.
+	CodexApprovalNoticeSubject = "approve.codex.notice"
 )
 
 // ServiceUserClaims builds the user claims for one fixed profile. delegate
@@ -77,10 +80,11 @@ func ServiceUserClaims(profile, tenant, delegate, publicKey string, domains []st
 		}
 		claims.Name = delegate
 		// Answers each forwarded approval once (the reply goes back to
-		// csl-secrets, which tells the target); reads its own secrets.
+		// csl-secrets, which tells the target); reads its own secrets and
+		// posts one person-needed notice per check it waits on.
 		claims.Sub.Allow = jwt.StringList{root + "." + CodexApprovalSubject, "_INBOX." + root + "." + delegate + ".>"}
 		claims.Resp = &jwt.ResponsePermission{MaxMsgs: 1}
-		claims.Pub.Allow = jwt.StringList{root + ".ctl.secrets." + delegate}
+		claims.Pub.Allow = jwt.StringList{root + ".ctl.secrets." + delegate, root + "." + CodexApprovalNoticeSubject}
 	default:
 		return nil, fmt.Errorf("unknown service user profile %q (allowed: %s, %s, %s, %s)", profile, ProfileSecrets,
 			ProfileOwnerDelegate, ProfileAuthCallout, ProfileCodexApprover)
