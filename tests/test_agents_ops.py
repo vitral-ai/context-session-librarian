@@ -175,6 +175,18 @@ class FleetTests(unittest.TestCase):
         self.assertEqual((status, out.strip()),
                          (0, "cd -- '/work dir' && claude --resume 11111111-2222-3333-4444-555555555555"))
 
+    def test_open_works_when_route_has_no_status(self):
+        client = FleetClient(inspect={'w1': {'session': '11111111-2222-3333-4444-555555555555'}})
+        original = client.request
+
+        async def no_status(operation, body, **kw):
+            if body.get('action') == 'status':
+                raise Rejected('forbidden', 'no status on the delegated route')
+            return await original(operation, body, **kw)
+        client.request = no_status
+        status, out = run(['open', 'w1', '--delegate-creds', '/x', '--nats-config', '/y'], client)
+        self.assertEqual((status, out.strip()), (0, 'claude --resume 11111111-2222-3333-4444-555555555555'))
+
     def test_open_rejects_invalid_session_and_cwd(self):
         client = FleetClient(inspect={'w2': {'session': '$(touch x)', 'cwd': '/a\x1b]0;x'}})
         status, _ = run(['open', 'w2', '--delegate-creds', '/x', '--nats-config', '/y'], client)
