@@ -36,8 +36,7 @@ type MachineTelemetry struct {
 }
 
 func (s *Service) SampleMachineTelemetry(ctx context.Context, now time.Time) (MachineTelemetry, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.lockScheduled("telemetry_sample")()
 
 	var state outageState
 	var revision uint64

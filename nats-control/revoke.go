@@ -149,8 +149,7 @@ func (s *Service) applyRevocation(ctx context.Context, key string) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.lockScheduled("revocation_commit")()
 	now := s.clock().UTC()
 	name := strings.TrimPrefix(key, "revoked.")
 	switch {
@@ -185,8 +184,7 @@ func (s *Service) applyRevocation(ctx context.Context, key string) error {
 }
 
 func (s *Service) prepareRevocation(ctx context.Context, key string) (revocation, uint64, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.lockScheduled("revocation_prepare")()
 	record, revision, err := readState[revocation](ctx, s.state, key)
 	if errors.Is(err, jetstream.ErrKeyNotFound) {
 		return revocation{}, 0, nil

@@ -680,8 +680,7 @@ func (s *Service) Tick(ctx context.Context) error {
 }
 
 func (s *Service) deliveryTick(ctx context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer s.lockScheduled("delivery_tick")()
 
 	entries, err := s.messages(ctx)
 	if err != nil {
