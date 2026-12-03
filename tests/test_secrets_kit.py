@@ -354,16 +354,19 @@ class SealingTests(unittest.TestCase):
         opened = json.loads(SealedBox(service).decrypt(base64.b64decode(sealed)))
         self.assertEqual(opened['value'], CANARY)
 
-    @unittest.skipUnless(VECTOR.exists(), 'cross-language vector not yet added')
     def test_cross_language_vector(self):
-        from nacl.public import PrivateKey, SealedBox
+        """Replies sealed by the Go service and by PyNaCl both open through the kit's own path."""
+        from nacl.public import PrivateKey
 
         vector = json.loads(VECTOR.read_text())
-        for case in vector['cases']:
-            key = PrivateKey(base64.b64decode(case['recipient_private_key']))
-            plain = SealedBox(key).decrypt(base64.b64decode(case['sealed']))
-            self.assertEqual(json.loads(plain), case['plaintext'], case.get('producer'))
-
+        expected = vector['expected_plaintext']
+        for producer in ('go_sealed_reply', 'python_sealed_reply'):
+            key = kit.Ephemeral()
+            key._key = PrivateKey(base64.b64decode(vector['recipient_private']))
+            key.pub = vector['recipient_public']
+            kind, value, expires = key.open(vector[producer], expected['secret'])
+            self.assertEqual((kind, value.decode(), expires),
+                             (expected['kind'], expected['value'], expected['expires_at']), producer)
 
 if __name__ == '__main__':
     unittest.main()
