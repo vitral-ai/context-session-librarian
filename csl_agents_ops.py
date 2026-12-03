@@ -213,7 +213,8 @@ def doctor_command(args):
     for item in findings:
         state = item.get('state')
         left += state not in ('ok', 'fixed')
-        print(f"{DOCTOR_MARK.get(state, state):<7} {item.get('check')}  {item.get('detail') or ''}".rstrip())
+        line = f"{DOCTOR_MARK.get(state, state):<7} {item.get('check')}  {item.get('detail') or ''}"
+        print(printable(line).rstrip())
     print(f'doctor {name}: ' + (f'{left} left for a person' if left else 'receiving'))
     if left:
         raise SystemExit(3)
@@ -232,11 +233,25 @@ async def inspect_one(send, name):
     return result if isinstance(result, dict) else {'error': 'invalid'}
 
 
-def fallback_open(cli, session, cwd):
+def safe_cwd(value):
+    """An absolute, printable path, or None."""
+    if (not isinstance(value, str) or not value.startswith('/') or len(value) > 4096
+            or any(ord(char) < 32 or ord(char) == 127 for char in value)):
+        return None
+    return value
+
+
+def build_open(cli, session, cwd):
+    """Build the open command locally from validated fields; never print a remote command string."""
     import shlex
 
-    if not session:
+    from csl_bridge_store import identifier
+
+    try:
+        session = identifier(session)
+    except (BridgeError, TypeError, ValueError):
         return None
+    cwd = safe_cwd(cwd)
     if cli == 'codex':
         argv = ['codex', 'resume'] + (['--cd', cwd] if cwd else []) + [session]
     elif cli == 'claude':
@@ -254,24 +269,24 @@ def open_command(args):
     need_authority(kind, 'open')
 
     async def operation(client, send):
-        facts = await inspect_one(send, name)
-        if facts.get('open', {}).get('command') or facts.get('session'):
-            return facts, None
-        return facts, await send({'action': 'status'})
+        return await inspect_one(send, name), await send({'action': 'status'})
 
     facts, status = runner(operation)
-    command = (facts.get('open') or {}).get('command')
-    if not command:
-        row = next((agent for agent in (status or {}).get('agents', []) if agent.get('name') == name), {})
-        command = fallback_open(facts.get('cli') or row.get('cli'), facts.get('session') or row.get('session'),
-                                facts.get('cwd'))
+    row = next((agent for agent in (status or {}).get('agents', []) if agent.get('name') == name), {})
+    # The registry's cli is authoritative; the machine supplies only session and cwd, both validated.
+    command = build_open(row.get('cli'), facts.get('session') or row.get('session'), facts.get('cwd'))
     if not command:
         raise BridgeError(f'No registered thread or session for {name}')
     print(command)
 
 
+def printable(value):
+    """Drop control characters from remote text before it reaches the terminal."""
+    return ''.join(char if char.isprintable() else '?' for char in str(value))
+
+
 def cell(value, width):
-    text = '-' if value in (None, '', []) else str(value)
+    text = '-' if value in (None, '', []) else printable(value)
     return text if len(text) <= width else text[:width - 1] + '~'
 
 
