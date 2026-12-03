@@ -146,6 +146,10 @@ class ApproverTests(unittest.TestCase):
             self.assertEqual([e for e in log if e[0] in ('fill', 'click')], [])
             self.assertEqual(asked, [])
 
+    def test_foreign_done_page_is_not_success(self):
+        result, _, _, _ = run([DEVICE, ('https://evil.test/done', "You're all set. Return to your terminal.", set())])
+        self.assertEqual(result, {'state': 'failed', 'message': 'stopped at foreign_host'})
+
     def test_no_screenshot_of_password_or_code_pages(self):
         result, log, _, _ = run([PASSWORD, PASSWORD, PASSWORD, PASSWORD])
         self.assertIn('login_password_repeated', result['message'])

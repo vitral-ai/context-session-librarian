@@ -148,6 +148,10 @@ class Approver:
                 rule = classify(self.procedure, await page.url(), await page.text(), page.present_now)
                 kind = rule['kind'] if rule else 'unknown_page'
                 seen.append(kind)
+                if rule and rule.get('outcome') == 'approved' and not allowed(self.procedure, await page.url()):
+                    # A done page on a foreign host is not a success.
+                    await self.keep_evidence(page, request_id, 'foreign_host')
+                    return 'failed', 'foreign_host'
                 if rule is None or rule.get('outcome'):
                     if rule is None or rule['outcome'] != 'approved':
                         await self.keep_evidence(page, request_id, kind)
