@@ -521,6 +521,17 @@ class RuntimeIdentityTests(unittest.TestCase):
             os.environ.pop('CSL_AGENT', None)
             self.assertEqual(kit.resolve_route(args), (path, 'rt-one'))
 
+    def test_runtime_beside_session_agents_needs_from(self):
+        path = self.config({'rt-one': {'credentials': str(self.creds), 'cli': 'none'},
+                            'agent-a': {'credentials': str(self.creds), 'session': str(uuid.uuid4())}})
+        args = types.SimpleNamespace(nats_config=path, source=None)
+        with mock.patch.dict(os.environ, {}, clear=False), \
+                mock.patch('csl_agents.nats_source', lambda source, path: source or 'from-nats-source'):
+            os.environ.pop('CSL_AGENT', None)
+            self.assertEqual(kit.resolve_route(args), (path, 'from-nats-source'))
+        args.source = 'rt-one'
+        self.assertEqual(kit.resolve_route(args), (path, 'rt-one'))
+
     def test_registered_runtime_entry_with_cli_none(self):
         path = self.config({'rt-one': {'credentials': str(self.creds), 'cli': 'none'},
                             'cx-one': {'credentials': str(self.creds), 'cli': 'codex'},

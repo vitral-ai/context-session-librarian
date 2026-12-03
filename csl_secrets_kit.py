@@ -153,16 +153,16 @@ def resolve_route(args):
     if path is None:
         raise KitError('No NATS enrollment for this agent; use --from or --nats-config')
     if not source and not os.environ.get('CSL_AGENT'):
-        only = runtime_entries(path)
-        if len(only) == 1:
-            return path, next(iter(only))
+        # Implicit only when the runtime is the config's sole agent; otherwise --from decides.
+        agents, runtimes = raw_agents(path), runtime_entries(path)
+        if len(agents) == 1 and len(runtimes) == 1:
+            return path, next(iter(runtimes))
     from csl_agents import nats_source
 
     return path, nats_source(source, path)
 
 
-def runtime_entries(path):
-    """{name: credentials} for runtime/machine entries, exactly {cli: none, credentials} (as in PR 286)."""
+def raw_agents(path):
     import json as _json
 
     from csl_nats import private_file
@@ -171,9 +171,12 @@ def runtime_entries(path):
         agents = _json.loads(private_file(path).read_text(encoding='utf-8')).get('agents')
     except (OSError, ValueError, AttributeError):
         return {}
-    if not isinstance(agents, dict):
-        return {}
-    return {name: entry['credentials'] for name, entry in agents.items()
+    return agents if isinstance(agents, dict) else {}
+
+
+def runtime_entries(path):
+    """{name: credentials} for runtime/machine entries, exactly {cli: none, credentials} (as in PR 286)."""
+    return {name: entry['credentials'] for name, entry in raw_agents(path).items()
             if isinstance(entry, dict) and isinstance(entry.get('credentials'), str)
             and set(entry) == {'credentials', 'cli'} and entry['cli'] == 'none'}
 
