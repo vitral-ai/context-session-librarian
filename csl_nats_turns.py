@@ -1,4 +1,5 @@
 """Persist native turn transitions for the existing NATS receiver to report."""
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
 import time
@@ -14,6 +15,15 @@ NON_TOOL_ITEMS = frozenset({
     'userMessage', 'hookPrompt', 'agentMessage', 'reasoning', 'contextCompaction',
     'enteredReviewMode', 'exitedReviewMode',
 })
+
+
+@dataclass(frozen=True)
+class CausalStart:
+    tenant: str
+    runtime: object
+    turn_id: str
+    handoff_id: str
+    incoming_id: str
 
 
 def causal_original(envelope):

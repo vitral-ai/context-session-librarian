@@ -317,7 +317,7 @@ class BridgeTests(unittest.TestCase):
         envelope = {'id': uid(), 'kind': 'message', 'message_kind': 'dialog',
                     'from': 'coordinator', 'to': 'worker', 'body': 'Fixture turn'}
         turn_id = deliver_codex(connector, self.thread, envelope, delivery_fingerprint(envelope),
-                                config_path=self.root / 'nats.json')
+                                config_path=self.root / 'nats.json', tenant='vi')
         self.assertIsNotNone(turn_id)
         turn = self.runtime.history[-1]
         turn.update(status='completed', itemsView='full', startedAt=1796294808, durationMs=1032)
@@ -337,6 +337,50 @@ class BridgeTests(unittest.TestCase):
         self.assertIn(('thread/turns/list', {'threadId': self.thread, 'limit': 1, 'itemsView': 'full',
                                             'sortDirection': 'desc'}), self.runtime.calls)
         self.assertIsNone(connector.nats_turn_completion(self.runtime, 'worker', self.thread, turn))
+
+    def test_nats_completion_does_not_cross_a_receiver_tenant_change(self):
+        from csl_nats import deliver_codex, delivery_fingerprint
+        from csl_nats_turns import prepare
+
+        connector = self.connector
+        runtime = self.runtime
+        runtime.history_mode = 'paginated'
+        key = ('worker', self.thread)
+        with connector.store.transaction() as db:
+            prepare(db)
+
+        for when in ('before completion', 'during paginated read', 'before durable enqueue'):
+            with self.subTest(when=when):
+                runtime.turn = None
+                connector.nats_turn_routes[key] = 'vi'
+                envelope = {'id': uid(), 'kind': 'message', 'message_kind': 'task',
+                            'from': 'coordinator', 'to': 'worker', 'body': 'Old tenant request'}
+                turn_id = deliver_codex(connector, self.thread, envelope, delivery_fingerprint(envelope),
+                                        config_path=self.root / 'nats.json', tenant='vi')
+                runtime.history[-1].update(status='completed', itemsView='full', startedAt=1796294808)
+                runtime.history[-1]['items'].append(
+                    {'type': 'agentMessage', 'phase': 'final_answer', 'text': 'Old tenant refusal'})
+                call = runtime.call
+
+                def read(method, *args, **kwargs):
+                    if method == 'thread/turns/list' and when == 'during paginated read':
+                        connector.nats_turn_routes[key] = 'other'
+                    return call(method, *args, **kwargs)
+
+                if when == 'before completion':
+                    connector.nats_turn_routes[key] = 'other'
+                with patch.object(runtime, 'call', side_effect=read):
+                    evidence = connector.nats_turn_completion(runtime, *key, {'id': turn_id, 'status': 'completed'})
+                if when == 'before durable enqueue':
+                    self.assertIsNotNone(evidence)
+                    connector.nats_turn_routes[key] = 'other'
+                else:
+                    self.assertIsNone(evidence)
+                connector.record_nats_turn(*key, 'idle', turn_id, completion=evidence)
+                self.assertEqual(connector.store.rows('SELECT tenant,state,options FROM nats_turn_events'),
+                                 [{'tenant': 'other', 'state': 'idle', 'options': None}])
+                with connector.store.transaction() as db:
+                    db.execute('DELETE FROM nats_turn_events')
 
     def test_attach_reconciles_an_already_active_turn_without_duplicate_on_reload(self):
         from csl_nats_turns import prepare, record

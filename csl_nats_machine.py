@@ -132,7 +132,8 @@ class Receivers:
             from csl_nats_turns import prepare
             with self.connector.store.transaction() as db:
                 prepare(db)
-            self.connector.nats_turn_routes[name, session] = settings['tenant']
+            with self.connector.store.lock:
+                self.connector.nats_turn_routes[name, session] = settings['tenant']
         thread = self.connector.spawn(run_receiver, self.connector, settings, name, endpoint,
                                       self.path, stop, ready, drain)
         run = ReceiverRun(stop, thread, session, drain, ready)
@@ -147,8 +148,12 @@ class Receivers:
         if run.thread.is_alive():
             return False
         del self.retiring[name]
-        self.connector.nats_turn_routes.pop((name, run.session), None)
+        self.remove_turn_route(name, run.session)
         return True
+
+    def remove_turn_route(self, name, session):
+        with self.connector.store.lock:
+            self.connector.nats_turn_routes.pop((name, session), None)
 
     def stop(self, name):
         with self.lock:
@@ -159,7 +164,7 @@ class Receivers:
                 run.thread.join(timeout=2.5)
                 if run.thread.is_alive():
                     raise BridgeError('Receiver is still stopping; retry the same operation')
-                self.connector.nats_turn_routes.pop((name, run.session), None)
+                self.remove_turn_route(name, run.session)
                 del self.running[name]
 
     def abandon(self, name):
@@ -210,7 +215,7 @@ class Receivers:
                 elif not run.thread.is_alive():
                     LOG.warning('NATS receiver %s exited; restarting', name)
                     del self.running[name]
-                    self.connector.nats_turn_routes.pop((name, run.session), None)
+                    self.remove_turn_route(name, run.session)
                 elif now - run.drain.beat > STUCK_AFTER:
                     LOG.warning('NATS receiver %s stuck for %ds; restarting', name, int(now - run.drain.beat))
                     self.abandon(name)

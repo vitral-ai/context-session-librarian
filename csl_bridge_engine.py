@@ -296,13 +296,18 @@ class Connector:
         return added
 
     def record_nats_turn(self, agent, thread, state, native_id=None, *, snapshot=False, completion=None):
-        tenant = self.nats_turn_routes.get((agent, thread))
-        if tenant is None:
+        key = (agent, thread)
+        if key not in self.nats_turn_routes:
             return
         from csl_nats_turns import observe
         try:
             with self.store.transaction() as db:
-                observe(db, (tenant, agent, thread), state, native_id, snapshot=snapshot, completion=completion)
+                tenant = self.nats_turn_routes.get(key)
+                if tenant is None:
+                    return
+                route = (tenant, agent, thread)
+                evidence = completion[1] if completion is not None and completion[0] == route else None
+                observe(db, route, state, native_id, snapshot=snapshot, completion=evidence)
         except (sqlite3.Error, OSError):
             logging.getLogger(__name__).warning('NATS turn event unavailable for %s', agent)
             return False
@@ -311,10 +316,10 @@ class Connector:
     def nats_turn_completion(self, runtime, agent, thread, turn):
         key = (agent, thread)
         candidate = self.nats_causal_turns.get(key)
-        if candidate is None or candidate[0] is not runtime or candidate[1] != turn['id']:
+        if candidate is None or candidate.runtime is not runtime or candidate.turn_id != turn['id']:
             return None
         del self.nats_causal_turns[key]
-        if turn.get('status') != 'completed':
+        if turn.get('status') != 'completed' or self.nats_turn_routes.get(key) != candidate.tenant:
             return None
         if turn.get('itemsView') != 'full':
             try:
@@ -330,13 +335,17 @@ class Connector:
                 turn = {**turn, **turns[0]}
             except (RuntimeRejected, RuntimeUnavailable, OSError, KeyError, TypeError):
                 return None
+        if self.nats_turn_routes.get(key) != candidate.tenant:
+            return None
         from csl_nats_turns import codex_completion
-        return codex_completion(turn, candidate[2], candidate[3])
+        if evidence := codex_completion(turn, candidate.handoff_id, candidate.incoming_id):
+            return (candidate.tenant, agent, thread), evidence
+        return None
 
     def invalidate_nats_cause(self, agent, thread, turn_id):
         key = (agent, thread)
         candidate = self.nats_causal_turns.get(key)
-        if candidate is not None and candidate[1] == turn_id:
+        if candidate is not None and candidate.turn_id == turn_id:
             self.nats_causal_turns.pop(key, None)
 
     def reconcile_nats_turns(self, runtime, observed):

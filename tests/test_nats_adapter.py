@@ -882,7 +882,7 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         runtime.call.side_effect = [{'turn': {'id': self.turn}}, {'turnId': self.turn}]
         connector.ready = Mock(return_value=runtime)
         connector.current = Mock(side_effect=[{'status': 'idle'}, {'status': 'active', 'turn_id': self.turn}])
-        deliver = partial(self.deliver_codex, connector, self.thread)
+        deliver = partial(self.deliver_codex, connector, self.thread, tenant='vi')
         woken = partial(codex_woken_ids, self.store, self.thread)
         first_id = self.id
         self.message.data = encode(dict(json.loads(self.message.data), message_kind='task')).encode()
@@ -890,7 +890,9 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.message.ack_sync.side_effect = None
         await receive_one(self.client, self.ledger, self.message, deliver, woken_ids=woken)
         self.assertEqual(self.calls, ['delivered', 'woken', 'broker ACK', 'acked'])
-        self.assertEqual(connector.nats_causal_turns['alice', self.thread], (runtime, self.turn, first_id, first_id))
+        from csl_nats_turns import CausalStart
+        self.assertEqual(connector.nats_causal_turns['alice', self.thread],
+                         CausalStart('vi', runtime, self.turn, first_id, first_id))
         self.id = str(uuid.uuid4())
         self.message.data = encode(dict(json.loads(self.message.data), id=self.id, body='Second message')).encode()
         self.message.ack_sync.side_effect = None
