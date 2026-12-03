@@ -21,6 +21,7 @@ import time
 import tempfile
 
 PROTOCOL = 1
+INTERIM_STATES = ('person_wait',)
 OPERATION = 'ctl.secrets'
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9-]{0,126}')
 ENV_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
@@ -223,9 +224,13 @@ class Session:
 
         return self.run(operation, bodies)
 
-    def pending_request(self, body, request_id, timeout):
-        """One request whose reply may be {pending}; the final reply then arrives on <inbox>.secrets.<request_id>."""
+    def pending_request(self, body, request_id, timeout, on_interim=None):
+        """One request whose reply may be {pending}; the final reply then arrives on <inbox>.secrets.<request_id>.
+
+        Interim notices ({state: person_wait}) on that subject go to on_interim and the wait goes on.
+        """
         import json as _json
+        import time as _time
 
         async def operation(client):
             from csl_bridge_store import BridgeError
@@ -237,16 +242,22 @@ class Session:
                 reply = await client.request(OPERATION, {'v': PROTOCOL, **body})
                 if not (isinstance(reply, dict) and reply.get('pending') is True):
                     return [reply]
-                try:
-                    message = await subscription.next_msg(timeout=timeout)
-                except Exception as error:
-                    raise BridgeError(f'No final reply in time ({type(error).__name__})') from None
-                result = _json.loads(message.data)
-                if not isinstance(result, dict):
-                    raise BridgeError('Invalid final reply from the secrets service')
-                if 'error' in result:
-                    raise ControlRejected(result['error'], str(result.get('message') or result['error']))
-                return [result]
+                deadline = _time.monotonic() + timeout
+                while True:
+                    try:
+                        message = await subscription.next_msg(timeout=max(0.1, deadline - _time.monotonic()))
+                    except Exception as error:
+                        raise BridgeError(f'No final reply in time ({type(error).__name__})') from None
+                    result = _json.loads(message.data)
+                    if not isinstance(result, dict):
+                        raise BridgeError('Invalid final reply from the secrets service')
+                    if 'error' in result:
+                        raise ControlRejected(result['error'], str(result.get('message') or result['error']))
+                    if result.get('state') in INTERIM_STATES:
+                        if on_interim:
+                            on_interim(result)
+                        continue
+                    return [result]
             finally:
                 await subscription.unsubscribe()
 
@@ -473,8 +484,9 @@ def login_secret(session, target, purpose=None):
 DEVICE_CODE = re.compile(r'\b([A-Z0-9]{4}-[A-Z0-9]{5})\b')
 ANSI = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07')
 CODEX_LOGIN = ['codex', 'login', '--device-auth']
-# APPROVAL_WAIT covers a person completing a Cloudflare check in the approver's browser (up to 10 min).
-CODE_WAIT, APPROVAL_WAIT, FINISH_WAIT = 60, 900, 120
+# APPROVAL_WAIT covers a person completing a Cloudflare check in the approver's browser; a little over
+# csl-secrets' approver_timeout (15 min) so its final answer still arrives.
+CODE_WAIT, APPROVAL_WAIT, FINISH_WAIT = 60, 960, 120
 
 
 def login_codex(args, session):
@@ -520,8 +532,13 @@ def login_codex(args, session):
                 raise KitError('codex showed no device code in time')
         request_id = str(uuid.uuid4())
         print(f'csl secrets: asking the approver to approve {code} (request {request_id})', file=sys.stderr)
+        def person_wait(notice):
+            minutes = notice.get('wait_seconds') if isinstance(notice.get('wait_seconds'), int) else 0
+            print(f'csl secrets: OpenAI shows a Cloudflare check. Tell Luis: complete it in the approver browser '
+                  f'within {minutes // 60} min (request {request_id}); waiting.', file=sys.stderr, flush=True)
+
         reply = session.pending_request({'op': 'login.codex', 'code': code, 'request_id': request_id},
-                                        request_id, APPROVAL_WAIT)
+                                        request_id, APPROVAL_WAIT, on_interim=person_wait)
         state = reply.get('state') if isinstance(reply, dict) else None
         message = service_message(reply.get('message') if isinstance(reply, dict) else '', state or '')
         if state != 'approved':

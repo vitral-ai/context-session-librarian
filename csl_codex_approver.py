@@ -23,7 +23,7 @@ import time
 from csl_bridge_store import BridgeError
 
 CODE = re.compile(r'^[A-Z0-9]{4}-[A-Z0-9]{5}$')
-SUBJECT, QUEUE, NOTICE_SUBJECT = 'approve.codex', 'codex-approver', 'approve.codex.notice'
+SUBJECT, QUEUE = 'approve.codex', 'codex-approver'
 REPLY_WITHIN, MAX_STEPS, PAGE_SETTLE = 280, 24, 15
 REREADS, REREAD_SECONDS = 3, 3
 # Cloudflare checks a person may complete in the approver's own browser (viewed over an SSH tunnel); never automated.
@@ -105,6 +105,12 @@ class PlanSecrets:
         if not isinstance(account, str) or '@' not in account:
             raise BridgeError('The plan password secret has no account tag')
         return account
+
+    def notice(self, notice):
+        """login.codex.notice on the approver's own ctl.secrets; csl-secrets relays it to the request's target."""
+        import csl_secrets_kit as kit
+
+        return kit.Session(self.args).request({'op': 'login.codex.notice', **notice})
 
     def value(self, step):
         """bytearray value for step (password: get; totp: code); the caller wipes it."""
@@ -197,7 +203,7 @@ class Approver:
                 if seen.count(kind) > 2:
                     await self.keep_evidence(page, request_id, kind)
                     return 'failed', f'{kind}_repeated'
-                if rule.get('step') and not self.secrets.has(rule['step']):
+                if rule.get('step') and not await asyncio.to_thread(self.secrets.has, rule['step']):
                     # No stored secret for this step (e.g. 2FA on an account without a totp row): a person decides.
                     return 'person_needed', f'{kind}_no_secret'
                 await self.act(page, rule, code)
@@ -214,10 +220,14 @@ class Approver:
         self.log({'event': 'codex_person_check', 'request_id': request_id, 'page': kind,
                   'wait_seconds': self.person_wait})
         if self.notify:
+            # One notice through csl-secrets, which relays it to the requester's inbox; the outcome is logged.
             try:
-                await self.notify({'request_id': request_id, 'page': kind, 'wait_seconds': self.person_wait})
-            except Exception:
-                pass
+                await asyncio.to_thread(self.notify, {'request_id': request_id, 'page': kind,
+                                                      'wait_seconds': self.person_wait})
+                self.log({'event': 'codex_person_notice', 'request_id': request_id, 'delivered': True})
+            except Exception as error:
+                self.log({'event': 'codex_person_notice', 'request_id': request_id, 'delivered': False,
+                          'error': getattr(error, 'code', None) or type(error).__name__})
         deadline = self.clock() + self.person_wait
         while self.clock() < deadline:
             await page.pause(PERSON_POLL)
@@ -241,9 +251,9 @@ class Approver:
         if action == 'fill_device_code':
             await page.fill(selector, bytearray(code.encode('ascii')))
         elif action == 'fill_account':
-            await page.fill(selector, bytearray(self.secrets.account().encode('utf-8')))
+            await page.fill(selector, bytearray((await asyncio.to_thread(self.secrets.account)).encode('utf-8')))
         elif action in ('fill_secret', 'fill_code'):
-            value = self.secrets.value(rule['step'])
+            value = await asyncio.to_thread(self.secrets.value, rule['step'])
             try:
                 await page.fill(selector, value)
             finally:
@@ -363,13 +373,9 @@ async def serve(args):
                                 selectors=all_selectors(procedure))
     await browser.start()
     client = await Client.connect(settings, name, server=settings['servers'][0])
-    notice_subject = f"csl.{settings['tenant']}.{NOTICE_SUBJECT}"
-
-    async def notify(notice):
-        await client.connection.publish(notice_subject, json.dumps({'v': 1, **notice}).encode('utf-8'))
-
-    approver = Approver(browser, PlanSecrets(args.nats_config, name), procedure, evidence=args.evidence,
-                        person_wait=args.person_wait, notify=notify)
+    secrets = PlanSecrets(args.nats_config, name)
+    approver = Approver(browser, secrets, procedure, evidence=args.evidence,
+                        person_wait=args.person_wait, notify=secrets.notice)
 
     async def on_request(message):
         try:
@@ -414,5 +420,5 @@ def add_commands(actions):
     approver.add_argument('--headed', action='store_true', help='Headful Chromium (under Xvfb on the VM).')
     approver.add_argument('--person-wait', type=int, default=0, metavar='SECONDS',
                           help='On a Cloudflare check, keep the page open this long for a person to complete it '
-                               'in this browser (one notice on approve.codex.notice); 0: answer person_needed.')
+                               'in this browser (one notice via csl-secrets to the requester); 0: answer person_needed.')
     approver.set_defaults(func=execute)

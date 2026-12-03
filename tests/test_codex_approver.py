@@ -78,6 +78,8 @@ class FakeSecrets:
         return 'plan@example.test'
 
     def value(self, step):
+        # The real PlanSecrets runs a fresh event loop (run_cli -> asyncio.run): that fails on the approver's loop.
+        asyncio.run(asyncio.sleep(0))
         self.asked.append(step)
         return bytearray((CANARY_PASSWORD if step == 'password' else '123456').encode())
 
@@ -238,8 +240,9 @@ def run_person(pages, person_wait=600, notify=True):
     clock, notices = FakeClock(), []
     browser, records = FakeBrowser(pages, clock), []
 
-    async def send(notice):
+    def send(notice):
         notices.append(notice)
+        return {'ok': True}
     subject = approver.Approver(browser, FakeSecrets(), PROCEDURE, log=records.append, evidence='/ev', clock=clock,
                                 person_wait=person_wait, notify=send if notify else None)
     result = asyncio.run(subject.handle(DEFAULT))
@@ -258,7 +261,8 @@ class PersonCheckTests(unittest.TestCase):
         self.assertEqual(log[first_fill][2], CODE)  # nothing filled or clicked while the check was up
         self.assertFalse(any(entry[0] == 'click' for entry in log[:first_fill]))
         self.assertEqual([r['event'] for r in records],
-                         ['codex_person_check', 'codex_person_check_done', 'codex_approval'])
+                         ['codex_person_check', 'codex_person_notice', 'codex_person_check_done', 'codex_approval'])
+        self.assertTrue(records[1]['delivered'])
 
     def test_unanswered_check_is_person_needed_after_the_wait(self):
         result, log, notices, records = run_person([CF_WAIT] * 400, person_wait=60)
@@ -283,11 +287,43 @@ class PersonCheckTests(unittest.TestCase):
     def test_notice_failure_does_not_stop_the_wait(self):
         clock = FakeClock()
 
-        async def broken(notice):
+        def broken(notice):
             raise RuntimeError('no route')
         subject = approver.Approver(FakeBrowser([CHECKBOX, DEVICE, CONSENT, DONE], clock), FakeSecrets(), PROCEDURE,
                                     log=lambda record: None, clock=clock, person_wait=600, notify=broken)
         self.assertEqual(asyncio.run(subject.handle(DEFAULT))['state'], 'approved')
+
+    def test_refused_notice_is_logged_not_hidden(self):
+        clock, records = FakeClock(), []
+
+        class Refused(Exception):
+            code = 'wrong_mode'
+
+        def refused(notice):
+            raise Refused()
+        subject = approver.Approver(FakeBrowser([CHECKBOX, DEVICE, CONSENT, DONE], clock), FakeSecrets(), PROCEDURE,
+                                    log=records.append, clock=clock, person_wait=600, notify=refused)
+        asyncio.run(subject.handle(DEFAULT))
+        notice = next(r for r in records if r['event'] == 'codex_person_notice')
+        self.assertEqual((notice['delivered'], notice['error']), (False, 'wrong_mode'))
+
+    def test_plan_secrets_notice_goes_on_the_approvers_ctl_secrets(self):
+        import csl_secrets_kit as kit
+
+        sent = []
+
+        class Session:
+            def __init__(self, args):
+                self.args = args
+
+            def request(self, body, timeout=12):
+                sent.append((self.args.source, body))
+                return {'ok': True}
+        with unittest.mock.patch.object(kit, 'Session', Session):
+            approver.PlanSecrets('/c', 'codex-approver').notice({'request_id': 'r-1', 'page': 'captcha',
+                                                                 'wait_seconds': 600})
+        self.assertEqual(sent, [('codex-approver', {'op': 'login.codex.notice', 'request_id': 'r-1',
+                                                    'page': 'captcha', 'wait_seconds': 600})])
 
     def test_person_wait_needs_a_headed_browser(self):
         import types

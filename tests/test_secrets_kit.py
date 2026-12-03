@@ -53,7 +53,7 @@ class FakeSession:
             raise self.error
         return self.replies.pop(0)
 
-    def pending_request(self, body, request_id, timeout):
+    def pending_request(self, body, request_id, timeout, on_interim=None):
         return self.request(body)
 
     def requests(self, bodies):
@@ -739,7 +739,8 @@ class PendingRequestTests(unittest.TestCase):
         self.assertEqual(result['state'], 'approved')
         self.assertEqual(events[0], ('subscribe', '_INBOX.csl.vi.aa.secrets.rid'))
         self.assertEqual(events[1], ('request', 'login.codex'))
-        self.assertEqual(events[2], ('wait', 300))
+        self.assertEqual(events[2][0], 'wait')
+        self.assertAlmostEqual(events[2][1], 300, delta=1)
         self.assertEqual(events[-1], ('unsubscribe',))
 
     def test_direct_final_reply_needs_no_wait(self):
@@ -752,3 +753,34 @@ class PendingRequestTests(unittest.TestCase):
             self.run_pending({'pending': True}, {'error': 'not_assigned', 'message': 'no grant'})
         with self.assertRaisesRegex(kit.KitError, 'No final reply in time'):
             self.run_pending({'pending': True})
+
+    def test_interim_person_wait_is_reported_and_the_wait_goes_on(self):
+        messages = iter([{'v': 1, 'request_id': 'rid', 'state': 'person_wait', 'page': 'captcha', 'wait_seconds': 600},
+                         {'v': 1, 'request_id': 'rid', 'state': 'approved', 'message': 'approved'}])
+        seen = []
+
+        class Subscription:
+            async def next_msg(self, timeout):
+                return types.SimpleNamespace(data=json.dumps(next(messages)).encode())
+
+            async def unsubscribe(self):
+                pass
+
+        class Connection:
+            async def subscribe(self, subject):
+                return Subscription()
+
+        client = types.SimpleNamespace(connection=Connection(), inbox='_INBOX.csl.vi.aa')
+
+        async def request(operation, body, **_):
+            return {'pending': True, 'request_id': 'rid'}
+        client.request = request
+        session = kit.Session(types.SimpleNamespace())
+
+        def route(operation, bodies):
+            import asyncio
+            return asyncio.run(operation(client))
+        with mock.patch.object(session, 'run', route):
+            result = session.pending_request({'op': 'login.codex'}, 'rid', 900, on_interim=seen.append)
+        self.assertEqual(result['state'], 'approved')
+        self.assertEqual([notice['state'] for notice in seen], ['person_wait'])
