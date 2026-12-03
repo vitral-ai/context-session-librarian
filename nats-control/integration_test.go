@@ -1816,6 +1816,9 @@ func TestOperatorMode(t *testing.T) {
 			if _, _, err := readState[revocation](ctx, service.state, "revoked."+lost.Name); !errors.Is(err, jetstream.ErrKeyNotFound) {
 				t.Fatal("rollback blocked the name for a retry")
 			}
+			if _, _, err := readState[string](ctx, service.state, "session."+lost.Thread); !errors.Is(err, jetstream.ErrKeyNotFound) {
+				t.Fatalf("rollback kept the session claim: %v", err)
+			}
 			claims, err := jwt.DecodeUserClaims(lostInstall.JWT)
 			if err != nil {
 				t.Fatal(err)

@@ -87,23 +87,26 @@ func (s *Service) issueDelegated(ctx context.Context, actor string, request issu
 	if err := s.activeAgent(ctx, request.Name); err != nil {
 		return nil, err
 	}
-	if owner, err := s.sessionOwner(ctx, session); err != nil {
+	owner, _, err := s.claimSession(ctx, session, request.Name)
+	if err != nil {
 		return nil, err
-	} else if owner != "" {
+	}
+	if owner != "" {
 		return nil, invalid("session " + session + " already belongs to " + owner)
+	}
+	undo := func(err error) (any, error) {
+		s.removeAgentRecord(ctx, request.Name)
+		s.releaseSession(ctx, session, request.Name)
+		return nil, err
 	}
 	result, err := s.register(ctx, adminRequest{Name: request.Name, CLI: request.CLI, Machine: request.Machine,
 		Role: request.Role, Coordinators: coordinators})
 	if err != nil {
-		return nil, err
+		return undo(err)
 	}
 	cred, ok := result.(credentials)
 	if !ok {
-		return nil, errors.New("registration returned no credential")
-	}
-	undo := func(err error) (any, error) {
-		s.removeAgentRecord(ctx, request.Name)
-		return nil, err
+		return undo(errors.New("registration returned no credential"))
 	}
 	if request.Delivery != "" {
 		if _, err := s.adminSettings(ctx, adminRequest{Name: request.Name, Delivery: request.Delivery}); err != nil {
@@ -119,9 +122,6 @@ func (s *Service) issueDelegated(ctx context.Context, actor string, request issu
 	}
 	claims, err := jwt.DecodeUserClaims(cred.JWT)
 	if err != nil {
-		return undo(err)
-	}
-	if err := s.bindSession(ctx, session, request.Name); err != nil {
 		return undo(err)
 	}
 	id := enrollmentTestID(request.Name, session, claims.Subject)
