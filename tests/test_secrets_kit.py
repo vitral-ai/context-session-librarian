@@ -1,0 +1,491 @@
+"""`csl secrets` kit: injection, terminal refusal, sealing and value hygiene. Fake values only."""
+import argparse
+import base64
+import contextlib
+from importlib.util import find_spec
+import io
+import json
+import os
+from pathlib import Path
+import pty
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import csl_secrets_kit as kit  # noqa: E402
+
+CANARY = 'CANARY-fake-value-7f3e9a'
+CODE = '492039'
+ROOT = Path(__file__).resolve().parents[1]
+VECTOR = ROOT / 'tests' / 'fixtures' / 'secrets_protocol_vector.json'
+
+
+class FakeKey:
+    pub = 'ZmFrZQ=='
+
+    def __init__(self, kind='stored', value=CANARY):
+        self.kind, self.value = kind, value
+
+    def open(self, reply, secret):
+        return self.kind, bytearray(self.value.encode()), None
+
+    def close(self):
+        pass
+
+
+class FakeSession:
+    def __init__(self, replies=None, error=None):
+        self.replies = list(replies or [{'v': 1, 'secret': 's', 'sealed': 'x'}])
+        self.sent = []
+        self.error = error
+
+    def request(self, body):
+        self.sent.append(body)
+        if self.error:
+            raise self.error
+        return self.replies.pop(0)
+
+    def requests(self, bodies):
+        results = []
+        for body in bodies:
+            if callable(body):
+                body = body(results[-1] if results else None)
+            results.append(self.request(body))
+        return results
+
+
+def parse(*argv):
+    parser = argparse.ArgumentParser()
+    kit.add_commands(parser.add_subparsers(dest='command'))
+    argv, command = kit.split_command(['secrets', *argv])
+    args = parser.parse_args(argv)
+    if command is not None:
+        args.command = command
+    return args
+
+
+def run(args, session, *, stdout=None):
+    """Run a command like execute() does; return (status, stderr text)."""
+    err = io.StringIO()
+    with mock.patch.object(kit, 'Session', return_value=session), contextlib.redirect_stderr(err):
+        if stdout is not None:
+            with mock.patch.object(sys, 'stdout', stdout):
+                with self_exit() as box:
+                    kit.execute(args)
+        else:
+            with self_exit() as box:
+                kit.execute(args)
+    return box['status'], err.getvalue()
+
+
+@contextlib.contextmanager
+def self_exit():
+    box = {}
+    try:
+        yield box
+    except SystemExit as exit_:
+        box['status'] = exit_.code
+
+
+class InjectionTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(kit, 'Ephemeral', FakeKey)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def check_child(self, flag, script):
+        out = self.tmp / 'out'
+        args = parse('use', 's', *flag, '--', sys.executable, '-c', script, str(out))
+        status, err = run(args, FakeSession())
+        self.assertEqual(status, 0, err)
+        self.assertNotIn(CANARY, err)
+        return out.read_text()
+
+    def test_env_injection(self):
+        got = self.check_child(['--env', 'TOKEN'],
+                               'import os,sys; open(sys.argv[1],"w").write(os.environ["TOKEN"])')
+        self.assertEqual(got, CANARY)
+
+    def test_stdin_injection(self):
+        got = self.check_child(['--stdin'], 'import sys; open(sys.argv[1],"w").write(sys.stdin.read())')
+        self.assertEqual(got, CANARY)
+
+    def test_file_injection_is_private_and_deleted(self):
+        script = ('import os,stat,sys; p=os.environ["CSL_SECRET_FILE"]; '
+                  'open(sys.argv[1],"w").write(p+"\\n"+oct(stat.S_IMODE(os.stat(p).st_mode))+"\\n"+open(p).read())')
+        path, mode, value = self.check_child(['--file'], script).split('\n')
+        self.assertEqual((mode, value), ('0o600', CANARY))
+        self.assertFalse(os.path.exists(path))
+        self.assertFalse(os.path.exists(os.path.dirname(path)))
+
+    def test_file_placeholder_in_argv(self):
+        out = self.tmp / 'out'
+        args = parse('use', 's', '--file', '--', sys.executable, '-c',
+                     'import sys; open(sys.argv[2],"w").write(open(sys.argv[1]).read())', '{}', str(out))
+        status, _ = run(args, FakeSession())
+        self.assertEqual((status, out.read_text()), (0, CANARY))
+
+    def test_child_exit_status_propagates(self):
+        args = parse('use', 's', '--env', 'X', '--', sys.executable, '-c', 'raise SystemExit(7)')
+        self.assertEqual(run(args, FakeSession())[0], 7)
+
+    def test_use_needs_a_sink(self):
+        status, err = run(parse('use', 's', '--', 'true'), FakeSession())
+        self.assertEqual(status, 1)
+        self.assertIn('--env NAME, --stdin or --file', err)
+
+    def test_request_carries_no_value_and_names_the_secret(self):
+        session = FakeSession()
+        run(parse('use', 's', '--env', 'X', '--', 'true'), session)
+        self.assertEqual(session.sent, [{'op': 'get', 'secret': 's', 'pub': FakeKey.pub}])
+
+
+class TerminalRefusalTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(kit, 'Ephemeral', FakeKey)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def assert_refused_without_fetch(self, stdout):
+        session = FakeSession()
+        status, err = run(parse('use', 's'), session, stdout=stdout)
+        self.assertEqual(status, 2)
+        self.assertIn('never written to stdout', err)
+        self.assertEqual(session.sent, [])
+
+    def test_tty_stdout_is_refused_before_fetch(self):
+        leader, follower = pty.openpty()
+        self.addCleanup(os.close, leader)
+        with os.fdopen(follower, 'w') as tty:
+            self.assert_refused_without_fetch(tty)
+        os.set_blocking(leader, False)
+        try:
+            leaked = os.read(leader, 4096)
+        except (BlockingIOError, OSError):
+            leaked = b''
+        self.assertNotIn(CANARY.encode(), leaked)
+
+    def test_pipe_stdout_is_refused_too(self):
+        """A harness captures stdout through a pipe, so a pipe is no exception."""
+        read, write = os.pipe()
+        with os.fdopen(write, 'w') as pipe:
+            self.assert_refused_without_fetch(pipe)
+        with os.fdopen(read, 'rb') as reader:
+            self.assertEqual(reader.read(), b'')
+
+    def test_no_stdout_option(self):
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            parse('use', 's', '--stdout')
+
+    def test_end_to_end_cli_refuses_tty(self):
+        """The real entry point on a pseudo-terminal: refused, nothing fetched or printed."""
+        code = ('import sys; sys.path.insert(0, sys.argv[1]); import csl_secrets_kit as k; '
+                'k.Ephemeral = lambda: (_ for _ in ()).throw(AssertionError("fetched")); '
+                'import codex_sessions; codex_sessions.main(["secrets","use","s","--nats-config","/x"])')
+        leader, follower = pty.openpty()
+        child = subprocess.Popen([sys.executable, '-c', code, str(ROOT)], stdout=follower,
+                                 stderr=subprocess.PIPE, cwd=ROOT)
+        os.close(follower)
+        _, err = child.communicate(timeout=30)
+        os.close(leader)
+        self.assertEqual(child.returncode, 2, err)
+        self.assertIn(b'never written to stdout', err)
+
+    def test_sigterm_removes_the_file(self):
+        tmp = Path(tempfile.mkdtemp())
+        marker = tmp / 'path'
+        code = ('import sys; sys.path.insert(0, sys.argv[1]); import csl_secrets_kit as k; '
+                'from tests.test_secrets_kit import FakeKey, FakeSession; k.Ephemeral = FakeKey; '
+                'k.Session = lambda args: FakeSession(); import codex_sessions; '
+                'codex_sessions.main(["secrets","use","s","--file","--",sys.executable,"-c",'
+                '"import os,sys,time; open(sys.argv[1],\'w\').write(os.environ[\'CSL_SECRET_FILE\']); time.sleep(60)",'
+                'sys.argv[2]])')
+        parent = subprocess.Popen([sys.executable, '-c', code, str(ROOT), str(marker)], cwd=ROOT,
+                                  stderr=subprocess.PIPE)
+        for _ in range(200):
+            if marker.exists() and marker.read_text():
+                break
+            time.sleep(0.05)
+        path = marker.read_text()
+        self.assertTrue(os.path.exists(path))
+        parent.send_signal(signal.SIGTERM)
+        _, err = parent.communicate(timeout=30)
+        self.assertFalse(os.path.exists(path), err)
+        self.assertFalse(os.path.exists(os.path.dirname(path)))
+        self.assertNotIn(CANARY.encode(), err)
+
+    def test_split_command_any_option_order(self):
+        for argv in (['use', 's', '--env', 'T', '--', 'prog', '-c', 'x'],
+                     ['use', '--env', 'T', 's', '--', 'prog', '-c', 'x'],
+                     ['use', '--env', 'T', '--nats-config', '/c', 's', '--', 'prog', '-c', 'x']):
+            args = parse(*argv)
+            self.assertEqual((args.secret, args.env, args.command), ('s', 'T', ['prog', '-c', 'x']))
+        self.assertEqual(kit.split_command(['agents', 'send', '--', 'x']), (['agents', 'send', '--', 'x'], None))
+        self.assertEqual(kit.split_command(['agents', 'send', '--text', 'secrets', '--', 'x'])[1], None)
+        self.assertEqual(kit.split_command(['--db', '/d.db', 'secrets', 'use', 's', '--', 'x']),
+                         (['--db', '/d.db', 'secrets', 'use', 's'], ['x']))
+
+    def test_code_may_print(self):
+        out = io.StringIO()
+        out.buffer = io.BytesIO()
+        with mock.patch.object(kit, 'Ephemeral', lambda: FakeKey('totp', CODE)):
+            status, _ = run(parse('code', 's'), FakeSession(), stdout=out)
+        self.assertEqual((status, out.buffer.getvalue()), (0, (CODE + '\n').encode()))
+
+    def test_code_refuses_stored_value(self):
+        out = io.StringIO()
+        out.buffer = io.BytesIO()
+        status, err = run(parse('code', 's'), FakeSession(), stdout=out)
+        self.assertEqual((status, out.buffer.getvalue()), (1, b''))
+        self.assertIn('stored value', err)
+        self.assertNotIn(CANARY, err)
+
+    def test_code_injects_default_env(self):
+        tmp = Path(tempfile.mkdtemp()) / 'out'
+        with mock.patch.object(kit, 'Ephemeral', lambda: FakeKey('totp', CODE)):
+            status, _ = run(parse('code', 's', '--', sys.executable, '-c',
+                                  'import os,sys; open(sys.argv[1],"w").write(os.environ["CSL_SECRET_CODE"])',
+                                  str(tmp)), FakeSession())
+        self.assertEqual((status, tmp.read_text()), (0, CODE))
+
+    def test_pending_code(self):
+        status, err = run(parse('code', 's'),
+                          FakeSession([{'v': 1, 'secret': 's', 'request_id': 'r-1', 'pending': True}]))
+        self.assertEqual(status, 3)
+        self.assertIn('r-1', err)
+
+
+class RefusalAndHygieneTests(unittest.TestCase):
+    def test_refusal_prints_reason_code_and_line(self):
+        session = FakeSession(error=kit.KitError(kit.refusal_text('not_assigned'), 'not_assigned'))
+        with mock.patch.object(kit, 'Ephemeral', FakeKey):
+            status, err = run(parse('use', 's', '--env', 'X', '--', 'true'), session)
+        self.assertEqual(status, 1)
+        self.assertIn('refused (not_assigned): no current role assignment', err)
+
+    def test_unknown_reason_is_passed_through(self):
+        self.assertEqual(kit.refusal_text('new_code', 'detail'), 'refused (new_code): detail')
+
+    def test_child_crash_after_value_leaks_nothing(self):
+        """An unexpected exception while a value is held prints only its type."""
+        with mock.patch.object(kit, 'Ephemeral', FakeKey), \
+                mock.patch.object(kit, 'run_child', side_effect=RuntimeError(CANARY)):
+            status, err = run(parse('use', 's', '--env', 'X', '--', 'true'), FakeSession())
+        self.assertEqual(status, 1)
+        self.assertNotIn(CANARY, err)
+        self.assertIn('RuntimeError', err)
+
+    def test_missing_program_error_has_no_value(self):
+        with mock.patch.object(kit, 'Ephemeral', FakeKey):
+            status, err = run(parse('use', 's', '--env', 'X', '--', '/nonexistent/prog'), FakeSession())
+        self.assertEqual(status, 1)
+        self.assertNotIn(CANARY, err)
+
+    def test_unpack_errors_carry_no_value(self):
+        bad = json.dumps({'secret': 'other', 'pub': 'p', 'kind': 'stored', 'value': CANARY}).encode()
+        with self.assertRaises(kit.KitError) as caught:
+            kit.unpack(bytearray(bad), 's', 'p')
+        self.assertNotIn(CANARY, str(caught.exception))
+        self.assertIsNone(caught.exception.__context__)
+
+    def test_unpack_rejects_wrong_pub(self):
+        body = json.dumps({'secret': 's', 'pub': 'other', 'kind': 'stored', 'value': CANARY}).encode()
+        with self.assertRaises(kit.KitError):
+            kit.unpack(bytearray(body), 's', 'p')
+
+    def test_wipe(self):
+        buffer = bytearray(CANARY.encode())
+        kit.wipe(buffer)
+        self.assertEqual(buffer, bytearray(len(CANARY)))
+
+    def test_no_logging_calls(self):
+        source = (ROOT / 'csl_secrets_kit.py').read_text()
+        self.assertNotIn('import logging', source)
+        self.assertNotIn('LOG.', source)
+
+    def test_put_reads_stdin_never_argv_and_seals(self):
+        sealed = {}
+
+        def fake_seal(pub, payload):
+            sealed.update(payload)
+            return 'SEALED'
+
+        session = FakeSession([{'pub_in': 'cHVi'}, {'ok': True}])
+        args = parse('put', 'dev-google-x-password', '--type', 'stored', '--provider', 'google', '--account', 'a@x',
+                     '--step', 'password', '--usage', 'sign-in password', '--collections', 'c1, c2')
+        stdin = io.StringIO(CANARY + '\n')
+        stdin.isatty = lambda: False
+        out = io.StringIO()
+        with mock.patch.object(kit, 'seal_to', fake_seal), mock.patch.object(sys, 'stdin', stdin):
+            status, err = run(args, session, stdout=out)
+        self.assertEqual(status, 0, err)
+        self.assertEqual(sealed, {'secret': 'dev-google-x-password', 'pub_in': 'cHVi', 'value': CANARY})
+        self.assertEqual(session.sent[0], {'op': 'admin.put.key', 'secret': 'dev-google-x-password'})
+        self.assertEqual((session.sent[1]['op'], session.sent[1]['pub_in'], session.sent[1]['sealed_in']),
+                         ('admin.put', 'cHVi', 'SEALED'))
+        wire = json.dumps(session.sent)
+        self.assertNotIn(CANARY, wire)
+        self.assertEqual(session.sent[1]['tags']['collections'], 'c1,c2')
+        self.assertNotIn(CANARY, out.getvalue() + err)
+
+    def test_put_requires_tags(self):
+        status, err = run(parse('put', 'n', '--type', 'stored'), FakeSession())
+        self.assertEqual(status, 1)
+        self.assertIn('--provider', err)
+
+    def test_admin_ops(self):
+        session = FakeSession([{}, {}, {}])
+        out = io.StringIO()
+        run(parse('role', '--owner-creds', '/o', 'put', 'uxv-runner-dev', '--grant', 'dev-google:use', '--grant', 'dev-google:code'),
+            session, stdout=out)
+        run(parse('assign', 'cx-uxv-runner', 'uxv-runner-dev'), session, stdout=out)
+        run(parse('assignments'), session, stdout=out)
+        self.assertEqual([body['op'] for body in session.sent],
+                         ['admin.role.put', 'admin.assign.add', 'admin.assign.list'])
+        self.assertEqual(session.sent[0]['grants'][1], {'collection': 'dev-google', 'mode': 'code'})
+
+    def test_role_is_owner_only(self):
+        session = FakeSession([{}])
+        status, err = run(parse('role', 'list'), session)
+        self.assertEqual((status, session.sent), (1, []))
+        self.assertIn('--owner-creds or --delegate-creds', err)
+        status, err = run(parse('role', 'put', 'r1', '--grant', 'c1:use'), session)
+        self.assertEqual((status, session.sent), (1, []))
+        self.assertIn('owner only', err)
+        out = io.StringIO()
+        status, _ = run(parse('role', '--owner-creds', '/o', '--nats-config', '/c', 'list'), session, stdout=out)
+        self.assertEqual(session.sent, [{'op': 'admin.role.list'}])
+
+    def test_delegate_flag_only_on_assignments(self):
+        args = parse('assign', 'cx-uxv-runner', 'uxv-runner-dev', '--delegate-creds', '/d', '--nats-config', '/c')
+        self.assertEqual(str(args.delegate_creds), '/d')
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            parse('put', 'n1', '--delegate-creds', '/d')
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            parse('assign', 'a1', 'r1', '--delegate-creds', '/d', '--owner-creds', '/o')
+
+    def test_delegate_route_used_for_assign(self):
+        calls = []
+
+        async def fake(path, credentials, bodies):
+            calls.append((str(path), str(credentials), bodies))
+            return [{'ok': True}]
+
+        args = parse('assign', 'cx-uxv-runner', 'uxv-runner-dev', '--delegate-creds', '/d', '--nats-config', '/c')
+        out = io.StringIO()
+        with mock.patch.object(kit, 'delegate_requests', fake), contextlib.redirect_stdout(out), self_exit() as box:
+            kit.execute(args)
+        self.assertEqual(box['status'], 0)
+        self.assertEqual(calls, [('/c', '/d', [{'op': 'admin.assign.add', 'identity': 'cx-uxv-runner',
+                                                 'role': 'uxv-runner-dev'}])])
+
+    def test_delegated_subject_exact(self):
+        self.assertEqual(kit.delegated_subject('vi'), 'csl.vi.ctl.secrets.delegated.comms-orchestrator')
+
+    def test_role_list_and_reindex_allow_delegate(self):
+        calls = []
+
+        async def fake(path, credentials, bodies):
+            calls.append(bodies)
+            return [{}]
+
+        out = io.StringIO()
+        with mock.patch.object(kit, 'delegate_requests', fake), contextlib.redirect_stdout(out):
+            for argv in (('role', '--delegate-creds', '/d', '--nats-config', '/c', 'list'),
+                         ('reindex', '--delegate-creds', '/d', '--nats-config', '/c')):
+                with self_exit() as box:
+                    kit.execute(parse(*argv))
+                self.assertEqual(box['status'], 0)
+        self.assertEqual(calls, [[{'op': 'admin.role.list'}], [{'op': 'admin.reindex'}]])
+        status, err = run(parse('role', '--delegate-creds', '/d', '--nats-config', '/c', 'delete', 'r1'), FakeSession())
+        self.assertIn('owner only', err)
+
+    def test_tag_refuses_type_change_and_sends_only_changes(self):
+        status, err = run(parse('tag', 'n1', '--type', 'totp'), FakeSession())
+        self.assertIn('type cannot change', err)
+        session = FakeSession([{}])
+        run(parse('tag', 'n1', '--usage', ''), session, stdout=io.StringIO())
+        self.assertEqual(session.sent, [{'op': 'admin.tag', 'secret': 'n1', 'tags': {'usage': ''}}])
+
+    def test_rotate_locked_refused_before_reading_value(self):
+        session = FakeSession([{'secrets': [{'name': 'n1', 'rotate': 'locked'}]}])
+        stdin = io.StringIO(CANARY)
+        stdin.isatty = lambda: False
+        with mock.patch.object(sys, 'stdin', stdin):
+            status, err = run(parse('rotate', 'n1'), session)
+        self.assertEqual(status, 1)
+        self.assertIn('rotate-locked', err)
+        self.assertEqual(stdin.read(), CANARY)  # value never read
+        self.assertEqual(session.sent, [{'op': 'list'}])
+
+    def test_bad_secret_name(self):
+        status, err = run(parse('use', '../x', '--env', 'X', '--', 'true'), FakeSession())
+        self.assertEqual(status, 1)
+        self.assertIn('Invalid secret name', err)
+
+
+@unittest.skipUnless(find_spec('nacl'), 'PyNaCl is required for sealing')
+class SealingTests(unittest.TestCase):
+    def seal_reply(self, key, plaintext):
+        from nacl.public import PublicKey, SealedBox
+
+        recipient = PublicKey(base64.b64decode(key.pub))
+        return {'v': 1, 'secret': 's',
+                'sealed': base64.b64encode(SealedBox(recipient).encrypt(json.dumps(plaintext).encode())).decode()}
+
+    def test_round_trip(self):
+        key = kit.Ephemeral()
+        reply = self.seal_reply(key, {'secret': 's', 'pub': key.pub, 'kind': 'totp', 'value': CODE,
+                                      'expires_at': '2026-12-03T00:00:30Z'})
+        kind, value, expires = key.open(reply, 's')
+        self.assertEqual((kind, bytes(value), expires), ('totp', CODE.encode(), '2026-12-03T00:00:30Z'))
+
+    def test_reply_for_another_key_is_refused(self):
+        key, other = kit.Ephemeral(), kit.Ephemeral()
+        reply = self.seal_reply(other, {'secret': 's', 'pub': other.pub, 'kind': 'stored', 'value': CANARY})
+        with self.assertRaises(kit.KitError) as caught:
+            key.open(reply, 's')
+        self.assertNotIn(CANARY, str(caught.exception))
+
+    def test_reply_bound_to_another_request_is_refused(self):
+        key = kit.Ephemeral()
+        reply = self.seal_reply(key, {'secret': 's', 'pub': 'someone-else', 'kind': 'stored', 'value': CANARY})
+        with self.assertRaises(kit.KitError):
+            key.open(reply, 's')
+
+    def test_fresh_key_per_request(self):
+        self.assertNotEqual(kit.Ephemeral().pub, kit.Ephemeral().pub)
+
+    def test_ingestion_seal_opens_with_service_key(self):
+        from nacl.public import PrivateKey, SealedBox
+
+        service = PrivateKey.generate()
+        pub = base64.b64encode(bytes(service.public_key)).decode()
+        sealed = kit.seal_to(pub, {'secret': 's', 'pub_in': pub, 'value': CANARY})
+        self.assertNotIn(CANARY, sealed)
+        opened = json.loads(SealedBox(service).decrypt(base64.b64decode(sealed)))
+        self.assertEqual(opened['value'], CANARY)
+
+    def test_cross_language_vector(self):
+        """Replies sealed by the Go service and by PyNaCl both open through the kit's own path."""
+        from nacl.public import PrivateKey
+
+        vector = json.loads(VECTOR.read_text())
+        expected = vector['expected_plaintext']
+        for producer in ('go_sealed_reply', 'python_sealed_reply'):
+            key = kit.Ephemeral()
+            key._key = PrivateKey(base64.b64decode(vector['recipient_private']))
+            key.pub = vector['recipient_public']
+            kind, value, expires = key.open(vector[producer], expected['secret'])
+            self.assertEqual((kind, value.decode(), expires),
+                             (expected['kind'], expected['value'], expected['expires_at']), producer)
+
+if __name__ == '__main__':
+    unittest.main()

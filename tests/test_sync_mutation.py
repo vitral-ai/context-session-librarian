@@ -157,11 +157,12 @@ class MutationTests(unittest.TestCase):
             try:
                 child.stdin.write(json.dumps(request()).encode()); child.stdin.close(); child.stdin = None
                 deadline = time.monotonic()+15
-                while not (self.state.root/'writer-mutation'/'request.json').exists():
+                # Publication can be visible while the client still holds
+                # queue.lock. Match the watch loop's next bounded pass.
+                while not broker.serve(self.state, fd):
                     if child.poll() is not None or time.monotonic() > deadline:
-                        self.fail('CLI did not queue its request')
+                        self.fail('CLI did not dispatch its request')
                     time.sleep(.01)
-                self.assertTrue(broker.serve(self.state, fd))
                 stdout, stderr = child.communicate(timeout=15)
                 self.assertEqual((child.returncode,stdout),(1,b''),stderr)
                 self.assertIn(b'writer_device_required',stderr)

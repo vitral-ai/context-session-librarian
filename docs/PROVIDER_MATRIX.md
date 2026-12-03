@@ -97,6 +97,7 @@ registry. Update implementation, tests and this document in the same change.
 | `related` | supported | not-integrated | not-integrated |
 | `reply` | experimental | experimental | not-integrated |
 | `search` | supported | not-integrated | not-integrated |
+| `secrets` | experimental | experimental | not-integrated |
 | `send` | experimental | experimental | not-integrated |
 | `sessions` | supported | supported | experimental |
 | `share` | supported | supported | not-integrated |
@@ -359,3 +360,5 @@ Matched NATS clients and servers support [dialog and agreement history](COMMANDS
 
 The experimental owner-local `csl-resume-action --json-stdin` adapter supports
 managed Codex/Claude same-ID handoff and typed Linux keeper launch; see [sync](SYNC.md).
+
+Workspace transfer through `sync workspace-push` / `workspace-fetch --json-stdin` is experimental for Codex and Claude. It requires an installed Host spool, the signed-in collector profile and its verified running watcher. CSL owns Registry requests; credentials never appear in receipts. See [SYNC.md](SYNC.md#workspace-spools-with-a-running-watcher) for bounds and retry semantics.

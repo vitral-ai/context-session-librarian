@@ -1,0 +1,88 @@
+"""Small request-bound Host receipts; never relay server bodies or credentials."""
+from csl_sync_state import SyncError
+
+_TERMINAL = {
+    'writer_fenced': 'writer_fenced',
+    'workspace_head_moved': 'workspace_head_moved',
+    'workspace_objects_missing': 'workspace_objects_missing',
+    'limit_exceeded': 'limit',
+    'quota_exceeded': 'limit',
+    'standalone_host_binding_required': 'not_paired',
+    'workspace_spool_limit': 'limit',
+    'sign_in_required': 'not_paired',
+    'writer_device_required': 'not_paired',
+    'invalid_workspace_spool': 'invalid_workspace_spool',
+    'invalid_workspace_destination': 'invalid_workspace_destination',
+    'manifest_mismatch': 'manifest_mismatch',
+    'workspace_request_conflict': 'workspace_request_conflict',
+}
+
+
+def identity(request):
+    fetch = 'manifest_id' in request
+    value = dict(request_id=request['request_id'])
+    value['request_sha256' if fetch else 'digest'] = request['request_sha256']
+    if fetch:
+        value['manifest_id'] = request['manifest_id']
+    return value
+
+
+def valid_head(head):
+    from csl_workspace_spool import sha
+    return head == 'none' or sha(head)
+
+
+def failure(request, error):
+    """Unclassified failures preserve the exact operation and spool for retry."""
+    code = _TERMINAL.get(error.code, 'unresolved')
+    retryable = code == 'unresolved' or error.retryable
+    if error.code == 'writer_watch_changed':
+        code, retryable = 'collector_not_running', True
+    answer = identity(request)
+    if code == 'workspace_head_moved':
+        head = getattr(error, 'workspace_head', None)
+        if 'manifest_id' not in request and valid_head(head):
+            answer['head'] = head
+        else:
+            code, retryable = 'unresolved', True
+    answer.update(error=code, retryable=retryable)
+    return answer
+
+
+def validate(request, answer):
+    """Validate closed worker receipts before exposing them to the Host."""
+    try:
+        expected = identity(request)
+        fetch = 'manifest_id' in request
+        if (not isinstance(answer, dict) or
+                any(answer.get(key) != value for key, value in expected.items())):
+            raise ValueError()
+        if 'error' in answer:
+            fields = set(expected) | {'error', 'retryable'}
+            if (answer['error'] not in set(_TERMINAL.values()) | {'unresolved', 'collector_not_running'} or
+                    type(answer['retryable']) is not bool):
+                raise ValueError()
+            if answer['error'] == 'workspace_head_moved':
+                fields.add('head')
+                if fetch or not valid_head(answer.get('head')):
+                    raise ValueError()
+            if set(answer) != fields:
+                raise ValueError()
+            return answer
+        fields = set(expected) | {'result', 'manifest_id'}
+        if not fetch:
+            fields |= {'generation', 'committed_at'}
+        if (set(answer) != fields or
+                answer['result'] != ('fetched' if fetch else 'committed')):
+            raise ValueError()
+        from csl_workspace_spool import sha
+        if not sha(answer['manifest_id']):
+            raise ValueError()
+        if not fetch:
+            from csl_workspace_receipt import valid_time
+            if (type(answer['generation']) is not int or answer['generation'] < 0 or
+                    not valid_time(answer['committed_at'])):
+                raise ValueError()
+        return answer
+    except (KeyError, TypeError, ValueError, AttributeError):
+        raise SyncError('workspace_outcome_unknown', retryable=True) from None

@@ -20,7 +20,7 @@ def coverage():
     commands["migrate"] = {"codex": "experimental", "claude": "not-integrated"}
     commands["backup"] = {"codex": "experimental", "claude": "not-integrated"}
     commands["light"] = {"codex": "experimental", "claude": "experimental"}
-    for command in ("admin", "agents", "send", "reply", "fetch", "history", "put"):
+    for command in ("admin", "agents", "send", "reply", "fetch", "history", "put", "secrets"):
         commands[command] = {"codex": "experimental", "claude": "experimental"}
     commands["bridge"] = {"codex": "experimental", "claude": "experimental"}
     commands["sync"] = {"codex": "experimental", "claude": "experimental"}
@@ -32,7 +32,13 @@ def coverage():
         commands[name]['antigravity']='experimental'
     commands['providers'] = {provider:'experimental' for provider in ('codex','claude','antigravity')}
     commands['sync']['antigravity'] = 'experimental'
-    return {"schema_version": 1, "connect_enrollment_recovery": {
+    return {"schema_version": 1, "workspace_transfer": {
+                "status": "experimental", "providers": ["codex", "claude"],
+                "commands": ["workspace-push", "workspace-fetch"],
+                "verified_watcher_required": True, "credential_output": False,
+                "object_bytes": 8388608, "manifest_bytes": 8388608,
+                "objects_per_request": 200000, "spool_bytes": 21474836480},
+            "connect_enrollment_recovery": {
                 "cli": "csl sync recover-connect-enrollment --json-stdin", "explicit_consent": "--consent",
                 "network": True, "transcript_upload": False, "credential_output": False},
             "installation_attestation": {"cli": "csl sync attest-installation --json",

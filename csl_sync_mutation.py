@@ -96,7 +96,10 @@ def submit(state, request):
                         if not isinstance(code, str) or not re.fullmatch(r'[a-z0-9_]{1,64}', code):
                             raise SyncError('writer_outcome_unknown', retryable=True)
                         raise SyncError(code, retryable=answer['retryable'] is True)
-                    from csl_standalone_writer import validate_response
+                    if workspace_request(request):
+                        from csl_workspace_response import validate as validate_response
+                    else:
+                        from csl_standalone_writer import validate_response
                     return validate_response(request, answer)
                 if not owner_matches(state, expected):
                     raise SyncError('writer_outcome_unknown', retryable=True)
@@ -195,22 +198,41 @@ def serve(state, fd):
 def worker(root):
     from csl_sync_state import State
     from csl_sync_watch import LOCK_ENV, pass_lock
-    from csl_standalone_writer import validate, execute
     if LOCK_ENV not in os.environ: raise SyncError('invalid_pass_lock')
     state = State(root)
+    request = None
     try:
         envelope = read_wire(sys.stdin.buffer)
         with pass_lock(state.root):
             if not valid_envelope(state, envelope): raise SyncError('writer_watch_changed')
-            request = validate(envelope['request'])
+            raw_request = envelope['request']
+            if workspace_request(raw_request):
+                from csl_workspace import validate_push, validate_fetch
+                from csl_workspace_worker import execute
+                request = (validate_fetch if 'manifest_id' in raw_request else validate_push)(raw_request)
+            else:
+                from csl_standalone_writer import validate, execute
+                request = validate(raw_request)
             if envelope['owner'] != {'pid': request['expected_watch_pid'], 'birth': request['expected_watch_birth']}:
                 raise SyncError('writer_watch_changed')
             result = execute(state, request)
         print(json.dumps(result, separators=(',', ':')), flush=True)
     except SyncError as error:
-        print(json.dumps({'error': error.code, 'retryable': error.retryable}), flush=True)
+        if request is not None and workspace_request(request):
+            from csl_workspace_response import failure
+            answer = failure(request, error)
+        else:
+            answer = {'error': error.code, 'retryable': error.retryable}
+        print(json.dumps(answer), flush=True)
     finally:
         state.close()
+
+
+def workspace_request(request):
+    """Distinct closed schemas; no caller-selected worker or executable."""
+    from csl_workspace import PUSH_FIELDS
+    return isinstance(request, dict) and set(request) in (
+        PUSH_FIELDS, PUSH_FIELDS | {'manifest_id', 'source_generation'})
 
 
 if __name__ == '__main__':

@@ -570,12 +570,49 @@ class MachineTests(unittest.TestCase):
         self.assertTrue(all(any('laptop-worker' in handler['command'] for group in hooks[event] for handler in group['hooks'])
                             for event in ('SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop')))
         self.assertEqual(read_private(self.routes)['senders']['laptop-worker'], str(self.config))
+        import fcntl
+        lock = os.open(str(self.config) + '.lock', os.O_RDWR)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(lock)
         self.assertEqual(install_issued(self.metadata, self.config, 'laptop-codex', 'codex', session, 'j', 's'),
                          {'state': 'failed', 'step': 'unsupported_cli'})
         with patch('csl_bridge_claude_notify.endpoint', return_value=None):
             failed = install_issued(self.metadata, self.config, 'laptop-other', 'claude', str(uuid.uuid4()), 'j', 's')
         self.assertEqual(failed['state'], 'failed')
         self.assertNotIn('laptop-other', read_private(self.config)['agents'])
+
+    def test_inspect_and_doctor_report_and_fix_safe_local_state(self):
+        with patch('csl_bridge_claude_notify.endpoint', return_value='1:100'):
+            self.assertEqual(self.apply('onboard', 'claude')['state'], 'ready')
+        thread = Mock()
+        thread.is_alive.return_value = True
+        self.connector.spawn.return_value = thread
+        machine = Machine(Receivers(self.connector, self.config), self.metadata)
+        settings = self.profile / 'settings.json'
+
+        def ask(action, name='worker'):
+            return machine.apply(encode({'action': action, 'name': name}).encode())
+
+        with patch('csl_bridge_claude_notify.endpoint', return_value=None):
+            reply = ask('inspect')
+            self.assertEqual(reply['state'], 'ready')
+            self.assertEqual(reply['inspect'], {'session': self.thread, 'cwd': None, 'process': 'absent',
+                                                'adapter': 'stopped', 'hooks': 'ok', 'cross_session': None})
+            self.assertEqual(ask('inspect', 'nobody')['inspect']['adapter'], 'not_configured')
+            raw = read_private(settings)
+            raw['hooks'].pop('Stop')
+            write_private(settings, encode(raw))
+            report = ask('doctor')['doctor']
+        states = {finding['check']: finding['state'] for finding in report['findings']}
+        self.assertEqual(states, {'adapter': 'fixed', 'hooks': 'fixed', 'session': 'needs_person',
+                                  'cross_session': 'needs_person'})
+        self.assertEqual(report['inspect']['hooks'], 'ok')
+        self.assertEqual(report['inspect']['adapter'], 'connecting')
+        self.assertNotIn('seed', encode(report))
+        with self.assertRaises(Exception):
+            machine.apply_request({'action': 'inspect', 'name': 'worker', 'extra': 1})
 
     def test_interrupted_change_recovers_on_connector_restart(self):
         with patch.object(self.machine, 'sender', side_effect=OSError):
