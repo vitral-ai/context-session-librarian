@@ -334,6 +334,38 @@ inaccessible process identity omits the field.
 Installers must compare it to their actual service PID, not infer service ownership
 from `running`. Status is a point-in-time observation, not a process lease.
 
+### Host environment display association
+
+After enrollment, the installed Host calls `csl sync --home PROFILE
+bind-host-environment --json-stdin`. The bounded (16 KiB), closed request is
+`{schema_version:1, account_id, device_id, expected_binding, binding}`. Account is
+24 lowercase hex characters, device and environment IDs are canonical UUIDs,
+and each binding is either null or `{host_id, environment_id}` (Host ID is
+`host-` followed by 16 lowercase hex characters).
+
+CSL attests the existing collector account/device and compares the current exact
+binding to `expected_binding` under its installation lock. An exact desired-state
+replay succeeds; another current binding returns `host_binding_conflict`. Owner
+or device mismatch refuses before persistence. With a running watcher, its
+existing bounded queue and inherited installation lock serialize the operation
+between passes. Before service start, the command takes that same lock directly;
+contention never bypasses it. Missing profiles are not created.
+
+The separate account/device-bound overlay projects the environment UUID through
+ordinary device registration, preserving the original user `environment` and
+`kind`. It survives same-identity consent and never applies to another owner,
+device or workload registration. The Host verifies live enrollment and revocation
+before changing a link; a revoked Host keeps its historical display association
+until explicit detach or verified replacement. Null detaches the exact previous
+binding. No credentials, consent, checkpoints, selection or writer fences change.
+
+Success is closed JSON `{schema_version:1, device_id, binding, persisted:true,
+published:bool}`. `published:true` requires confirmed normal device registration;
+false means the local binding is saved and an ordinary watcher pass (or exact
+command replay) will retry publication. Errors go to stderr with no success on
+stdout; retryable failures exit 75. Unknown queue outcomes require the same CAS
+request again, never a new identity or implicit detach.
+
 ### Standalone writer mutations with a running watcher
 
 The installed Host uses `csl sync --home PROFILE standalone-writer --json-stdin`

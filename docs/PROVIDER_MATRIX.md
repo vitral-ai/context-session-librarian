@@ -27,6 +27,9 @@ Raw sync uploads transcripts including any secrets they contain. See [sync](SYNC
 and [Antigravity scope and limitations](ANTIGRAVITY.md).
 `sync attest-installation --json` reports this registered local collector's
 server-attested account/device identity without reading or uploading transcripts.
+`sync bind-host-environment --json-stdin` compare-and-sets a personal collector's
+owner-attested Host display association under its installation lock; it preserves
+device identity, user settings, checkpoints, selection and writer fences.
 `sync recover-connect-enrollment --json-stdin` submits a fixed Connect recovery
 proof using the same personal installation. Explicit `--consent` obtains fresh
 browser consent only, preserving sync checkpoints. Neither operation outputs

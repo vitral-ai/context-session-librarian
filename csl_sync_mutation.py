@@ -96,7 +96,10 @@ def submit(state, request):
                         if not isinstance(code, str) or not re.fullmatch(r'[a-z0-9_]{1,64}', code):
                             raise SyncError('writer_outcome_unknown', retryable=True)
                         raise SyncError(code, retryable=answer['retryable'] is True)
-                    if workspace_request(request):
+                    from csl_sync_host_binding import queued as host_binding_request
+                    if host_binding_request(request):
+                        from csl_sync_host_binding import validate_response
+                    elif workspace_request(request):
                         from csl_workspace_response import validate as validate_response
                     else:
                         from csl_standalone_writer import validate_response
@@ -206,7 +209,11 @@ def worker(root):
         with pass_lock(state.root):
             if not valid_envelope(state, envelope): raise SyncError('writer_watch_changed')
             raw_request = envelope['request']
-            if workspace_request(raw_request):
+            from csl_sync_host_binding import queued as host_binding_request
+            if host_binding_request(raw_request):
+                from csl_sync_host_binding import validate_queued, execute
+                request = validate_queued(raw_request)
+            elif workspace_request(raw_request):
                 from csl_workspace import validate_push, validate_fetch
                 from csl_workspace_worker import execute
                 request = (validate_fetch if 'manifest_id' in raw_request else validate_push)(raw_request)
