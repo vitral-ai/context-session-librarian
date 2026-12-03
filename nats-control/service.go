@@ -272,6 +272,15 @@ func (s *Service) control(ctx context.Context, caller, verb string, body []byte)
 	if err != nil {
 		return nil, err
 	}
+	if !agent.conversational() {
+		// Runtime identities make no csl-control requests (their credential is
+		// the exchange's one hour, never renewed). A machine identity may only
+		// renew its own credential.
+		if agent.Kind != KindMachine || verb != "renew" {
+			return nil, forbidden(agent.kind() + " identities cannot use ctl." + verb)
+		}
+		return s.issue(ctx, caller, agent)
+	}
 	switch verb {
 	case "hierarchy":
 		return s.hierarchy(ctx, body)

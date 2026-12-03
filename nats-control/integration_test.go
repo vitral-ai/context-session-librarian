@@ -114,6 +114,43 @@ func TestOperatorMode(t *testing.T) {
 	peer := register("worker-a", "worker")
 	revoked := make(chan struct{})
 	third := register("worker-b", "worker", nats.NoReconnect(), nats.ClosedHandler(func(_ *nats.Conn) { close(revoked) }))
+	// A runtime identity: cli none, no delivery, no mailbox consumer, no coordinators.
+	if raw := admin(map[string]any{"action": "register", "name": "uxv-slot-1", "role": "worker", "cli": "none",
+		"machine": "github", "kind": "runtime"}); !strings.Contains(string(raw), `"jwt"`) {
+		t.Fatalf("runtime registration returned no credential: %s", raw)
+	}
+	if record, _, err := readState[Agent](ctx, service.state, "agent.uxv-slot-1"); err != nil ||
+		record.Kind != KindRuntime || record.Delivery != "" || record.CLI != "none" {
+		t.Fatalf("runtime record: %+v %v", record, err)
+	}
+	if _, err := service.stream.Consumer(ctx, "agent-uxv-slot-1"); !errors.Is(err, jetstream.ErrConsumerNotFound) {
+		t.Fatalf("runtime got a mailbox consumer: %v", err)
+	}
+	// Non-conversation identities: a runtime cannot renew (or use any control verb);
+	// a machine identity may only renew its own credential.
+	if _, err := service.control(ctx, "uxv-slot-1", "renew", []byte(`{}`)); err == nil {
+		t.Fatal("runtime renewed its credential")
+	}
+	admin(map[string]any{"action": "register", "name": "person-luis", "role": "worker", "cli": "none",
+		"machine": "laptop", "kind": "machine"})
+	for _, verb := range []string{"hello", "ensure_consumer", "onboard", "pairs"} {
+		if _, err := service.control(ctx, "person-luis", verb, []byte(`{}`)); err == nil {
+			t.Fatalf("machine identity used ctl.%s", verb)
+		}
+	}
+	if renewed, err := service.control(ctx, "person-luis", "renew", []byte(`{}`)); err != nil {
+		t.Fatalf("machine identity could not renew: %v", err)
+	} else if cred, ok := renewed.(credentials); !ok || cred.JWT == "" {
+		t.Fatalf("machine renew returned %T", renewed)
+	}
+	for _, request := range []map[string]any{
+		{"action": "register", "name": "uxv-slot-2", "role": "worker", "cli": "codex", "machine": "github", "kind": "runtime"},
+		{"action": "register", "name": "uxv-slot-1", "role": "worker", "cli": "none", "machine": "github", "kind": "machine"},
+	} {
+		if raw := fixtureRequest(t, ctx, owner, "csl.vi.ctl.admin.owner", request); strings.Contains(string(raw), `"jwt"`) {
+			t.Fatalf("bad runtime registration accepted: %v %s", request, raw)
+		}
+	}
 	if err := sender.Publish("csl.vi.agent.worker-a.inbox", []byte("forbidden by account permissions")); err != nil {
 		t.Fatal(err)
 	}
@@ -1958,7 +1995,7 @@ func TestOperatorMode(t *testing.T) {
 				t.Fatalf("fork did not complete: %+v", forkResult)
 			}
 			if record, _, err := readState[Agent](ctx, service.state, "agent."+forkName); err != nil ||
-				!slices.Contains(record.Coordinators, "sender") || record.Machine != "fixture" {
+				!slices.Contains(record.Coordinators, "sender") || record.Machine != "fixture" || record.ForkedFrom != name {
 				t.Fatalf("fork did not inherit the source coordinator and machine: %+v", record)
 			}
 			var duplicate enrollmentResult
