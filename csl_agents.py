@@ -438,6 +438,18 @@ def _execute(args):
             raise BridgeError('--retain-secret-findings requires the configured direct SSH move')
         if args.owner_creds or args.delegate_creds or args.confirm_target_closed:
             raise BridgeError('Direct move credentials require --move-config')
+    if args.hub_action == 'pairs' and (args.pair_action or args.mesh or args.each or args.with_):
+        from csl_agents_ops import pairs_command
+        return pairs_command(args)
+    if args.hub_action == 'pairs' and (args.owner_creds or args.delegate_creds):
+        raise BridgeError('Listing pairs uses your own enrollment; drop --owner-creds/--delegate-creds')
+    if args.hub_action in ('coordinator', 'role', 'doctor', 'open'):
+        import csl_agents_ops
+        return getattr(csl_agents_ops, args.hub_action + '_command')(args)
+    if args.hub_action in ('status', 'list') and (args.owner_creds or args.delegate_creds or args.team
+                                                  or args.machine):
+        from csl_agents_ops import status_command
+        return status_command(args)
     if args.hub_action in ('onboard', 'offboard', 'rebind'):
         from csl_nats_enrollment import execute
         return execute(args)
@@ -598,6 +610,9 @@ def add_commands(subparsers, _):
     delivery.add_argument('name', metavar='AGENT')
     delivery.add_argument('delivery', metavar='immediate|grouped:N')
     delivery.add_argument('--delegate-creds', type=Path)
+    from csl_agents_ops import add_commands as add_ops, add_pair_shapes
+    add_pair_shapes(pairs)
+    add_ops(sub)
     latest = sub.add_parser('latest', help='Show the latest message for one or all counterparts.')
     add_options(latest)
     latest.add_argument('name', nargs='?', help='Show only this counterpart.')
@@ -678,6 +693,8 @@ def add_commands(subparsers, _):
         add_options(control)
         if action == 'status':
             control.add_argument('--owner', help='Filter current Hub agents by coordinator.')
+            from csl_agents_ops import add_status_options
+            add_status_options(control)
         if action in ('close', 'complete'):
             control.add_argument('--with', dest='partner', required=action == 'close')
         if action == 'complete':

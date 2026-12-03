@@ -97,6 +97,7 @@ registry. Update implementation, tests and this document in the same change.
 | `related` | supported | not-integrated | not-integrated |
 | `reply` | experimental | experimental | not-integrated |
 | `search` | supported | not-integrated | not-integrated |
+| `secrets` | experimental | experimental | not-integrated |
 | `send` | experimental | experimental | not-integrated |
 | `sessions` | supported | supported | experimental |
 | `share` | supported | supported | not-integrated |

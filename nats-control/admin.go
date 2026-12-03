@@ -3,6 +3,8 @@ package control
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
@@ -99,6 +101,8 @@ func (s *Service) adminAs(ctx context.Context, body []byte, actor string) (respo
 		return s.eraseTenant(ctx, request.Tenant, request.Confirm)
 	case "revoke":
 		return s.revoke(ctx, request.Name)
+	case "role":
+		return s.changeRole(ctx, request.Name, request.Role)
 	case "register":
 		return s.register(ctx, request)
 	case "versions":
@@ -288,4 +292,70 @@ func (s *Service) adminSettings(ctx context.Context, request adminRequest) (any,
 		agent.Delivery = request.Delivery
 	}
 	return agent, writeState(ctx, s.state, "agent."+request.Name, agent, revision)
+}
+
+// changeRole switches an agent between worker and orchestrator in place,
+// keeping its identity, credential and mapping. Credentials carry the role
+// only as a tag, renewed with the next issuance; authorization reads the
+// agent record. An orchestrator that still coordinates agents is not
+// demoted, so no team is left with an invalid coordinator.
+func (s *Service) changeRole(ctx context.Context, name, role string) (any, error) {
+	if role != "worker" && role != "orchestrator" {
+		return nil, invalid("role must be worker or orchestrator")
+	}
+	if err := s.activeAgent(ctx, name); err != nil {
+		return nil, err
+	}
+	agent, revision, err := readState[Agent](ctx, s.state, "agent."+name)
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		return nil, missing("unknown agent")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if agent.Role == role {
+		return agent, nil
+	}
+	if role == "worker" {
+		team, err := s.coordinatedBy(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+		if len(team) > 0 {
+			return nil, forbidden("still coordinator of " + strings.Join(team, ", ") + "; change their coordinator first")
+		}
+	}
+	// A delivery still at the old role's default follows the new role.
+	if agent.Delivery == defaultDelivery(agent.Role) {
+		agent.Delivery = defaultDelivery(role)
+	}
+	agent.Role = role
+	return agent, writeState(ctx, s.state, "agent."+name, agent, revision)
+}
+
+func (s *Service) coordinatedBy(ctx context.Context, coordinator string) ([]string, error) {
+	keys, err := stateKeys(ctx, s.state, "agent.*")
+	if err != nil {
+		return nil, err
+	}
+	var team []string
+	for _, key := range keys {
+		agent, _, err := readState[Agent](ctx, s.state, key)
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		name := strings.TrimPrefix(key, "agent.")
+		if slices.Contains(agent.Coordinators, coordinator) {
+			if active, err := s.deliveryAgent(ctx, name); err != nil {
+				return nil, err
+			} else if active {
+				team = append(team, name)
+			}
+		}
+	}
+	slices.Sort(team)
+	return team, nil
 }
