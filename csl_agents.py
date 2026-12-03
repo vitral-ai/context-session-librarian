@@ -438,6 +438,14 @@ def _execute(args):
             raise BridgeError('--retain-secret-findings requires the configured direct SSH move')
         if args.owner_creds or args.delegate_creds or args.confirm_target_closed:
             raise BridgeError('Direct move credentials require --move-config')
+    if args.hub_action == 'pairs' and (args.pair_action or args.mesh or args.each or args.with_):
+        from csl_agents_ops import pairs_command
+        return pairs_command(args)
+    if args.hub_action == 'pairs' and (args.owner_creds or args.delegate_creds):
+        raise BridgeError('Listing pairs uses your own enrollment; drop --owner-creds/--delegate-creds')
+    if args.hub_action == 'coordinator':
+        from csl_agents_ops import coordinator_command
+        return coordinator_command(args)
     if args.hub_action in ('onboard', 'offboard', 'rebind'):
         from csl_nats_enrollment import execute
         return execute(args)
@@ -598,6 +606,9 @@ def add_commands(subparsers, _):
     delivery.add_argument('name', metavar='AGENT')
     delivery.add_argument('delivery', metavar='immediate|grouped:N')
     delivery.add_argument('--delegate-creds', type=Path)
+    from csl_agents_ops import add_commands as add_ops, add_pair_shapes
+    add_pair_shapes(pairs)
+    add_ops(sub)
     latest = sub.add_parser('latest', help='Show the latest message for one or all counterparts.')
     add_options(latest)
     latest.add_argument('name', nargs='?', help='Show only this counterpart.')
