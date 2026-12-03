@@ -572,6 +572,16 @@ def execute(args):
 
 # --- parser ------------------------------------------------------------------
 
+def split_command(argv):
+    """For `csl secrets ...`, return (argv before the first `--`, the command after it) or (argv, None)."""
+    if '--' not in argv:
+        return argv, None
+    cut = argv.index('--')
+    if 'secrets' not in argv[:cut]:
+        return argv, None
+    return argv[:cut], argv[cut + 1:]
+
+
 def add_commands(sub):
     secrets = sub.add_parser('secrets', help='Use secrets granted to this agent by the csl-secrets service.')
     actions = secrets.add_subparsers(dest='secrets_action', required=True)
@@ -595,7 +605,9 @@ def add_commands(sub):
         sink.add_argument('--stdin', action='store_true', help="Write the value to the child's stdin.")
         sink.add_argument('--file', action='store_true',
                           help='Write a 0600 temp file, pass its path as {} and CSL_SECRET_FILE, delete it after.')
-        parser.add_argument('command', nargs='*', help='-- command and arguments')
+        # The command after `--` is split off before argparse runs (split_command): older argparse
+        # versions cannot place a trailing nargs='*' positional after interleaved options.
+        parser.set_defaults(command=[])
 
     parser = command('list', cmd_list, 'List the secrets granted to you, with their usage; no values.')
     parser.add_argument('--json', action='store_true')
