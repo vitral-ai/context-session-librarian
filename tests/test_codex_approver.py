@@ -31,6 +31,10 @@ class FakePage:
         for index in range(len(value)):
             value[index] = 0
 
+    async def click_account(self, email):
+        self.log.append(('click_account', email))
+        self.index = min(self.index + 1, len(self.pages) - 1)
+
     async def click_text(self, labels):
         self.log.append(('click', labels[0]))
         self.index = min(self.index + 1, len(self.pages) - 1)
@@ -70,18 +74,20 @@ class FakeBrowser:
 
 class FakeSecrets:
     def __init__(self, steps=('password', 'totp')):
-        self.asked, self.steps = [], steps
+        # 'password' means ('openai', 'password'); pairs name other providers.
+        self.asked = []
+        self.steps = {step if isinstance(step, tuple) else ('openai', step) for step in steps}
 
-    def has(self, step):
-        return step in self.steps
+    def has(self, provider, step):
+        return (provider, step) in self.steps
 
     def account(self):
         return 'plan@example.test'
 
-    def value(self, step):
+    def value(self, provider, step):
         # The real PlanSecrets runs a fresh event loop (run_cli -> asyncio.run): that fails on the approver's loop.
         asyncio.run(asyncio.sleep(0))
-        self.asked.append(step)
+        self.asked.append(step if provider == 'openai' else f'{provider}:{step}')
         return bytearray((CANARY_PASSWORD if step == 'password' else '123456').encode())
 
 
@@ -95,6 +101,15 @@ CF_WAIT = ('https://auth.openai.com/codex/device', 'Performing security verifica
 CF_PAGE = ('https://auth.openai.com/codex/device', 'This website uses a security service to protect against malicious '
            'bots. This page is displayed while the website verifies you are not a bot.\nPerformance and Security by '
            'Cloudflare', set())
+G_ID = ('https://accounts.google.com/v3/signin/identifier?continue=x', 'Sign in with Google\nto continue to OpenAI\n'
+        'Email or phone', {"input[type='email']"})
+G_PWD = ('https://accounts.google.com/v3/signin/challenge/pwd', 'Welcome\nEnter your password', {"input[type='password']"})
+G_TOTP = ('https://accounts.google.com/v3/signin/challenge/totp', '2-Step Verification\nGet a verification code from '
+          'the Google Authenticator app', {"input[name='totpPin']"})
+G_CHOOSER = ('https://accounts.google.com/v3/signin/accountchooser', 'Choose an account\nto continue to OpenAI', set())
+G_CONSENT = ('https://accounts.google.com/signin/oauth/id', "You're signing back in to OpenAI", set())
+G_PHONE = ('https://accounts.google.com/v3/signin/challenge/dp', "Verify it's you\nCheck your phone", set())
+OPENAI_EMAIL = ('https://auth.openai.com/log-in', 'Welcome back', {"input[type='email']"})
 DONE = ('https://auth.openai.com/codex/device/done', "You're all set. Return to your terminal.", set())
 
 
@@ -214,7 +229,7 @@ class ApproverTests(unittest.TestCase):
 
     def test_exception_message_never_reaches_target(self):
         class Boom(FakeSecrets):
-            def value(self, step):
+            def value(self, provider, step):
                 raise RuntimeError('page text ' + CANARY_PASSWORD)
         subject = approver.Approver(FakeBrowser([PASSWORD]), Boom(), PROCEDURE, log=lambda record: None)
         result = asyncio.run(subject.handle({'target': 'cx', 'code': CODE, 'request_id': 'r', 'attempt_id': ATTEMPT}))
@@ -225,7 +240,8 @@ class ApproverTests(unittest.TestCase):
         for page in (fake, ('http://auth.openai.com/log-in/password', 'Enter your password', {"input[type='password']"}),
                      ('https://user@auth.openai.com/x', 'Enter your password', {"input[type='password']"})):
             result, log, asked, _ = run([page])
-            self.assertEqual(result, {'state': 'failed', 'message': 'stopped at foreign_host', 'attempt_id': ATTEMPT})
+            self.assertEqual(result['state'], 'failed')  # foreign_host, or no rule matches the lookalike at all
+            self.assertIn(result['message'], ('stopped at foreign_host', 'stopped at unknown_page'))
             self.assertEqual([e for e in log if e[0] in ('fill', 'click')], [])
             self.assertEqual(asked, [])
 
@@ -262,6 +278,64 @@ def run_person(pages, person_wait=600, notify=True):
 
 
 CHECKBOX = ('https://auth.openai.com/codex/device', 'Performing security verification\nVerify you are human', set())
+
+
+class GoogleSignInTests(unittest.TestCase):
+    def test_google_sign_in_then_device_approval(self):
+        result, log, asked, _ = run([OPENAI_EMAIL, G_ID, G_PWD, G_TOTP, G_CONSENT, DEVICE, CONSENT, DONE])
+        self.assertEqual(result['state'], 'approved')
+        fills = [(entry[1].split('/')[2], entry[2]) for entry in log if entry[0] == 'fill']
+        self.assertEqual(fills, [('auth.openai.com', 'plan@example.test'), ('accounts.google.com', 'plan@example.test'),
+                                 ('accounts.google.com', CANARY_PASSWORD), ('accounts.google.com', '123456'),
+                                 ('auth.openai.com', CODE)])
+        self.assertEqual(asked, ['password', 'totp'])  # the stored (openai-tagged) password and code are used
+        self.assertFalse(any(entry[0] == 'screenshot' for entry in log))
+
+    def test_google_secrets_preferred_when_stored(self):
+        result, _, asked, _ = run([G_ID, G_PWD, G_TOTP, DEVICE, CONSENT, DONE],
+                                  steps=('password', 'totp', ('google', 'password'), ('google', 'totp')))
+        self.assertEqual(result['state'], 'approved')
+        self.assertEqual(asked, ['google:password', 'google:totp'])
+
+    def test_account_chooser_picks_the_configured_account(self):
+        result, log, _, _ = run([G_CHOOSER, G_CONSENT, DEVICE, CONSENT, DONE])
+        self.assertEqual(result['state'], 'approved')
+        self.assertIn(('click_account', 'plan@example.test'), log)
+
+    def test_rejected_code_goes_to_the_person_once(self):
+        result, log, asked, _ = run([G_PWD, G_TOTP, G_TOTP, G_TOTP, G_TOTP])
+        self.assertEqual(result['state'], 'person_needed')
+        self.assertIn('google_totp_rejected', result['message'])
+        self.assertEqual(asked, ['password', 'totp'])  # one code only
+        self.assertFalse(any(entry[0] == 'screenshot' for entry in log))  # never on a code page
+
+    def test_slow_code_page_gets_one_re_read(self):
+        result, _, asked, _ = run([G_TOTP, G_TOTP, DEVICE, CONSENT, DONE])
+        self.assertEqual(result['state'], 'approved')
+        self.assertEqual(asked, ['totp'])
+
+    def test_google_device_check_is_person_only(self):
+        result, log, asked, _ = run([G_ID, G_PWD, G_PHONE])
+        self.assertEqual(result['state'], 'person_needed')
+        self.assertIn('google_check', result['message'])
+        self.assertIn(('screenshot', f'/ev/{ATTEMPT}-google_check.png'), log)
+
+    def test_done_text_on_google_is_not_approval(self):
+        page = ('https://accounts.google.com/x', "You're all set. Return to your terminal.", set())
+        result, _, _, _ = run([page])
+        self.assertEqual(result['state'], 'failed')
+        self.assertIn('foreign_host', result['message'])
+
+    def test_openai_rules_never_fire_on_google(self):
+        page = ('https://accounts.google.com/v3/signin/challenge/other', 'Enter the code', {"input[name='code']"})
+        result, log, asked, _ = run([page])
+        self.assertEqual(result['state'], 'failed')
+        self.assertEqual((asked, [e for e in log if e[0] == 'fill']), ([], []))
+
+    def test_no_google_code_secret_goes_to_person(self):
+        result, _, _, _ = run([G_PWD, G_TOTP], steps=('password',))
+        self.assertEqual(result['state'], 'person_needed')
+        self.assertIn('google_totp_no_secret', result['message'])
 
 
 class PersonCheckTests(unittest.TestCase):

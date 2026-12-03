@@ -45,7 +45,7 @@ def load_procedure(path=PROCEDURE):
     return procedure
 
 
-def allowed(procedure, url):
+def allowed(procedure, url, key='allowed_hosts'):
     """True only for https on an exact allowed host: nothing is typed or clicked anywhere else."""
     from urllib.parse import urlsplit
 
@@ -53,7 +53,15 @@ def allowed(procedure, url):
         parts = urlsplit(url or '')
     except ValueError:
         return False
-    return parts.scheme == 'https' and parts.hostname in procedure['allowed_hosts'] and not parts.username
+    hosts = procedure.get(key) or procedure['allowed_hosts']
+    return parts.scheme == 'https' and parts.hostname in hosts and not parts.username
+
+
+def secret_specs(rule):
+    """The rule's [provider, step] choices, in order; a legacy 'step' means the openai secret."""
+    if rule.get('secret_any'):
+        return [tuple(spec) for spec in rule['secret_any']]
+    return [('openai', rule['step'])] if rule.get('step') else []
 
 
 def classify(procedure, url, text, present):
@@ -90,23 +98,25 @@ class PlanSecrets:
 
         reply = kit.Session(self.args).request({'op': 'list'})
         rows = reply.get('secrets') if isinstance(reply, dict) else None
-        return [row for row in rows or [] if isinstance(row, dict) and row.get('provider') == 'openai']
+        return [row for row in rows or [] if isinstance(row, dict)]
 
-    def by_step(self, step):
-        matches = [row for row in self.rows() if row.get('step') == step]
+    def by_step(self, provider, step):
+        matches = [row for row in self.rows() if row.get('provider') == provider and row.get('step') == step]
         if len(matches) != 1:
-            raise BridgeError(f'Expected one openai {step} secret for the approver, found {len(matches)}')
+            raise BridgeError(f'Expected one {provider} {step} secret for the approver, found {len(matches)}')
         return matches[0]
 
-    def has(self, step):
-        """Whether a secret exists for step (dev accounts may have no 2FA, so no totp row)."""
-        return any(row.get('step') == step for row in self.rows())
+    def has(self, provider, step):
+        """Whether a secret exists for provider and step (dev accounts may have no 2FA, so no totp row)."""
+        return any(row.get('provider') == provider and row.get('step') == step for row in self.rows())
 
     def account(self):
-        account = self.by_step('password').get('account')
-        if not isinstance(account, str) or '@' not in account:
-            raise BridgeError('The plan password secret has no account tag')
-        return account
+        for provider in ('openai', 'google'):
+            if self.has(provider, 'password'):
+                account = self.by_step(provider, 'password').get('account')
+                if isinstance(account, str) and '@' in account:
+                    return account
+        raise BridgeError('The plan password secret has no account tag')
 
     def notice(self, notice):
         """login.codex.notice on the approver's own ctl.secrets; csl-secrets relays it to the request's target."""
@@ -114,11 +124,11 @@ class PlanSecrets:
 
         return kit.Session(self.args).request({'op': 'login.codex.notice', **notice})
 
-    def value(self, step):
-        """bytearray value for step (password: get; totp: code); the caller wipes it."""
+    def value(self, provider, step):
+        """bytearray value for provider and step (password: get; totp: code); the caller wipes it."""
         import csl_secrets_kit as kit
 
-        row = self.by_step(step)
+        row = self.by_step(provider, step)
         opened, _ = kit.fetch(kit.Session(self.args), 'code' if step == 'totp' else 'get', row['name'])
         if opened is None:
             raise BridgeError(f'Unexpected pending reply for the {step} secret')
@@ -135,6 +145,9 @@ class Approver:
         self.log = log or (lambda record: print(json.dumps(record, sort_keys=True), file=sys.stderr, flush=True))
         self.evidence, self.clock = evidence, clock
         self.lock, self.attempt_id = asyncio.Lock(), None
+        # Pages where a password or code is typed: never screenshotted.
+        self.secret_kinds = {page['kind'] for page in procedure['pages']
+                             if page.get('action') in ('fill_secret', 'fill_code')}
 
     async def handle(self, request):
         started = self.clock()
@@ -168,7 +181,7 @@ class Approver:
     async def run(self, code, request_id, started):
         page = await self.browser.open(self.procedure['start_url'])
         try:
-            seen, rereads, person_asked = [], 0, False
+            seen, rereads, person_asked, coded, graced = [], 0, False, set(), set()
             for _ in range(MAX_STEPS):
                 if self.clock() - started > REPLY_WITHIN + (self.person_wait if person_asked else 0):
                     return 'failed', 'timeout'
@@ -180,7 +193,8 @@ class Approver:
                     continue
                 kind = rule['kind'] if rule else 'unknown_page'
                 seen.append(kind)
-                if rule and rule.get('outcome') == 'approved' and not allowed(self.procedure, await page.url()):
+                if rule and rule.get('outcome') == 'approved' and not allowed(self.procedure, await page.url(),
+                                                                              'approved_hosts'):
                     # A done page on a foreign host is not a success.
                     await self.keep_evidence(page, request_id, 'foreign_host')
                     return 'failed', 'foreign_host'
@@ -213,10 +227,26 @@ class Approver:
                 if seen.count(kind) > 2:
                     await self.keep_evidence(page, request_id, kind)
                     return 'failed', f'{kind}_repeated'
-                if rule.get('step') and not await asyncio.to_thread(self.secrets.has, rule['step']):
-                    # No stored secret for this step (e.g. 2FA on an account without a totp row): a person decides.
+                if kind in coded:
+                    # One code per page: the same page back after a code means it was rejected (one short re-read).
+                    if kind not in graced:
+                        graced.add(kind)
+                        seen.pop()
+                        await page.pause(REREAD_SECONDS)
+                        continue
+                    await self.keep_evidence(page, request_id, kind)
+                    return 'person_needed', f'{kind}_rejected'
+                spec = None
+                for choice in secret_specs(rule):
+                    if await asyncio.to_thread(self.secrets.has, *choice):
+                        spec = choice
+                        break
+                if secret_specs(rule) and spec is None:
+                    # No stored secret for this page (e.g. 2FA on an account without a totp row): a person decides.
                     return 'person_needed', f'{kind}_no_secret'
-                await self.act(page, rule, code)
+                await self.act(page, rule, code, spec)
+                if rule['action'] == 'fill_code':
+                    coded.add(kind)
                 await page.settle(PAGE_SETTLE)
             return 'failed', 'too_many_steps'
         finally:
@@ -275,11 +305,14 @@ class Approver:
                 return True
         return False
 
-    async def act(self, page, rule, code):
+    async def act(self, page, rule, code, spec=None):
         selector = next((s for s in rule.get('selector_any', []) if page.present_now(s)), None)
         action = rule['action']
         if action == 'click':
             await page.click_text(rule['submit_text'])
+            return
+        if action == 'click_account':
+            await page.click_account(await asyncio.to_thread(self.secrets.account))
             return
         if selector is None:
             raise BridgeError(f'No input on {rule["kind"]}')
@@ -288,7 +321,7 @@ class Approver:
         elif action == 'fill_account':
             await page.fill(selector, bytearray((await asyncio.to_thread(self.secrets.account)).encode('utf-8')))
         elif action in ('fill_secret', 'fill_code'):
-            value = await asyncio.to_thread(self.secrets.value, rule['step'])
+            value = await asyncio.to_thread(self.secrets.value, *spec)
             try:
                 await page.fill(selector, value)
             finally:
@@ -298,7 +331,7 @@ class Approver:
 
     async def keep_evidence(self, page, request_id, kind):
         # Never screenshot the pages where the password or code is typed.
-        if self.evidence and not kind.startswith(('login_password', 'login_totp')):
+        if self.evidence and kind.removesuffix('_rejected') not in self.secret_kinds:
             try:
                 await page.screenshot(Path(self.evidence) / f'{self.attempt_id}-{kind}.png')
             except Exception:
@@ -346,6 +379,16 @@ class PlaywrightPage:
                 await button.first.click()
                 return
         raise BridgeError('No matching button')
+
+    async def click_account(self, email):
+        """Pick the configured account in Google's chooser (exact match only)."""
+        quoted = json.dumps(email)
+        entry = self.page.locator(f'[data-identifier={quoted}], [data-email={quoted}]')
+        if not await entry.count():
+            entry = self.page.get_by_text(email, exact=True)
+        if not await entry.count():
+            raise BridgeError('The configured account is not in the chooser')
+        await entry.first.click()
 
     async def pause(self, seconds):
         await self.page.wait_for_timeout(seconds * 1000)
