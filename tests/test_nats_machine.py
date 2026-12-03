@@ -647,6 +647,20 @@ class MachineTests(unittest.TestCase):
         self.assertEqual((refused['state'], refused['step'], refused['rolled_back']), ('failed', 'sender_routes', True))
         self.assertFalse((self.root / 'creds' / 'laptop-other.creds').exists())
 
+    def test_discard_issued_stops_a_started_fork_session(self):
+        from csl_nats_machine import discard_issued, install_issued
+
+        self.store.close()
+        session = str(uuid.uuid4())
+        with patch('csl_bridge_claude_notify.endpoint', return_value='1:100'):
+            self.assertEqual(install_issued(self.metadata, self.config, 'laptop-fork', 'claude', session, 'j', 's')['state'],
+                             'ready')
+        started = subprocess.CompletedProcess([], 0, stdout=f'/usr/bin/claude --resume {session}\n')
+        with patch('shutil.which', return_value='/usr/bin/tmux'), patch('subprocess.run', return_value=started) as run:
+            self.assertEqual(discard_issued(self.metadata, self.config, 'laptop-fork'), [])
+        self.assertTrue(any(call.args[0][-1] == 'kill-server' and 'laptop-fork' in call.args[0] for call in run.call_args_list))
+        self.assertNotIn('laptop-fork', read_private(self.config)['agents'])
+
     def test_failed_issued_install_leaves_nothing_behind(self):
         from csl_nats_machine import install_issued
 
