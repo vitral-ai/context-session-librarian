@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.23
+
+- Send the exact source writer generation on standalone handoff release. An
+  adopted source can release to the targeted device without a false writer_fenced
+  refusal. Acquire, readback and the Registry authority checks are unchanged.
+- Include the inherited approver response-expiry and Google sign-in procedure
+  updates: 20-minute answer validity, per-rule secret selection, one value per
+  page, and Host-prefixed device-code matching.
+
 ## 0.5.22
 
 - Replace superseded v0.5.21; do not install that release. Preserve its collector

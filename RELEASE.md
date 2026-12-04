@@ -8,6 +8,20 @@ The version records below refer to their original published tags, which are unch
 
 ## Version records
 
+### v0.5.23 — standalone handoff release writer header
+
+Standalone handoff release sends the validated source writer generation in
+`X-Vitral-Session-Writer`, matching the Registry's existing source fence. This
+repairs adopted-source release without changing acquire, readback, request
+identity or credentials. The release also includes protected #337/#338 approver
+updates: 20-minute answer validity, Google sign-in handling, per-rule secrets,
+one value per page and Host-prefixed device-code matching.
+
+Upgrade a retained install from its exact archive using the original prefix;
+profiles, selection, checkpoints and writer fences are preserved. Verify the
+exact installed version and binding/workspace/Resume help. v0.5.21 remains
+superseded and must not be installed. Host pairing and rollout are separate.
+
 ### v0.5.22 — collector Host association and isolated login notices
 
 Supersedes v0.5.21, which must not be installed. The inherited Codex login notice
