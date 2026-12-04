@@ -4,6 +4,7 @@ import argparse
 import gzip
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -60,12 +61,15 @@ def build():
     for name in FILES:
         shutil.copy2(HERE / name, args.out / name)
     (args.out / "csl.tar.gz").write_bytes(gzip.compress(archive, mtime=0))
-    (args.out / "machine.json").write_text(json.dumps({
+    config = {
         "machine": args.machine, "client": args.client, "agent": args.agent,
         "coordinator": args.coordinator, "pairs": sorted(set(args.pair)), "tenant": args.tenant,
         "servers": [args.east, args.north], "version": f"{version}+{args.revision}",
         "bundled_ca": ca is not None,
-    }, indent=2) + "\n")
+    }
+    descriptor = os.open(args.out / "machine.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w") as stream:
+        stream.write(json.dumps(config, indent=2) + "\n")
     names = [*FILES, "csl.tar.gz", "machine.json"]
     if ca is not None:
         (args.out / "ca.pem").write_bytes(ca)

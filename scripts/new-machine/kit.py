@@ -159,6 +159,19 @@ def active(unit):
     return ctl("is-active", "--quiet", unit, check=False).returncode == 0
 
 
+def sender_routes_path():
+    # Stock Claude hooks use this file when launched without a CSL environment.
+    return CONFIG / "sender-routes.json"
+
+
+def verify_sender_route(agent):
+    routes = sender_routes_path()
+    if os.path.lexists(routes):
+        existing = json.loads(private(routes).read_text())["senders"].get(agent)
+        if existing is not None and existing != str(ADAPTER):
+            raise KitError(f"The agent already has a different local CSL sender route: {agent}")
+
+
 def prepare():
     if os.path.lexists(ROOT):
         load_plan()
@@ -170,6 +183,7 @@ def prepare():
     if not codex:
         raise KitError("Install Codex and make it available on PATH")
     config = json.loads((KIT / "machine.json").read_text())
+    verify_sender_route(config["agent"])
     if config["client"] == "claude" and not shutil.which("claude"):
         raise KitError("Install Claude Code and make it available on PATH")
     codex_home = Path(os.environ.get("CODEX_HOME", HOME / ".codex")).expanduser().absolute()
@@ -216,7 +230,7 @@ def prepare():
             "machine": config["machine"], "credentials": str(CREDS),
             "credentials_dir": str(ROOT / "credentials"), "mailbox_dir": str(ROOT / "mailboxes"),
             "claude_configs": [plan["claude_home"]] if config["client"] == "claude" else [],
-            "sender_routes": str(ROOT / "senders.json"), "launcher": str(RELEASE / "csl"),
+            "sender_routes": str(sender_routes_path()), "launcher": str(RELEASE / "csl"),
         })
         csl("bridge", "--home", ROOT / "bridge", "init", "--id", "machine-kit",
             "--runtime-socket", plan["socket"], stdout=subprocess.DEVNULL)
@@ -311,6 +325,7 @@ async def broker_check():
 def finish(jwt, digest):
     plan = load_plan()
     verify_units(plan)
+    verify_sender_route(plan["kit"]["agent"])
     check_runtime_path(plan)
     subprocess.run([PYTHON, Path(__file__).resolve(), "_jwt", jwt, digest], check=True, timeout=15)
     subprocess.run([PYTHON, Path(__file__).resolve(), "_broker"], check=True, timeout=18)

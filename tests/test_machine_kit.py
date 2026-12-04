@@ -3,13 +3,17 @@ import copy
 import gzip
 import importlib.util
 import json
+import os
+import stat
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+from types import SimpleNamespace
+from uuid import uuid4
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 REPO = Path(__file__).resolve().parents[1]
 SCRIPTS = REPO / "scripts/new-machine"
@@ -36,12 +40,18 @@ class MachineKitTests(unittest.TestCase):
             for client in ("codex", "claude"):
                 with self.subTest(client=client):
                     out = Path(directory) / client
-                    subprocess.run(
-                        [sys.executable, scripts / "build.py", "--revision", revision,
-                         "--machine", "seb-fedora", "--client", client, "--agent", "seb-secrets",
-                         "--coordinator", "secrets-fork", "--pair", "secrets-fork", "--out", out],
-                        check=True, capture_output=True,
-                    )
+                    mask = os.umask(0o022)
+                    try:
+                        subprocess.run(
+                            [sys.executable, scripts / "build.py", "--revision", revision,
+                             "--machine", "seb-fedora", "--client", client, "--agent", "seb-secrets",
+                             "--coordinator", "secrets-fork", "--pair", "secrets-fork", "--out", out],
+                            check=True, capture_output=True,
+                        )
+                    finally:
+                        os.umask(mask)
+                    if os.name == "posix":
+                        self.assertEqual(stat.S_IMODE((out / "machine.json").stat().st_mode), 0o600)
                     subprocess.run(["sha256sum", "--strict", "-c", "SHA256SUMS"],
                                    cwd=out, check=True, capture_output=True)
                     self.assertEqual(gzip.decompress((out / "csl.tar.gz").read_bytes()), archive)
@@ -102,3 +112,48 @@ class MachineKitTests(unittest.TestCase):
                 KIT.verify_units({"codex": "/usr/bin/codex", "codex_home": "/owner/.codex"})
             ctl.assert_not_called()
             self.assertEqual(foreign.read_text(), "unrelated unit")
+
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux connector lock")
+    def test_claude_offline_boundary_resolves_standard_sender_routes(self):
+        if importlib.util.find_spec("nats") is None:
+            self.skipTest("optional NATS SDK unavailable")
+        from csl_bridge_store import Store
+        from csl_nats import ClaudeInbox
+        from csl_nats_claude_fallback import surface_offline
+        from csl_nats_machine import Machine
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            bridge = root / "bridge"
+            mailbox = root / "mailbox"
+            adapter = root / "adapter.json"
+            creds = root / "agent.creds"
+            session = str(uuid4())
+            original = {"senders": {"other-agent": str(root / "other.json")},
+                        "nats_recipients": ["other-agent"]}
+            with patch.object(KIT, "CONFIG", root):
+                routes = KIT.sender_routes_path()
+            KIT.write_json(routes, original)
+            KIT.write(creds, b"synthetic fixture, never used")
+            KIT.write_json(adapter, {
+                "tenant": "vi", "servers": ["tls://example.invalid:4222"], "cafile": "unused",
+                "connector_home": str(bridge),
+                "agents": {"claude-agent": {"credentials": str(creds), "session": session, "cli": "claude",
+                                            "mailbox_home": str(mailbox), "claude_config": str(root / "profile")}},
+            })
+            Store(bridge, create=True).close()
+            store = Store(mailbox, create=True)
+            self.addCleanup(store.close)
+            with store.transaction() as db:
+                db.execute("INSERT INTO agents VALUES (?,?)", ("claude-agent", session))
+            inbox = ClaudeInbox(store, "vi", "claude-agent", session)
+            machine = SimpleNamespace(routes=routes, receivers=SimpleNamespace(path=adapter))
+            Machine.sender(machine, "claude-agent", True)
+            with patch("csl_agents.SENDER_ROUTES", routes), patch.dict(os.environ):
+                os.environ.pop("CSL_NATS_CONFIG", None)
+                with patch("csl_nats_claude_fallback.pull_at_boundary", new_callable=AsyncMock) as pull:
+                    self.assertTrue(surface_offline(inbox, 1, Mock()))
+                self.assertEqual(pull.await_args.args[2], adapter)
+            Machine.sender(machine, "claude-agent", False)
+            self.assertEqual(json.loads(routes.read_text()), original)
