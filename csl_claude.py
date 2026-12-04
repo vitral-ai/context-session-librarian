@@ -18,11 +18,14 @@ def projects():
 
 
 def target_path(sid, cwd):
+    from csl_sync_fs import extended_path
     # The CLI's project directory override takes precedence over path encoding.
     project = os.environ.get("CLAUDE_CODE_PROJECT_DIR_NAME") or re.sub(r"[^A-Za-z0-9]", "-", str(cwd))
     if project in (".", "..") or "/" in project or "\\" in project:
         raise ValueError("Invalid CLAUDE_CODE_PROJECT_DIR_NAME")
-    return projects() / project / f"{sid}.jsonl"
+    # Match provider_home's Win32 namespace before containment checks and writes.
+    # Do not resolve the destination: callers must still inspect reparse points.
+    return extended_path(projects() / project / f"{sid}.jsonl")
 
 
 def paths():

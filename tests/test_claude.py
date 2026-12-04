@@ -35,7 +35,7 @@ def fixture(sid, cwd="/sender/project"):
 class ClaudeTransferTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.home = self.root / "claude"
         self.codex = self.root / "codex"
         self.cwd = self.root / "recipient project"
@@ -77,7 +77,13 @@ class ClaudeTransferTests(unittest.TestCase):
         result = self.cli("import", self.bundle, "--cwd", self.cwd)
         path, = self.imports()
         rows = [json.loads(line) for line in path.read_text().splitlines()]
-        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        if os.name != "nt":
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        from csl_sync_providers import provider_home
+        with patch.dict(os.environ, self.env):
+            installed = transfer.installed_path(path.stem, self.cwd, "claude", None)
+            installed.relative_to(provider_home("claude"))
+            self.assertEqual(installed.read_bytes(), path.read_bytes())
         self.assertNotEqual(path.stem, self.sid)
         self.assertEqual(rows[1]["parentUuid"], rows[0]["uuid"])
         self.assertEqual(rows[2]["leafUuid"], rows[1]["uuid"])

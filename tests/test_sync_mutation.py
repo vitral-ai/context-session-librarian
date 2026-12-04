@@ -348,6 +348,62 @@ class HandoffHTTPTests(unittest.TestCase):
             self.assertNotIn('X-Vitral-Session-Writer', headers)
 
 
+class NativeDestinationTests(unittest.TestCase):
+    def test_claude_target_shares_provider_namespace_without_changing_project_or_uuid(self):
+        import csl_claude
+        from csl_resume import safe_destination
+        from csl_sync_fs import extended_path
+        from csl_sync_providers import provider_home
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()/'claude'
+            with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR':str(root),
+                                       'CLAUDE_CODE_PROJECT_DIR_NAME':'fixture-project'}):
+                target = csl_claude.target_path(request()['native_id'],Path(directory))
+                expected = extended_path(root/'projects'/'fixture-project'/(request()['native_id']+'.jsonl'))
+                self.assertEqual(target, expected)
+                self.assertFalse(target.exists())
+                safe_destination(target,provider_home('claude'))
+                self.assertEqual(target.relative_to(provider_home('claude')).parts,
+                                 ('projects','fixture-project',request()['native_id']+'.jsonl'))
+                if os.name == 'nt':
+                    self.assertTrue(str(target).startswith('\\\\?\\'))
+                    # This is the exact ordinary/extended mismatch of the old code.
+                    with self.assertRaises(ValueError):
+                        (root/'projects'/'fixture-project'/target.name).relative_to(provider_home('claude'))
+                else:
+                    self.assertEqual(target,root/'projects'/'fixture-project'/target.name)
+                with self.assertRaisesRegex(SyncError,'native_destination_conflict'):
+                    safe_destination(extended_path(Path(directory)/'outside'/target.name),provider_home('claude'))
+                if os.name == 'nt':
+                    other_drive = 'Z' if root.drive[0].upper() != 'Z' else 'Y'
+                    with self.assertRaisesRegex(SyncError,'native_destination_conflict'):
+                        safe_destination(Path(other_drive+':\\outside\\session.jsonl'),provider_home('claude'))
+
+    def test_claude_destination_keeps_reparse_ancestor_visible(self):
+        import csl_claude
+        from csl_resume import safe_destination
+        from csl_sync_providers import provider_home
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()/'claude'; outside = Path(directory)/'outside'
+            (root/'projects').mkdir(parents=True); outside.mkdir()
+            redirect = root/'projects'/'redirect'
+            if os.name == 'nt':
+                subprocess.run(['cmd.exe','/d','/c','mklink','/J',str(redirect),str(outside)],
+                               check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            else:
+                redirect.symlink_to(outside,target_is_directory=True)
+            try:
+                with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR':str(root),
+                                           'CLAUDE_CODE_PROJECT_DIR_NAME':'redirect'}):
+                    target = csl_claude.target_path(request()['native_id'],Path(directory))
+                    with self.assertRaisesRegex(SyncError,'native_destination_conflict'):
+                        safe_destination(target,provider_home('claude'))
+                    self.assertEqual(list(outside.iterdir()),[])
+            finally:
+                if os.name == 'nt': redirect.rmdir()
+                else: redirect.unlink()
+
+
 class OperationTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
@@ -456,10 +512,14 @@ class OperationTests(unittest.TestCase):
         self.assertTrue(all(c[0]=='GET' for c in self.calls))
 
     def package(self):
-        raw = (json.dumps(dict(type='session_meta',payload=dict(id=self.q['native_id'],cwd=str(self.root))))+'\n').encode()
+        record = (dict(type='user', sessionId=self.q['native_id'], uuid=str(uuid.uuid4()),
+                       message=dict(role='user', content='synthetic transfer'))
+                  if self.q['provider'] == 'claude' else
+                  dict(type='session_meta',payload=dict(id=self.q['native_id'],cwd=str(self.root))))
+        raw = (json.dumps(record)+'\n').encode()
         member = 'sessions/'+self.q['native_id']+'/main.jsonl'
         manifest = dict(format='codex-session-librarian',version=3,mode='raw',created_at='2026-12-02T12:00:00Z',
-            sessions=[dict(id=self.q['native_id'],provider='codex',primary=member,files=[
+            sessions=[dict(id=self.q['native_id'],provider=self.q['provider'],primary=member,files=[
                 dict(file=member,relative_path='session.jsonl',file_key='main',role='transcript',bytes=len(raw),sha256=hashlib.sha256(raw).hexdigest())])])
         self.q['manifest_sha256'] = writer.manifest_digest(manifest)
         output = io.BytesIO()
@@ -467,6 +527,36 @@ class OperationTests(unittest.TestCase):
             archive.writestr('manifest.json',json.dumps(manifest)); archive.writestr(member,raw)
         self.package_bytes = output.getvalue()
         return raw
+
+    def stage_absent_provider_destination(self, provider):
+        from csl_sync_fs import extended_path
+        from csl_sync_providers import _resolve
+        self.transfer('stage')
+        self.q['provider'] = self.row['provider'] = provider
+        raw = self.package()
+        self.call('POST','/writer/handoff/release',body=writer.handoff_body(self.q))
+        self.row['writer']['state'] = 'released'
+        # Model provider_home's existing canonicalization, including 8.3 temp aliases.
+        root = extended_path((self.root/'native').resolve())
+        with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR':str(self.root/'native')}), \
+                patch('csl_sync_providers.provider_home', return_value=root):
+            self.assertFalse(root.exists())
+            self.assertEqual(writer.execute(self.state,self.q)['state'],'staged')
+            _, path = _resolve(provider, self.q['native_id'], None)
+            self.assertTrue(path.is_relative_to(root))
+            self.assertEqual(path.read_bytes(),raw)
+            self.assertEqual(path.stem[-36:],self.q['native_id'])
+            before = list(self.calls)
+            self.assertEqual(writer.execute(self.state,self.q)['state'],'staged')
+            self.assertEqual(self.download_count,1)
+            self.assertEqual(sum(c[0]=='POST' for c in self.calls),sum(c[0]=='POST' for c in before))
+            self.assertEqual(path.read_bytes(),raw)
+
+    def test_claude_stage_absent_destination_same_id_bytes_and_replay(self):
+        self.stage_absent_provider_destination('claude')
+
+    def test_codex_stage_absent_destination_control(self):
+        self.stage_absent_provider_destination('codex')
 
     def download(self, path, output, limit, *, headers=None):
         from urllib.parse import parse_qs, urlsplit

@@ -58,6 +58,9 @@ jobs:
         run: python -m unittest discover -s tests -p test_sync_host_binding.py -v
       - name: Verify native watcher mutation serialization
         run: python -m unittest discover -s tests -p test_sync_mutation.py -v
+      - name: Verify Claude transfer and explicit same-ID import paths
+        working-directory: tests
+        run: python -m unittest test_claude.ClaudeTransferTests.test_native_roundtrip_preserves_messages_and_remaps_graph test_sync_writer.WriterTests.test_fresh_destination_keeps_native_id_and_bytes_without_prior_process_receipt test_sync_writer.WriterTests.test_failed_publish_keeps_fence_and_exact_retry_does_not_reacquire -v
       - name: Preserve synced checkpoints while the Host holds the native lock
         working-directory: tests
         run: python -m unittest test_sync.SyncTests.test_native_contention_preserves_synced_checkpoint_on_both_pass_paths test_sync.SyncTests.test_contention_checkpoint_still_requires_exact_native_bytes_for_resume test_sync.SyncTests.test_post_acquisition_busy_and_unsynced_contention_keep_normal_error_handling -v
