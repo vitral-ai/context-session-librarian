@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.24
+
+- Normalize computed Claude destinations to the Windows extended-path namespace
+  before existing containment and reparse checks. Cross-device staging and
+  explicit same-ID import can create an absent destination under the configured
+  Claude home without a false native_destination_conflict. Preserve the native
+  UUID, bytes and exact-request replay; generic Claude transfers share the fix.
+
 ## 0.5.23
 
 - Send the exact source writer generation on standalone handoff release. An
