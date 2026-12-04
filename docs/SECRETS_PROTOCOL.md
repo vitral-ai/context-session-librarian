@@ -121,17 +121,25 @@ csl-secrets then publishes the final `{"v": 1, "request_id": ..., "state":
 waits at most 15 minutes. A malformed code is `bad_request`.
 
 Person check: when OpenAI shows a Cloudflare check (`security_wait` that does not clear,
-or `captcha`) and the approver runs with `--person-wait`, it keeps the page open in its
-headful browser (Xvfb on the approver VM) and logs `codex_person_check`. It sends one
+or `captcha`) and the approver runs with `--person-wait`, it hands the page to a person:
+it closes its Playwright browser entirely and opens a plain Chromium (no automation flags,
+no debugging pipe) at that URL on the Xvfb display, with its own profile (`<profile>-person`),
+and logs `codex_handoff`. It sends one
 `{"v": 1, "op": "login.codex.notice", "request_id", "attempt_id", "page", "wait_seconds", "account?"}` on its own
 `csl.<tenant>.ctl.secrets.<approver>`. csl-secrets accepts it only from the approver
 identity and for a pending `request_id`, relays
 `{"v": 1, "request_id", "state": "person_wait", "page", "account", "wait_seconds", "hint"}` to that request's
 inbox subject, and replies `{"ok": true}`. The kit prints the notice and sends an urgent CSL
 message to comms-orchestrator (`--notify` to change; phase D routes it to Luis's person channel) and keeps waiting for the
-final reply. The person views the approver's browser through an SSH tunnel and completes
-the check. The approver only reads the page, then carries on by itself; if the check is
-still there when the wait ends, the reply is `person_needed` ("not completed in time").
+final reply. The person views the plain browser through an SSH tunnel and finishes the
+sign-in and the code approval there, then closes the window. The approver only watches
+from outside (is the process running) and replies `person_needed` ("a person took over");
+the kit then gives codex 20 seconds and exits 0 if codex signed in. If the window is still
+open when the wait ends, it is closed and the reply is `person_needed` ("not completed in
+time"). `--reattach-after-check` (off, pending Luis) shares the profile instead and lets the
+approver go on in its own browser once a fresh `cf_clearance` row appears in the cookie
+store (read without values); a second check gets one more hand-off in the same window, a
+third ends with `reattach_rechallenge`.
 csl-secrets' `approver_timeout` must cover the person wait plus the normal run (15m); the
 kit waits 16 minutes.
 
