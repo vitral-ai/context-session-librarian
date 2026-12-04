@@ -6,7 +6,7 @@ Use this runbook on the trusted DEV owner workstation. The kit recipient generat
 
 - Verify public TLS against the host system trust store. DEV native NATS uses `tls://csl-nats-dev-primary.eastus2.cloudapp.azure.com:4222` first and `tls://csl-nats-dev-secondary.northeurope.cloudapp.azure.com:4222` as fallback. TLS on port 443 is independently available. Fedora uses its system CA bundle at `/etc/pki/tls/certs/ca-bundle.crt`. System trust updates can change the file digest.
 - Check the active and standby control provisioning requesters for an exact publish grant on `csl.vi.adapter.<machine>.provision` and the reserved reply subscription `_INBOX.csl.vi.csl-control.provision.>`. Preserve existing machine grants explicitly. A new label that passes server syntax validation still requires requester authorization for that label. Use the separately reviewed requester rollout if the exact grant is missing.
-- Check the final pair policy against the reviewed controller. Current owner enrollment automatically grants a bidirectional coordinator pair as well as the requested pairs. Current coordinator updates can also create that pair. A coordinator who is outside the approved peer list blocks use of this enrollment path. For `seb-fedora`, the coordinator is `comms-orchestrator` and the only approved peer is `secrets-fork`, so hold enrollment until a reviewed server path can satisfy both together.
+- Check the final pair policy against the reviewed controller. Current owner enrollment automatically grants a bidirectional coordinator pair as well as the requested pairs. Current coordinator updates can also create that pair. A coordinator who is outside the approved peer list blocks use of this enrollment path. For `seb-fedora`, the coordinator and sole approved peer are both `secrets-fork`. Do not add a pair for `comms-orchestrator`.
 
 ## Issue the machine JWT
 
@@ -34,7 +34,7 @@ Return the signed public JWT file and its SHA-256 to the recipient. The recipien
 
 ## Enroll and verify after the gates pass
 
-Verify one active machine handler on the exact provisioning subject and a standby that will take over through the kit's existing singleton mechanism. Run with the approved owner credential in place. Set `PAIRS` to the comma-separated approved peers.
+Verify one active machine handler on the exact provisioning subject and a standby that will take over through the kit's existing singleton mechanism. Run with the approved owner credential in place. Set `PAIRS` to the comma-separated approved peers. For the first installation set `MACHINE=seb-fedora`, `AGENT=seb-secrets`, `CLIENT=codex`, `COORDINATOR=secrets-fork`, and `PAIRS=secrets-fork`.
 
 ```bash
 csl agents onboard "$AGENT" --machine "$MACHINE" --cli "$CLIENT" \

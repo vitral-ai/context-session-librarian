@@ -39,7 +39,7 @@ class MachineKitTests(unittest.TestCase):
                     subprocess.run(
                         [sys.executable, scripts / "build.py", "--revision", revision,
                          "--machine", "seb-fedora", "--client", client, "--agent", "seb-secrets",
-                         "--coordinator", "comms-orchestrator", "--pair", "secrets-fork", "--out", out],
+                         "--coordinator", "secrets-fork", "--pair", "secrets-fork", "--out", out],
                         check=True, capture_output=True,
                     )
                     subprocess.run(["sha256sum", "--strict", "-c", "SHA256SUMS"],
@@ -49,7 +49,7 @@ class MachineKitTests(unittest.TestCase):
                     self.assertEqual(config["client"], client)
                     self.assertEqual(config["machine"], "seb-fedora")
                     self.assertEqual(config["agent"], "seb-secrets")
-                    self.assertEqual(config["coordinator"], "comms-orchestrator")
+                    self.assertEqual(config["coordinator"], "secrets-fork")
                     self.assertEqual(config["pairs"], ["secrets-fork"])
                     self.assertEqual(set(p.name for p in out.iterdir()), {
                         "README.md", "OWNER.md", "install.sh", "uninstall.sh", "kit.py",

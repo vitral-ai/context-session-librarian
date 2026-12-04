@@ -8,13 +8,13 @@ whose owner has approved full-access Codex operation.
 ## Build a kit
 
 From a reviewed repository checkout, run the builder against an approved full
-release commit. This example describes the first machine. Its two live owner
-gates are listed in [OWNER.md](OWNER.md).
+release commit. This example describes the first machine. Its live owner
+gate is listed in [OWNER.md](OWNER.md).
 
 ```bash
 python3 scripts/new-machine/build.py --revision "$RELEASE_COMMIT" \
   --machine seb-fedora --client codex --agent seb-secrets \
-  --coordinator comms-orchestrator --pair secrets-fork --out ./seb-fedora-kit
+  --coordinator secrets-fork --pair secrets-fork --out ./seb-fedora-kit
 ```
 
 Select `codex` or `claude` and repeat `--pair` for additional approved peers.
@@ -51,8 +51,8 @@ shell startup files are untouched.
 
 ## 2. Activate with the owner-issued JWT
 
-Wait for the owner to clear the requester and pair-policy gates in the
-owner runbook. Obtain the signed JWT file and its digest through the approved
+Wait for the owner to verify the requester ACL and approved pair policy in
+the owner runbook. Obtain the signed JWT file and its digest through the approved
 private file handoff. Keep the pending seed, JWT and assembled credentials
 out of chat and CSL messages. Put the JWT in a private file you own and make
 it mode 0600. Close any existing Codex app-server using its normal owner
