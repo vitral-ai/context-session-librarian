@@ -74,6 +74,47 @@ consent also retains its private-file handoff. Neither flow prints tokens.
 Guided setup can save its chosen upload policy with `sync configure --selection`
 before sign-in to avoid the fresh interactive policy prompt.
 
+### Approval from another device
+
+Add `--device-code` to the same `sync --home STATE sign-in` command on a machine
+without a local browser. The personal collector client must permit RFC 8628 and
+discovery must advertise `device_authorization_endpoint`; workload collector
+clients are not interchangeable. CSL prints the COLLECTOR verification URL and
+user code on stderr. Open that URL on another device and enter the code for the
+same upload consent. No callback port or SSH forward is needed. Device codes
+and tokens are never printed. Approval uses the same private credential file,
+profile device ID, consent scopes and normal registration path.
+
+On Linux with no `DISPLAY`, `WAYLAND_DISPLAY` or explicit `BROWSER`, CSL selects
+device approval automatically when discovery advertises it. If that initial request
+is definitively refused as unauthorized for the client before a code is issued,
+automatic mode falls back to PKCE; explicit `--device-code` fails instead.
+No poll or ambiguous failure starts a second approval. `--manual-browser`
+or a nonzero `--callback-port` preserves loopback. Windows and macOS keep browser
+PKCE as the default; use `--device-code` explicitly for headless setup. Polling
+honors the advertised interval (default five seconds), adds five seconds on
+`slow_down`, backs off on transport timeouts, and stops on denial or expiry.
+`--sign-in-timeout` caps the wait; expiry prints an exact retry command.
+
+Installers can add `--reuse-existing` to verify a valid enabled sign-in before
+asking for consent. Reuse requires exact registry/discovery URLs, client ID,
+scope, audience, label, kind and configured environment. It refreshes if needed
+and validates owner/device with the issuer, also while watch runs. It preserves
+checkpoints, selection, registration and the Host environment overlay. Network,
+profile or owner errors fail closed without a new consent prompt. A missing,
+disabled or locally revoked sign-in follows the requested approval flow.
+`--expected-account-id ACCOUNT` (24 lowercase hex) refuses approval/reuse by a
+different owner. Use the enrolled Host's verified owner when available; first
+Host enrollment still verifies the collector owner after approval.
+
+Successful device approval/reuse JSON includes `account_id` and `device_id`
+beside `authentication`, `enabled` and `sync_started`; reuse adds `reused:true`.
+Exit status is zero on success, 2 on failure, with a stderr diagnostic containing
+`state`, `error`, `retryable`. Errors include `sign_in_profile_mismatch`,
+`sign_in_owner_mismatch`, `sign_in_denied`, and `sign_in_timeout`. Local
+`status --json` remains network-free and makes no owner claim; use
+`attest-installation --json` for a live account/device attestation.
+
 ## Enable explicitly
 
 No service, timer or daemon is installed. Installing CSL, using its other commands
@@ -260,7 +301,7 @@ while `csl sync watch` is running (it does not take the collector lock).
 Prerequisite on a container or headless host: sign in and register the device
 first (`csl sync sign-in --manual-browser --callback-port PORT ...`, with that
 loopback port forwarded to a browser you control, then `csl sync register-device`).
-A device-code sign-in is not available yet.
+Alternatively use `--device-code` without port forwarding when the personal client supports it.
 
 ## Upload choice and installer contract
 
@@ -289,8 +330,8 @@ legacy age/tracked-session policy until explicitly configured.
 
 Pairing is the same on Windows, macOS and Linux: `sync --home STATE sign-in`
 with the explicit deployment endpoint, discovery URL and public client ID shown
-above, then `sync --home STATE register-device`. Browser PKCE is required; this
-collector does not offer a device-code login. Installers own platform service
+above, then `sync --home STATE register-device`. Browser PKCE remains the local default;
+`--device-code` supports approval on another device. Installers own platform service
 setup and run `csl sync --home STATE watch --interval 30`. The `--home` argument
 always precedes the subcommand. Sign-in and configuration do not start uploads.
 

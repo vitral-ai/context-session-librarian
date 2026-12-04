@@ -1,5 +1,10 @@
 # CLI Coverage And Limits
 
+Collector sign-in supports browser PKCE, explicit RFC 8628 `--device-code`,
+Linux headless fallback when advertised, and owner-validated `--reuse-existing`.
+See [collector approval](SYNC.md#approval-from-another-device). Credentials never
+appear in command output.
+
 Experimental mailbox commands, local grant inspection, own-endpoint
 MCP, session-bound boundary hooks and separately opted Codex queue notifications
 are included in CSL 0.4.0 and specified in [agent communication](AGENT_COMMUNICATION.md).

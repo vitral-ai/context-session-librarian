@@ -32,7 +32,10 @@ def coverage():
         commands[name]['antigravity']='experimental'
     commands['providers'] = {provider:'experimental' for provider in ('codex','claude','antigravity')}
     commands['sync']['antigravity'] = 'experimental'
-    return {"schema_version": 1, "workspace_transfer": {
+    return {"schema_version": 1, "collector_sign_in": {
+                "default": "browser_pkce", "device_code": "--device-code",
+                "reuse_existing": "--reuse-existing", "expected_account": "--expected-account-id",
+                "credential_output": False}, "workspace_transfer": {
                 "status": "experimental", "providers": ["codex", "claude"],
                 "commands": ["workspace-push", "workspace-fetch"],
                 "verified_watcher_required": True, "credential_output": False,
