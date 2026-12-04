@@ -1,5 +1,6 @@
 """Native watcher admission, inherited lock, and durable standalone request fences."""
 from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
 import io
 import json
@@ -8,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import uuid
@@ -15,6 +17,7 @@ import zipfile
 from unittest.mock import patch
 
 from csl_sync_state import State, SyncError, exclusive, private_json
+from csl_sync_http import Registry
 from csl_sync_watch import watch_owner, watch_identity, process_birth
 import csl_sync_mutation as broker
 import csl_standalone_writer as writer
@@ -274,6 +277,75 @@ class MutationTests(unittest.TestCase):
         private_json(self.state.root/'standalone-host.json',value|dict(host_binary=sys.executable))
         with self.assertRaises(SyncError): writer.installed_host(self.state)
 
+
+
+class HandoffHTTPTests(unittest.TestCase):
+    def setUp(self):
+        self.q = writer.validate(request(action='release', source_generation=7,
+            target_device_id='77777777-7777-4777-8777-777777777777'))
+        self.seen = []
+        owner = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args): pass
+
+            def reply(self, status, value):
+                raw = json.dumps(value).encode()
+                self.send_response(status)
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                owner.seen.append((self.path, dict(self.headers), body))
+                if (self.path.endswith('/release') and
+                        self.headers.get('X-Vitral-Session-Writer') != str(owner.q['source_generation'])):
+                    return self.reply(409, {'error': {'code': 'writer_fenced'}})
+                self.reply(200, owner.receipt('released' if self.path.endswith('/release') else 'acquired'))
+
+            def do_GET(self):
+                owner.seen.append((self.path, dict(self.headers), None))
+                self.reply(200, owner.receipt('released'))
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        thread = threading.Thread(target=lambda: server.serve_forever(poll_interval=.01), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        class Tokens:
+            def access_token(self): return 'fixture-source-device'
+        self.registry = Registry('http://127.0.0.1:' + str(server.server_port), Tokens())
+
+    def receipt(self, state):
+        q = self.q
+        return dict(request_id=q['request_id'], request_sha256=q['request_sha256'],
+            recording_id=q['registry_session_id'], snapshot_id=q['snapshot_id'],
+            source_device_id=q['source_device_id'], target_device_id=q['target_device_id'],
+            source_generation=q['source_generation'], target_generation=q['source_generation'] + 1,
+            state=state)
+
+    def test_release_requires_exact_source_generation_header(self):
+        q = self.q
+        path = '/sessions/' + q['registry_session_id'] + '/writer/handoff/release'
+        for headers in ({}, {'X-Vitral-Session-Writer': '0'}, {'X-Vitral-Session-Writer': '8'}):
+            with self.subTest(headers=headers), self.assertRaises(SyncError) as caught:
+                self.registry.call('POST', path, body=writer.handoff_body(q), key=q['request_id'], headers=headers)
+            self.assertEqual((caught.exception.code, caught.exception.status), ('writer_fenced', 409))
+        self.assertEqual(writer.handoff(self.registry, q, 'release'), self.receipt('released'))
+        for seen_path, headers, body in self.seen:
+            self.assertEqual(seen_path, path)
+            self.assertEqual(body, writer.handoff_body(q))
+            self.assertEqual(headers['Idempotency-Key'], q['request_id'])
+            self.assertEqual(headers['Authorization'], 'Bearer fixture-source-device')
+        self.assertEqual(self.seen[-1][1]['X-Vitral-Session-Writer'], '7')
+
+    def test_acquire_and_readback_do_not_add_writer_header(self):
+        self.assertEqual(writer.handoff(self.registry, self.q, 'acquire'), self.receipt('acquired'))
+        self.assertEqual(writer.handoff(self.registry, self.q), self.receipt('released'))
+        for _, headers, _ in self.seen:
+            self.assertNotIn('X-Vitral-Session-Writer', headers)
 
 
 class OperationTests(unittest.TestCase):

@@ -242,7 +242,9 @@ def handoff_body(q):
 def handoff(registry, q, verb=None):
     path = '/sessions/' + q['registry_session_id'] + '/writer/handoff/'
     if verb:
-        value = registry.call('POST', path + verb, body=handoff_body(q), key=q['request_id'])
+        options = ({'headers': {'X-Vitral-Session-Writer': str(q['source_generation'])}}
+                   if verb == 'release' else {})
+        value = registry.call('POST', path + verb, body=handoff_body(q), key=q['request_id'], **options)
     else:
         value = registry.call('GET', path + q['request_id'] + '?request_sha256=' + q['request_sha256'])
     expected = {k: q[k] for k in ('request_id', 'request_sha256', 'source_device_id', 'target_device_id', 'source_generation')}
