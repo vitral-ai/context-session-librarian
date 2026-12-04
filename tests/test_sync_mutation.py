@@ -355,7 +355,7 @@ class NativeDestinationTests(unittest.TestCase):
         from csl_sync_fs import extended_path
         from csl_sync_providers import provider_home
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)/'claude'
+            root = Path(directory).resolve()/'claude'
             with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR':str(root),
                                        'CLAUDE_CODE_PROJECT_DIR_NAME':'fixture-project'}):
                 target = csl_claude.target_path(request()['native_id'],Path(directory))
@@ -384,7 +384,7 @@ class NativeDestinationTests(unittest.TestCase):
         from csl_resume import safe_destination
         from csl_sync_providers import provider_home
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)/'claude'; outside = Path(directory)/'outside'
+            root = Path(directory).resolve()/'claude'; outside = Path(directory)/'outside'
             (root/'projects').mkdir(parents=True); outside.mkdir()
             redirect = root/'projects'/'redirect'
             if os.name == 'nt':
@@ -536,7 +536,8 @@ class OperationTests(unittest.TestCase):
         raw = self.package()
         self.call('POST','/writer/handoff/release',body=writer.handoff_body(self.q))
         self.row['writer']['state'] = 'released'
-        root = extended_path(self.root/'native')
+        # Model provider_home's existing canonicalization, including 8.3 temp aliases.
+        root = extended_path((self.root/'native').resolve())
         with patch.dict(os.environ, {'CLAUDE_CONFIG_DIR':str(self.root/'native')}), \
                 patch('csl_sync_providers.provider_home', return_value=root):
             self.assertFalse(root.exists())
