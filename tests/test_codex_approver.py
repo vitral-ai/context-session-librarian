@@ -63,13 +63,44 @@ class FakeClock:
         return self.now
 
 
+class FakePlain:
+    """The person's plain browser: the person closes it after a number of polls (None: never)."""
+
+    def __init__(self, browser, closes_at):
+        self.browser, self.closes_at, self.stopped = browser, closes_at, False
+
+    def running(self):
+        return not self.stopped and (self.closes_at is None or self.browser.polls < self.closes_at)
+
+    def stop(self):
+        self.stopped = True
+        self.browser.log.append(('plain_stop',))
+
+
 class FakeBrowser:
-    def __init__(self, pages, clock=None):
-        self.pages, self.log, self.clock = pages, [], clock
+    """pages: what the automated browser shows; closes_at: polls until the person closes the plain browser."""
+
+    def __init__(self, pages, clock=None, closes_at=None):
+        self.pages, self.log, self.clock, self.closes_at, self.polls = pages, [], clock, closes_at, 0
 
     async def open(self, url):
         self.log.append(('open', url))
         return FakePage(self.pages, self.log, self.clock)
+
+    async def detach(self):
+        self.log.append(('detach',))
+
+    async def attach(self):
+        self.log.append(('attach',))
+
+    def plain(self, url, code):
+        self.log.append(('plain', url, code == CODE))
+        return FakePlain(self, self.closes_at)
+
+    async def sleep(self, seconds):
+        self.polls += 1
+        if self.clock:
+            self.clock.now += seconds
 
 
 class FakeSecrets:
@@ -264,15 +295,16 @@ class ApproverTests(unittest.TestCase):
 
 
 
-def run_person(pages, person_wait=600, notify=True):
+def run_person(pages, person_wait=600, notify=True, closes_at=None, person_flag=None):
     clock, notices = FakeClock(), []
-    browser, records = FakeBrowser(pages, clock), []
+    browser, records = FakeBrowser(pages, clock, closes_at), []
 
     def send(notice):
         notices.append(notice)
         return {'ok': True}
     subject = approver.Approver(browser, FakeSecrets(), PROCEDURE, log=records.append, evidence='/ev', clock=clock,
-                                person_wait=person_wait, notify=send if notify else None)
+                                person_wait=person_wait, notify=send if notify else None, sleep=browser.sleep,
+                                person_flag=person_flag)
     result = asyncio.run(subject.handle(DEFAULT))
     return result, browser.log, notices, records
 
@@ -350,80 +382,86 @@ class GoogleSignInTests(unittest.TestCase):
         self.assertIn('google_totp_no_secret', result['message'])
 
 
-class PersonCheckTests(unittest.TestCase):
-    def test_person_completes_the_check_then_approval_continues(self):
-        result, log, notices, records = run_person([CF_WAIT] * 12 + [DEVICE, CONSENT, DONE])
-        self.assertEqual(result, {'state': 'approved', 'message': 'approved', 'attempt_id': ATTEMPT})
-        self.assertEqual(notices, [{'request_id': 'r-1', 'attempt_id': ATTEMPT, 'page': 'security_wait', 'wait_seconds': 600,
-                                    'account': 'plan@example.test'}])
-        first_fill = next(i for i, entry in enumerate(log) if entry[0] == 'fill')
-        self.assertEqual(log[first_fill][2], CODE)  # nothing filled or clicked while the check was up
-        self.assertFalse(any(entry[0] == 'click' for entry in log[:first_fill]))
-        self.assertEqual([r['event'] for r in records],
-                         ['codex_person_check', 'codex_person_notice', 'codex_person_check_done', 'codex_approval'])
-        self.assertTrue(records[1]['delivered'])
+class HandOffTests(unittest.TestCase):
+    """Cloudflare checks go to a person in a plain browser; the approver never drives it or goes on after it."""
 
-    def test_unanswered_check_is_person_needed_after_the_wait(self):
-        result, log, notices, records = run_person([CF_WAIT] * 400, person_wait=60)
+    def test_person_finishes_in_the_plain_browser(self):
+        result, log, notices, records = run_person([CF_WAIT] * 12, closes_at=3)
         self.assertEqual(result['state'], 'person_needed')
+        self.assertIn('a person took over in a plain browser (security_wait)', result['message'])
+        self.assertEqual(notices, [{'request_id': 'r-1', 'attempt_id': ATTEMPT, 'page': 'security_wait',
+                                    'wait_seconds': 600, 'account': 'plan@example.test'}])
+        steps = [entry for entry in log if entry[0] in ('close', 'detach', 'plain', 'plain_stop', 'attach', 'open')]
+        self.assertEqual(steps, [('open', PROCEDURE['start_url']), ('close',), ('detach',),
+                                 ('plain', 'https://auth.openai.com/codex/device', True), ('plain_stop',), ('attach',),
+                                 ('close',)])  # the automated browser never opens a page again in this run
+        self.assertFalse(any(entry[0] in ('fill', 'click') for entry in log))
+        self.assertEqual([r['event'] for r in records],
+                         ['codex_handoff', 'codex_person_check', 'codex_person_notice', 'codex_handoff_end',
+                          'codex_approval'])
+        self.assertEqual(records[3]['outcome'], 'closed')
+        self.assertEqual(records[-1]['page'], 'security_wait_handed_off')
+        self.assertNotIn(CODE, str(records) + str(notices) + str(result))
+
+    def test_unanswered_window_stops_the_plain_browser(self):
+        result, log, notices, records = run_person([CF_WAIT] * 12, person_wait=60)
         self.assertIn('not completed in time (security_wait)', result['message'])
         self.assertEqual(len(notices), 1)
-        self.assertEqual([e[0] for e in log if e[0] in ('fill', 'click')], [])
+        self.assertEqual(log[-3:], [('plain_stop',), ('attach',), ('close',)])
         self.assertEqual(records[-1]['page'], 'security_wait_unanswered')
 
-    def test_captcha_page_also_waits_for_the_person(self):
-        result, log, notices, _ = run_person([CHECKBOX] * 3 + [DEVICE, CONSENT, DONE])
-        self.assertEqual(result['state'], 'approved')
+    def test_captcha_page_is_handed_off_with_evidence(self):
+        result, log, notices, _ = run_person([CHECKBOX], closes_at=1)
         self.assertEqual(notices[0]['page'], 'captcha')
         self.assertIn(('screenshot', f'/ev/{ATTEMPT}-captcha.png'), log)
+        self.assertIn('captcha', result['message'])
 
-    def test_other_person_pages_do_not_wait(self):
+    def test_other_person_pages_are_not_handed_off(self):
         phone = ('https://auth.openai.com/phone', 'Verify your phone number', set())
-        result, _, notices, _ = run_person([phone, DEVICE])
+        result, log, notices, _ = run_person([phone, DEVICE])
         self.assertEqual(result['state'], 'person_needed')
-        self.assertEqual(notices, [])
+        self.assertEqual((notices, [e for e in log if e[0] == 'detach']), ([], []))
 
-    def test_notice_failure_does_not_stop_the_wait(self):
-        clock = FakeClock()
+    def test_without_person_wait_a_check_is_person_needed(self):
+        result, log, _, _ = run_person([CHECKBOX], person_wait=0)
+        self.assertEqual(result['state'], 'person_needed')
+        self.assertFalse(any(entry[0] == 'detach' for entry in log))
 
-        def broken(notice):
-            raise RuntimeError('no route')
-        subject = approver.Approver(FakeBrowser([CHECKBOX, DEVICE, CONSENT, DONE], clock), FakeSecrets(), PROCEDURE,
-                                    log=lambda record: None, clock=clock, person_wait=600, notify=broken)
-        self.assertEqual(asyncio.run(subject.handle(DEFAULT))['state'], 'approved')
+    def test_flag_exists_only_while_the_person_works(self):
+        import tempfile
 
-    def test_person_flag_exists_only_during_the_wait(self):
+        with tempfile.TemporaryDirectory() as directory:
+            flag, seen = Path(directory) / 'person-wait', []
+
+            class Browser(FakeBrowser):
+                def plain(self, url, code):
+                    seen.append(flag.read_text())
+                    return super().plain(url, code)
+            clock = FakeClock()
+            browser = Browser([CHECKBOX], clock, closes_at=1)
+            subject = approver.Approver(browser, FakeSecrets(), PROCEDURE, log=lambda r: None, clock=clock,
+                                        person_wait=60, person_flag=flag, sleep=browser.sleep)
+            self.assertEqual(asyncio.run(subject.handle(DEFAULT))['state'], 'person_needed')
+            self.assertEqual((seen, flag.exists()), ([f'{ATTEMPT}\n'], False))
+
+    def test_failed_plain_launch_removes_flag_and_reattaches(self):
         import tempfile
 
         with tempfile.TemporaryDirectory() as directory:
             flag = Path(directory) / 'person-wait'
-            clock, seen = FakeClock(), []
 
-            def notify(notice):
-                seen.append(flag.read_text())  # present while waiting
-            for pages, state in (([CHECKBOX, DEVICE, CONSENT, DONE], 'approved'), ([CHECKBOX] * 400, 'person_needed')):
-                subject = approver.Approver(FakeBrowser(pages, clock), FakeSecrets(), PROCEDURE,
-                                            log=lambda record: None, clock=clock, person_wait=60, notify=notify,
-                                            person_flag=flag)
-                self.assertEqual(asyncio.run(subject.handle(DEFAULT))['state'], state)
-                self.assertFalse(flag.exists())
-            self.assertEqual(seen, [f'{ATTEMPT}\n'] * 2)
-
-    def test_flag_removed_even_when_the_wait_raises(self):
-        import tempfile
-
-        with tempfile.TemporaryDirectory() as directory:
-            flag = Path(directory) / 'person-wait'
-            subject = approver.Approver(FakeBrowser([CHECKBOX]), FakeSecrets(), PROCEDURE, log=lambda r: None,
-                                        clock=FakeClock(), person_wait=60, person_flag=flag)
-
-            async def boom(*args):
-                raise RuntimeError('x')
-            subject.wait_for_person = boom
+            class Browser(FakeBrowser):
+                def plain(self, url, code):
+                    raise OSError('no chromium')
+            clock = FakeClock()
+            browser = Browser([CHECKBOX], clock)
+            subject = approver.Approver(browser, FakeSecrets(), PROCEDURE, log=lambda r: None, clock=clock,
+                                        person_wait=60, person_flag=flag, sleep=browser.sleep)
             self.assertEqual(asyncio.run(subject.handle(DEFAULT))['message'], 'approver error')
             self.assertFalse(flag.exists())
+            self.assertEqual(browser.log[browser.log.index(('detach',)) + 1], ('attach',))
 
-    def test_refused_notice_is_logged_not_hidden(self):
+    def test_notice_failure_is_logged_and_the_hand_off_goes_on(self):
         clock, records = FakeClock(), []
 
         class Refused(Exception):
@@ -431,9 +469,10 @@ class PersonCheckTests(unittest.TestCase):
 
         def refused(notice):
             raise Refused()
-        subject = approver.Approver(FakeBrowser([CHECKBOX, DEVICE, CONSENT, DONE], clock), FakeSecrets(), PROCEDURE,
-                                    log=records.append, clock=clock, person_wait=600, notify=refused)
-        asyncio.run(subject.handle(DEFAULT))
+        browser = FakeBrowser([CHECKBOX], clock, closes_at=2)
+        subject = approver.Approver(browser, FakeSecrets(), PROCEDURE, log=records.append, clock=clock,
+                                    person_wait=600, notify=refused, sleep=browser.sleep)
+        self.assertIn('took over', asyncio.run(subject.handle(DEFAULT))['message'])
         notice = next(r for r in records if r['event'] == 'codex_person_notice')
         self.assertEqual((notice['delivered'], notice['error']), (False, 'wrong_mode'))
 
@@ -455,16 +494,61 @@ class PersonCheckTests(unittest.TestCase):
         self.assertEqual(sent, [('codex-approver', {'op': 'login.codex.notice', 'request_id': 'r-1',
                                                     'page': 'captcha', 'wait_seconds': 600})])
 
-    def test_person_wait_needs_a_headed_browser(self):
+
+class PlainBrowserTests(unittest.TestCase):
+    def test_plain_chromium_shows_the_code_on_screen_only(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory, unittest.mock.patch('subprocess.Popen') as popen:
+            popen.return_value.poll.return_value = 0
+            plain = approver.PlainChromium('/chromium', directory, 'https://auth.openai.com/codex/device', CODE)
+            argv = popen.call_args.args[0]
+            page = Path(directory) / 'codex-device-code.html'
+            self.assertEqual(argv, ['/chromium', f'--user-data-dir={directory}', '--no-first-run',
+                                    '--no-default-browser-check', page.resolve().as_uri(),
+                                    'https://auth.openai.com/codex/device'])
+            self.assertFalse(any('automation' in arg or 'remote-debugging' in arg or CODE in arg for arg in argv))
+            self.assertEqual(page.stat().st_mode & 0o777, 0o600)
+            self.assertIn(CODE, page.read_text())
+            self.assertNotIn(CODE, page.read_text().split('</title>')[0])  # not in the window title or history
+            plain.stop()
+            self.assertFalse(page.exists())
+
+    def test_failed_launch_removes_the_code_page(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory, \
+                unittest.mock.patch('subprocess.Popen', side_effect=OSError('no chromium')):
+            with self.assertRaises(OSError):
+                approver.PlainChromium('/chromium', directory, 'https://auth.openai.com/codex/device', CODE)
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_person_profile_is_never_the_automated_one(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory, unittest.mock.patch('subprocess.Popen') as popen:
+            browser = approver.PlaywrightBrowser(Path(directory) / 'profile', '/chromium')
+            browser.plain('https://auth.openai.com/', CODE)
+            person = Path(directory) / 'profile-person'
+            self.assertEqual(popen.call_args.args[0][1], f'--user-data-dir={person}')
+            self.assertEqual(person.stat().st_mode & 0o777, 0o700)
+
+
+class ServeTests(unittest.TestCase):
+    def serve(self, **overrides):
         import types
 
         args = types.SimpleNamespace(procedure=None, name='codex-approver', nats_config='/c', person_wait=600,
                                      headed=False)
+        vars(args).update(overrides)
         with unittest.mock.patch('csl_secrets_kit.runtime_entries', lambda path: {'codex-approver': '/creds'}), \
                 unittest.mock.patch('csl_nats.config', lambda *a, **k: {'agents': {}, 'tenant': 'vi', 'servers': []}), \
                 unittest.mock.patch('csl_nats.private_file', lambda path: path):
-            with self.assertRaisesRegex(Exception, 'needs --headed'):
-                asyncio.run(approver.serve(args))
+            asyncio.run(approver.serve(args))
+
+    def test_person_wait_needs_a_headed_browser(self):
+        with self.assertRaisesRegex(Exception, 'needs --headed'):
+            self.serve()
 
 
 if __name__ == '__main__':

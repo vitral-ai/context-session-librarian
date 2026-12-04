@@ -9,7 +9,8 @@ Runs on the approver VM as the codex-approver identity (sec-enroll PR 295):
 
 Never: print or log a device code or credential (logs carry request_id and an 8-hex sha256
 prefix of the code); solve or evade a bot, device, phone or identity check (any such page ends
-the run as person_needed); add stealth tooling to the browser.
+the run as person_needed); add stealth tooling to the browser; keep any automation attached to the browser
+a person uses for a Cloudflare check (see Approver.hand_off).
 """
 import asyncio
 from hashlib import sha256
@@ -28,7 +29,7 @@ IDENT, ATTEMPT = re.compile(r'^[A-Za-z0-9-]{1,64}$'), re.compile(r'^[0-9a-f]{32}
 SUBJECT, QUEUE = 'approve.codex', 'codex-approver'
 REPLY_WITHIN, MAX_STEPS, PAGE_SETTLE = 280, 24, 15
 REREADS, REREAD_SECONDS = 3, 3
-# Cloudflare checks a person may complete in the approver's own browser (viewed over an SSH tunnel); never automated.
+# Cloudflare checks: handed to a person in a plain, unautomated Chromium (viewed over an SSH tunnel); never automated.
 PERSON_KINDS, PERSON_POLL = ('security_wait', 'captcha'), 5
 PROCEDURE = Path(__file__).resolve().parent / 'signin' / 'openai-codex-device.json'
 
@@ -139,9 +140,10 @@ class Approver:
     """Drives one approval at a time through a Browser (see PlaywrightBrowser) and the L6 procedure."""
 
     def __init__(self, browser, secrets, procedure, *, log=None, evidence=None, clock=time.monotonic,
-                 person_wait=0, notify=None, person_flag=None):
+                 person_wait=0, notify=None, person_flag=None, sleep=asyncio.sleep):
         self.browser, self.secrets, self.procedure = browser, secrets, procedure
         self.person_wait, self.notify, self.person_flag = person_wait, notify, person_flag
+        self.sleep = sleep
         self.log = log or (lambda record: print(json.dumps(record, sort_keys=True), file=sys.stderr, flush=True))
         self.evidence, self.clock = evidence, clock
         self.lock, self.attempt_id = asyncio.Lock(), None
@@ -175,15 +177,18 @@ class Approver:
                     'person_needed': f'OpenAI asked for a person check ({kind})'}
         if kind.endswith('_unanswered'):
             messages['person_needed'] = f'the person check was not completed in time ({kind[:-11]})'
+        elif kind.endswith('_handed_off'):
+            messages['person_needed'] = (f'a person took over in a plain browser ({kind[:-11]}); '
+                                         'codex finishes if they approved the code')
         return self.finish(request_id, target, code, state, messages.get(state, f'stopped at {kind}'), kind,
                            attempt_id)
 
     async def run(self, code, request_id, started):
         page = await self.browser.open(self.procedure['start_url'])
         try:
-            seen, rereads, person_asked, coded, graced = [], 0, False, set(), set()
+            seen, rereads, coded, graced = [], 0, set(), set()
             for _ in range(MAX_STEPS):
-                if self.clock() - started > REPLY_WITHIN + (self.person_wait if person_asked else 0):
+                if self.clock() - started > REPLY_WITHIN:
                     return 'failed', 'timeout'
                 rule = classify(self.procedure, await page.url(), await page.text(), page.present_now)
                 if rule is None and rereads < REREADS:
@@ -201,12 +206,9 @@ class Approver:
                 if rule is None or rule.get('outcome'):
                     if rule is None or rule['outcome'] != 'approved':
                         await self.keep_evidence(page, request_id, kind)
-                    if kind in PERSON_KINDS and self.person_wait and not person_asked:
-                        person_asked = True
-                        if await self.person_check(page, request_id, kind):
-                            seen = [entry for entry in seen if entry not in PERSON_KINDS]
-                            continue
-                        return 'person_needed', f'{kind}_unanswered'
+                    if kind in PERSON_KINDS and self.person_wait:
+                        # The hand-off closes this page and ends the run.
+                        return await self.person_page(page, code, request_id, kind)
                     return (rule['outcome'] if rule else 'failed'), kind
                 if not allowed(self.procedure, await page.url()):
                     await self.keep_evidence(page, request_id, 'foreign_host')
@@ -215,12 +217,9 @@ class Approver:
                     # Passive only: a check that clears by itself. Never clicked or solved; if it stays, a person decides.
                     if seen.count(kind) > rule.get('max_waits', 6):
                         await self.keep_evidence(page, request_id, kind)
-                        if self.person_wait and not person_asked:
-                            person_asked = True
-                            if await self.person_check(page, request_id, kind):
-                                seen = [entry for entry in seen if entry not in PERSON_KINDS]
-                                continue
-                            return 'person_needed', f'{kind}_unanswered'
+                        if self.person_wait:
+                            # The hand-off closes this page and ends the run.
+                            return await self.person_page(page, code, request_id, kind)
                         return 'person_needed', kind
                     await page.pause(rule.get('wait_seconds', 5))
                     continue
@@ -255,19 +254,59 @@ class Approver:
                 await page.settle(PAGE_SETTLE)
             return 'failed', 'too_many_steps'
         finally:
-            await page.close()
+            if page is not None:
+                try:
+                    await page.close()
+                except Exception:
+                    pass  # already closed by a hand-off
 
-    async def person_check(self, page, request_id, kind):
-        """Keep the page open for a person to complete the check in this browser; True once it has moved on.
+    async def person_page(self, page, code, request_id, kind):
+        """A Cloudflare check: the person finishes the sign-in in a plain browser; returns the reply (state, kind).
 
-        Only reads the page: nothing here clicks, types or solves anything. One notice per request.
-        While it waits, the person flag file exists (a systemd path unit opens the view tunnel on it).
+        The approver never goes on in its own browser after a person's check: that would carry a person-earned
+        clearance into an automated browser. One hand-off and one notice per request, within person_wait.
         """
+        outcome = await self.hand_off(page, code, request_id, kind)
+        return 'person_needed', f'{kind}_handed_off' if outcome == 'closed' else f'{kind}_unanswered'
+
+    async def hand_off(self, page, code, request_id, kind):
+        """Close the automated browser, open a plain one for the person, and watch it only from outside.
+
+        Nothing attached to the plain browser: no Playwright, no debugging pipe, no automation flags, and its own
+        profile. It also shows the device code in a tab, on the approver's display only (the code is in no notice
+        or log). Done when the person closes it ('closed') or at the end of person_wait ('timeout'). The automated
+        browser is back afterwards in every case, for later requests. While the person works, the person flag file
+        exists (a systemd path unit opens the view tunnel on it).
+        """
+        from urllib.parse import urlsplit
+
+        url = await page.url()
+        if not allowed(self.procedure, url):
+            url = self.procedure['start_url']
+        deadline = self.clock() + self.person_wait
+        await page.close()
+        await self.browser.detach()
+        plain, outcome = None, 'timeout'
         self.flag(True)
         try:
-            return await self.wait_for_person(page, request_id, kind)
+            plain = await asyncio.to_thread(self.browser.plain, url, code)
+            self.log({'event': 'codex_handoff', 'request_id': request_id, 'page': kind,
+                      'host': urlsplit(url).hostname})
+            await self.send_notice(request_id, kind)
+            while self.clock() < deadline:
+                await self.sleep(PERSON_POLL)
+                if not plain.running():
+                    outcome = 'closed'
+                    break
         finally:
-            self.flag(False)
+            try:
+                if plain is not None:
+                    await asyncio.to_thread(plain.stop)
+            finally:
+                self.flag(False)
+                await self.browser.attach()
+        self.log({'event': 'codex_handoff_end', 'request_id': request_id, 'page': kind, 'outcome': outcome})
+        return outcome
 
     def flag(self, waiting):
         """Create or remove the person flag file; a failure is logged, never fatal."""
@@ -281,34 +320,24 @@ class Approver:
         except OSError as error:
             self.log({'event': 'codex_person_flag', 'waiting': waiting, 'error': type(error).__name__})
 
-    async def wait_for_person(self, page, request_id, kind):
+    async def send_notice(self, request_id, kind):
+        """One notice through csl-secrets, which relays it to the requester's inbox; the outcome is logged."""
         self.log({'event': 'codex_person_check', 'request_id': request_id, 'page': kind,
                   'wait_seconds': self.person_wait})
-        if self.notify:
-            # One notice through csl-secrets, which relays it to the requester's inbox; the outcome is logged.
-            notice = {'request_id': request_id, 'attempt_id': self.attempt_id, 'page': kind,
-                      'wait_seconds': self.person_wait}
-            try:
-                notice['account'] = await asyncio.to_thread(self.secrets.account)
-            except Exception:
-                pass  # the notice still goes out without the account
-            try:
-                await asyncio.to_thread(self.notify, notice)
-                self.log({'event': 'codex_person_notice', 'request_id': request_id, 'delivered': True})
-            except Exception as error:
-                self.log({'event': 'codex_person_notice', 'request_id': request_id, 'delivered': False,
-                          'error': getattr(error, 'code', None) or type(error).__name__})
-        deadline = self.clock() + self.person_wait
-        while self.clock() < deadline:
-            await page.pause(PERSON_POLL)
-            try:
-                rule = classify(self.procedure, await page.url(), await page.text(), page.present_now)
-            except Exception:
-                continue  # mid-navigation
-            if rule and rule['kind'] not in PERSON_KINDS:
-                self.log({'event': 'codex_person_check_done', 'request_id': request_id, 'page': rule['kind']})
-                return True
-        return False
+        if not self.notify:
+            return
+        notice = {'request_id': request_id, 'attempt_id': self.attempt_id, 'page': kind,
+                  'wait_seconds': self.person_wait}
+        try:
+            notice['account'] = await asyncio.to_thread(self.secrets.account)
+        except Exception:
+            pass  # the notice still goes out without the account
+        try:
+            await asyncio.to_thread(self.notify, notice)
+            self.log({'event': 'codex_person_notice', 'request_id': request_id, 'delivered': True})
+        except Exception as error:
+            self.log({'event': 'codex_person_notice', 'request_id': request_id, 'delivered': False,
+                      'error': getattr(error, 'code', None) or type(error).__name__})
 
     async def act(self, page, rule, code, spec=None):
         selector = next((s for s in rule.get('selector_any', []) if page.present_now(s)), None)
@@ -412,27 +441,94 @@ class PlaywrightPage:
         await self.page.close()
 
 
+class PlainChromium:
+    """A plain Chromium for a person: no automation flags, no debugging pipe, nothing attached to it.
+
+    Opens the check's page and a local tab showing the device code (a 0600 file in the person profile, removed on
+    stop: the code never goes on the command line, into a notice or a log). The approver only watches it from
+    outside: is the process running.
+    """
+
+    def __init__(self, executable, profile, url, code):
+        import html
+        import subprocess
+
+        self.code_page = Path(profile) / 'codex-device-code.html'
+        descriptor = os.open(self.code_page, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(descriptor, 'w', encoding='utf-8') as handle:
+            shown = html.escape(code)
+            handle.write('<!DOCTYPE html><title>Codex device code</title>'
+                         f'<p style="font: 48px monospace">{shown}</p>'
+                         '<p>Enter this code on the OpenAI tab, approve, then close this browser.</p>')
+        try:
+            self.process = subprocess.Popen(
+                [executable, f'--user-data-dir={profile}', '--no-first-run', '--no-default-browser-check',
+                 self.code_page.resolve().as_uri(), url],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True)
+        except BaseException:
+            self.code_page.unlink(missing_ok=True)
+            raise
+
+    def running(self):
+        return self.process.poll() is None
+
+    def stop(self):
+        """SIGTERM first, so Chromium writes its profile and unlocks it; kill only if it hangs. The code page goes."""
+        import subprocess
+
+        try:
+            if self.process.poll() is None:
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait(timeout=5)
+        finally:
+            self.code_page.unlink(missing_ok=True)
+
+
 class PlaywrightBrowser:
     """The plan account's persistent Chromium profile; plain Chromium, no stealth tooling."""
 
-    def __init__(self, profile, executable=None, headless=True, selectors=()):
+    def __init__(self, profile, executable=None, headless=True, selectors=(), person_profile=None):
         self.profile, self.executable, self.headless, self.selectors = profile, executable, headless, selectors
+        # The person's plain browser always gets its own profile: whatever the person earns there (a Cloudflare
+        # clearance, a sign-in) never reaches the automated browser.
+        self.person_profile = person_profile or Path(f'{profile}-person')
         self.playwright = self.context = None
 
     async def start(self):
         from playwright.async_api import async_playwright
 
         self.playwright = await async_playwright().start()
-        self.context = await self.playwright.chromium.launch_persistent_context(
-            str(self.profile), headless=self.headless, executable_path=self.executable)
+        self.executable = self.executable or self.playwright.chromium.executable_path
+        await self.attach()
+
+    async def attach(self):
+        if self.context is None:
+            self.context = await self.playwright.chromium.launch_persistent_context(
+                str(self.profile), headless=self.headless, executable_path=self.executable)
+
+    async def detach(self):
+        """Close the automated browser entirely: no Playwright process holds the profile or a debugging pipe."""
+        if self.context is not None:
+            context, self.context = self.context, None
+            await context.close()
+
+    def plain(self, url, code):
+        Path(self.person_profile).mkdir(mode=0o700, parents=True, exist_ok=True)
+        return PlainChromium(self.executable, self.person_profile, url, code)
 
     async def open(self, url):
+        await self.attach()
         page = PlaywrightPage(await self.context.new_page(), self.selectors)
         await page.page.goto(url, wait_until='domcontentloaded', timeout=30000)
         return page
 
     async def stop(self):
-        await self.context.close()
+        await self.detach()
         await self.playwright.stop()
 
 
@@ -456,7 +552,7 @@ async def serve(args):
     if args.headed and not os.environ.get('DISPLAY'):
         raise BridgeError('--headed needs a display: run under Xvfb with DISPLAY set')
     browser = PlaywrightBrowser(args.profile, args.chromium, headless=not args.headed,
-                                selectors=all_selectors(procedure))
+                                selectors=all_selectors(procedure), person_profile=args.person_profile)
     await browser.start()
     client = await Client.connect(settings, name, server=settings['servers'][0])
     secrets = PlanSecrets(args.nats_config, name)
@@ -506,9 +602,11 @@ def add_commands(actions):
     approver.add_argument('--procedure', type=Path, help='L6 procedure file; default: signin/openai-codex-device.json.')
     approver.add_argument('--headed', action='store_true', help='Headful Chromium (under Xvfb on the VM).')
     approver.add_argument('--person-wait', type=int, default=0, metavar='SECONDS',
-                          help='On a Cloudflare check, keep the page open this long for a person to complete it '
-                               'in this browser (one notice via csl-secrets to the requester); 0: answer person_needed.')
+                          help='On a Cloudflare check, close the automated browser and open a plain Chromium for a '
+                               'person this long (one notice via csl-secrets to the requester); 0: answer person_needed.')
     approver.add_argument('--person-flag', type=Path, metavar='PATH',
                           help='File that exists only while a person check waits (e.g. /run/csl-codex-approver/'
                                'person-wait, for a systemd path unit).')
+    approver.add_argument('--person-profile', type=Path, metavar='DIR',
+                          help="The person's plain-browser profile, never --profile; default: <profile>-person.")
     approver.set_defaults(func=execute)

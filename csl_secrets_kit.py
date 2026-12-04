@@ -487,6 +487,8 @@ CODEX_LOGIN = ['codex', 'login', '--device-auth']
 # APPROVAL_WAIT covers a person completing a Cloudflare check in the approver's browser; a little over
 # csl-secrets' approver_timeout (15 min) so its final answer still arrives.
 CODE_WAIT, APPROVAL_WAIT, FINISH_WAIT = 60, 960, 120
+# After person_needed: a person who took over in the approver's plain browser may have approved the code already.
+PERSON_GRACE = 20
 
 
 PERSON_NOTICE_TO = 'comms-orchestrator'
@@ -576,6 +578,12 @@ def login_codex(args, session):
         if state != 'approved':
             detail = f': {message}' if message else ''
             if state == 'person_needed':
+                try:
+                    if child.wait(timeout=PERSON_GRACE) == 0:
+                        print('csl secrets: a person approved the code; codex signed in.', file=sys.stderr)
+                        return 0
+                except subprocess.TimeoutExpired:
+                    pass
                 raise KitError(f'OpenAI wants a person check; the request went to the person channel{detail}', 'person')
             raise KitError(f"Approval {state or 'failed'}{detail}")
         try:
