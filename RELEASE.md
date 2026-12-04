@@ -8,6 +8,31 @@ The version records below refer to their original published tags, which are unch
 
 ## Version records
 
+### v0.5.25 — personal collector device approval
+
+`csl sync sign-in --device-code` supports approval in another device's browser
+using the personal collector grant. It prints the returned verification URL and
+user code, polls at the advertised interval, honors slow_down, and refuses denial,
+expiry and credentials received after the local deadline. Signed Registry
+attestation must match the original installation and expected owner before save.
+Automatic headless Linux selection falls back to PKCE only on a definitive
+unsupported personal client before a code is issued; GUI PKCE remains the default.
+
+`--reuse-existing` checks an enabled exact profile and live owner/device identity
+without repeating consent or resetting checkpoints, including a signed-in profile
+not yet registered. `--expected-account-id` keeps owner mismatch distinct and
+never starts fallback consent for it. The personal issuer grant must be deployed
+before device mode can be used. No credentials are printed.
+
+The release also includes #345's Linux new-machine installation kit and owner
+runbook, with checksummed source archives, locally generated machine keys and
+user-service setup for approved agent/coordinator pairs. Live issuance remains
+subject to owner approval and the separately deployed requester ACLs.
+
+Upgrade from the exact archive with the original retained prefix. Check the exact
+installed version and binding/workspace/Resume help. v0.5.21 remains superseded;
+Host integration, Spanish installation annex and rollout are coordinated separately.
+
 ### v0.5.24 — Windows Claude destination namespace
 
 Computed Claude destinations now use the same Windows extended-path namespace
