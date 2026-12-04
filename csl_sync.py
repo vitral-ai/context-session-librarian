@@ -51,6 +51,50 @@ def launch_collector_browser(url):
     return worker
 
 
+def headless_sign_in():
+    # Only infer absence on Linux without a graphical session or an explicitly
+    # configured browser. Remote/manual callback setups retain their own mode.
+    return (sys.platform.startswith('linux') and not any(
+        os.environ.get(key) for key in ('DISPLAY', 'WAYLAND_DISPLAY', 'BROWSER')))
+
+
+def sign_in_identity(state, settings, value, expected_account=None, *, tokens=None):
+    """Validate fresh approval before saving tokens; no registration or uploads."""
+    url = urllib.parse.urlsplit(settings['token_endpoint'])
+    origin = urllib.parse.urlunsplit((url.scheme, url.netloc, '', '', ''))
+    if tokens is not None:
+        # Reuse retains ordinary forced-refresh and local-revocation handling.
+        identity = Registry(origin, tokens).call('POST', '/session-registry/authorize', body={'action': 'write'})
+    else:
+        identity = HTTP().request(origin + '/session-registry/authorize', 'POST', data=b'{"action":"write"}',
+            headers={'Authorization': 'Bearer ' + value['access_token'], 'Content-Type': 'application/json'}, retry=False)
+    account = identity.get('account_id')
+    if (identity.get('kind') != 'collector' or identity.get('device_id') != state.get('device_id') or
+            not isinstance(account, str) or re.fullmatch(r'[0-9a-f]{24}', account) is None or
+            (expected_account is not None and account != expected_account)):
+        raise SyncError('sign_in_owner_mismatch')
+    return {'account_id': account, 'device_id': identity['device_id']}
+
+
+def reuse_sign_in(state, args):
+    """Explicit setup fast path, also safe while watch owns the profile lock."""
+    settings = state.get('settings', {})
+    tokens = Tokens(state.root, settings)
+    if not settings.get('enabled') or not tokens.status()['signed_in']:
+        return False
+    expected = {'endpoint': checked_url(args.endpoint), 'discovery_url': checked_url(args.discovery_url),
+                'client_id': args.client_id, 'scope': args.scope, 'audience': args.audience,
+                'kind': args.kind, 'environment': args.environment_name, 'label': args.label}
+    if any(settings.get(key) != value for key, value in expected.items()):
+        raise SyncError('sign_in_profile_mismatch')
+    # Refresh uses oauth.lock; no settings, checkpoint or registration writes.
+    identity = sign_in_identity(state, settings, None,
+                                getattr(args, 'expected_account_id', None), tokens=tokens)
+    print(json.dumps({'authentication': tokens.status(), 'enabled': True,
+                      'sync_started': False, 'reused': True, **identity}))
+    return True
+
+
 def recovery_action(state, settings, authentication):
     reason = state.get('last_error')
     auth_state = authentication.get('state')
@@ -69,6 +113,10 @@ def recovery_action(state, settings, authentication):
             argv.extend(['--' + option, str(value)])
     if settings.get('manual_browser'):
         argv.append('--manual-browser')
+    if settings.get('device_code'):
+        argv.append('--device-code')
+    if settings.get('expected_account_id'):
+        argv.extend(['--expected-account-id', settings['expected_account_id']])
     if type(settings.get('callback_port')) is int:
         argv.extend(['--callback-port', str(settings['callback_port'])])
     if type(settings.get('refresh_replay_grace_seconds')) is int:
@@ -177,6 +225,8 @@ def command(args, csl):
             raise SyncError('sign_in_required')
         state = State(args.sync_home)
         action = args.sync_action
+        if action == 'sign-in' and getattr(args, 'reuse_existing', False) and reuse_sign_in(state, args):
+            return
         if action == 'bind-host-environment':
             from csl_sync_mutation import read_wire
             from csl_sync_host_binding import validate, bind
@@ -263,9 +313,15 @@ def command(args, csl):
                             'audience': args.audience, 'refresh_replay_grace_seconds': args.refresh_replay_grace_seconds,
                             'label': args.label, 'kind': args.kind, 'environment': args.environment_name,
                             'enabled': False, 'manual_browser': bool(getattr(args, 'manual_browser', False)),
+                            'device_code': bool(getattr(args, 'device_code', False)),
+                            'expected_account_id': getattr(args, 'expected_account_id', None),
                             'callback_port': getattr(args, 'callback_port', 0)}
                 state.set('settings', settings)
                 settings.update(discover(settings['discovery_url']))
+                device_code = (settings['device_code'] or (
+                    not settings['manual_browser'] and not settings['callback_port'] and
+                    settings.get('device_authorization_endpoint') and headless_sign_in()))
+                settings['device_code'] = bool(device_code)
                 requested_grace = args.refresh_replay_grace_seconds
                 advertised_grace = settings.get('refresh_replay_grace_seconds')
                 settings['refresh_replay_grace_seconds'] = (
@@ -296,14 +352,31 @@ def command(args, csl):
                         return True
                     options['browser'] = manual_browser
                 try:
-                    result = Tokens(state.root, settings).sign_in(**options)
+                    tokens = Tokens(state.root, settings)
+                    identity = {}
+                    def validate_identity(value):
+                        identity.update(sign_in_identity(state, settings, value, settings['expected_account_id']))
+                    if device_code:
+                        print('Use a browser on any device to approve this COLLECTOR.', file=sys.stderr, flush=True)
+                        def display_device_code(url, code):
+                            print('COLLECTOR verification URL: ' + url + '\nCOLLECTOR user code: ' + code,
+                                  file=sys.stderr, flush=True)
+                        result = tokens.sign_in_device_code(display=display_device_code,
+                            device_id=options['device_id'], device_label=args.label,
+                            expected_account_id=settings['expected_account_id'],
+                            timeout=options['timeout'], progress=options['progress'],
+                            validate=validate_identity)
+                    else:
+                        if settings['expected_account_id']:
+                            options['validate'] = validate_identity
+                        result = tokens.sign_in(**options)
                 finally:
                     if getattr(args, 'manual_browser', False): authorization_file.unlink(missing_ok=True)
                 state.reset_checkpoints()
                 settings.update(enabled=True, enabled_at=now())
                 state.set('settings', settings)
                 state.set('last_error', None)
-                print(json.dumps({'authentication': result, 'enabled': True, 'sync_started': False}))
+                print(json.dumps({'authentication': result, 'enabled': True, 'sync_started': False, **identity}))
                 return
             settings = state.get('settings', {})
             if action == 'sign-out':
@@ -500,6 +573,12 @@ def port(value):
     return value
 
 
+def account_id(value):
+    if re.fullmatch(r'[0-9a-f]{24}', value) is None:
+        raise argparse.ArgumentTypeError('Expected 24 lowercase hex account ID')
+    return value
+
+
 def add_commands(subparsers, csl):
     parser = subparsers.add_parser('sync', help='Explicit opt-in raw session sync to a configured registry; no automatic service.')
     base = os.environ.get('LOCALAPPDATA') if WINDOWS else os.environ.get('XDG_STATE_HOME')
@@ -520,7 +599,11 @@ def add_commands(subparsers, csl):
     signin.add_argument('--sign-in-timeout', type=int, default=180,
                         help='Seconds to wait for the browser login before giving up (default 180).')
     signin.add_argument('--callback-port', type=port, default=0, help='Loopback port; 0 chooses a free port. Useful with an explicit SSH forward.')
-    signin.add_argument('--manual-browser', action='store_true', help='Write the authorization URL to a private state file, never logs; open it in your own system browser.')
+    mode = signin.add_mutually_exclusive_group()
+    mode.add_argument('--manual-browser', action='store_true', help='Write the authorization URL to a private state file, never logs; open it in your own system browser.')
+    mode.add_argument('--device-code', action='store_true', help='Approve with a verification URL and user code on another device; no local browser or callback needed.')
+    signin.add_argument('--expected-account-id', type=account_id, help='Refuse approval by a different account (24 lowercase hex characters).')
+    signin.add_argument('--reuse-existing', action='store_true', help='Verify and reuse an enabled sign-in with matching profile settings and owner, without new consent or checkpoint reset.')
     status = actions.add_parser('status', help='Short local collector status; no network calls or credentials.')
     status.add_argument('--follow', action='store_true', help='Read-only progress view; Ctrl-C closes this view, not the collector.')
     status.add_argument('--interval', type=positive, default=2, help='Seconds between local progress snapshots.')

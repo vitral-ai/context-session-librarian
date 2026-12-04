@@ -16,7 +16,8 @@ from csl_sync_state import SyncError
 from csl_version import __version__ as VERSION
 
 MAX_RESPONSE = 16 * 1024 * 1024
-ERROR_CODES = {'account_busy', 'recovery_sign_in_required', 'recovery_unbound',
+ERROR_CODES = {'authorization_pending', 'slow_down', 'access_denied', 'expired_token', 'unauthorized_client',
+               'account_busy', 'recovery_sign_in_required', 'recovery_unbound',
                'unauthenticated', 'session_revoked', 'forbidden', 'not_found', 'invalid_input',
                'prefix_mismatch', 'revision_conflict', 'idempotency_conflict', 'limit_exceeded',
                'writer_device_required', 'writer_fenced', 'writer_in_use', 'writer_snapshot_changed',

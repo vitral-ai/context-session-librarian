@@ -4,6 +4,7 @@ import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import math
 import secrets
 import time
 import urllib.parse
@@ -162,6 +163,81 @@ class Tokens:
                 self._save(value)
                 return self.status()
 
+    def sign_in_device_code(self, *, display, timeout=180, device_id=None,
+                            device_label=None, expected_account_id=None, validate=None, progress=None,
+                            monotonic=None, sleep=None):
+        """RFC 8628 approval; only the public verification URI/code leave here.
+
+        Polls are individual submissions, never HTTP-layer retries. Failed or
+        interrupted approval leaves any previous credentials untouched.
+        """
+        monotonic, sleep = monotonic or time.monotonic, sleep or time.sleep
+        endpoint = self.config.get('device_authorization_endpoint')
+        if not endpoint:
+            raise SyncError('device_code_unavailable')
+        fields = {'client_id': self.config['client_id'],
+                  'scope': self.config.get('scope', 'session_sync offline_access')}
+        if device_id:
+            fields['installation_id'] = device_id
+        if device_label:
+            fields['device_label'] = device_label
+        if expected_account_id:
+            fields['expected_account_id'] = expected_account_id
+        with exclusive(self.root, 'oauth.lock'):
+            started = monotonic()
+            approval = self.http.request(checked_url(endpoint), 'POST',
+                data=urllib.parse.urlencode(fields).encode(),
+                headers={'Content-Type': 'application/x-www-form-urlencoded'}, retry=False)
+            for key in ('device_code', 'user_code', 'verification_uri'):
+                value = approval.get(key)
+                if (not isinstance(value, str) or not value or len(value) > 4096 or
+                        any(not 33 <= ord(c) <= 126 for c in value)):
+                    raise SyncError('invalid_device_authorization_response')
+            uri = urllib.parse.urlsplit(approval['verification_uri'])
+            if uri.fragment:
+                raise SyncError('invalid_device_authorization_response')
+            checked_url(urllib.parse.urlunsplit(uri._replace(query='')))
+            expires, interval = approval.get('expires_in'), approval.get('interval', 5)
+            if (type(expires) not in (int, float) or not math.isfinite(expires) or expires <= 0 or
+                    type(interval) not in (int, float) or not math.isfinite(interval) or interval <= 0):
+                raise SyncError('invalid_device_authorization_response')
+            deadline = min(started + expires, started + timeout)
+            display(approval['verification_uri'], approval['user_code'])
+            poll = {'grant_type': 'urn:ietf:params:oauth:grant-type:device_code',
+                    'client_id': self.config['client_id'], 'device_code': approval['device_code']}
+            while monotonic() < deadline:
+                # Wait at least the server interval before every poll, including
+                # the first. Progress is independent of a potentially long wait.
+                next_poll = monotonic() + interval
+                while monotonic() < min(next_poll, deadline):
+                    if progress is not None:
+                        progress(max(0, int(deadline - monotonic())))
+                    sleep(min(10, next_poll - monotonic(), deadline - monotonic()))
+                if monotonic() >= deadline:
+                    break
+                try:
+                    value = token_response(self._exchange(poll))
+                except SyncError as error:
+                    if error.code == 'authorization_pending':
+                        continue
+                    if error.code == 'slow_down':
+                        interval += 5
+                        continue
+                    if error.code == 'access_denied':
+                        raise SyncError('sign_in_denied') from None
+                    if error.code == 'expired_token':
+                        raise SyncError('sign_in_timeout') from None
+                    if error.code == 'registry_unavailable' or error.status == 408:
+                        # RFC 8628: reduce polling frequency on connection timeout.
+                        interval *= 2
+                        continue
+                    raise
+                if validate is not None:
+                    validate(value)
+                self._save(value)
+                return self.status()
+            raise SyncError('sign_in_timeout')
+
 
 def discover(url, *, http=None):
     value = (http or HTTP()).request(checked_url(url))
@@ -172,6 +248,8 @@ def discover(url, *, http=None):
     try:
         result = {'authorization_endpoint': checked_url(value['authorization_endpoint']),
                   'token_endpoint': checked_url(value['token_endpoint'])}
+        if 'device_authorization_endpoint' in value:
+            result['device_authorization_endpoint'] = checked_url(value['device_authorization_endpoint'])
         if 'refresh_replay_grace_seconds' in value:
             grace = value['refresh_replay_grace_seconds']
             if type(grace) is not int or not 0 <= grace <= 30:
