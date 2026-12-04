@@ -115,7 +115,7 @@ class MachineKitTests(unittest.TestCase):
 
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux connector lock")
-    def test_claude_offline_boundary_resolves_standard_sender_routes(self):
+    def test_claude_offline_boundary_uses_private_routes_after_foreign_claim(self):
         if importlib.util.find_spec("nats") is None:
             self.skipTest("optional NATS SDK unavailable")
         from csl_bridge_store import Store
@@ -130,11 +130,13 @@ class MachineKitTests(unittest.TestCase):
             adapter = root / "adapter.json"
             creds = root / "agent.creds"
             session = str(uuid4())
-            original = {"senders": {"other-agent": str(root / "other.json")},
-                        "nats_recipients": ["other-agent"]}
-            with patch.object(KIT, "CONFIG", root):
-                routes = KIT.sender_routes_path()
-            KIT.write_json(routes, original)
+            routes = root / "senders.json"
+            shared_routes = root / "sender-routes.json"
+            original = {"senders": {"claude-agent": str(root / "other.json")},
+                        "nats_recipients": ["claude-agent"]}
+            KIT.write_json(shared_routes, original)
+            with patch.object(KIT, "ROOT", root), patch.object(KIT, "ADAPTER", adapter):
+                launcher = KIT.launcher_source()
             KIT.write(creds, b"synthetic fixture, never used")
             KIT.write_json(adapter, {
                 "tenant": "vi", "servers": ["tls://example.invalid:4222"], "cafile": "unused",
@@ -150,10 +152,17 @@ class MachineKitTests(unittest.TestCase):
             inbox = ClaudeInbox(store, "vi", "claude-agent", session)
             machine = SimpleNamespace(routes=routes, receivers=SimpleNamespace(path=adapter))
             Machine.sender(machine, "claude-agent", True)
-            with patch("csl_agents.SENDER_ROUTES", routes), patch.dict(os.environ):
+            with (patch("csl_agents.SENDER_ROUTES", shared_routes), patch.dict(os.environ),
+                  patch.object(sys, "path", sys.path.copy()),
+                  patch("runpy.run_path") as dispatch,
+                  patch("csl_nats_claude_fallback.pull_at_boundary", new_callable=AsyncMock) as pull):
                 os.environ.pop("CSL_NATS_CONFIG", None)
-                with patch("csl_nats_claude_fallback.pull_at_boundary", new_callable=AsyncMock) as pull:
-                    self.assertTrue(surface_offline(inbox, 1, Mock()))
+                dispatch.side_effect = lambda *_args, **_kwargs: self.assertTrue(
+                    surface_offline(inbox, 1, Mock()),
+                )
+                exec(compile(launcher, "kit-launcher.py", "exec"), {})
+                dispatch.assert_called_once()
                 self.assertEqual(pull.await_args.args[2], adapter)
             Machine.sender(machine, "claude-agent", False)
-            self.assertEqual(json.loads(routes.read_text()), original)
+            self.assertEqual(json.loads(routes.read_text()), {"senders": {}, "nats_recipients": []})
+            self.assertEqual(json.loads(shared_routes.read_text()), original)

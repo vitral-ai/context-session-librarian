@@ -83,9 +83,9 @@ codex resume --remote "unix://${CODEX_HOME:-$HOME/.codex}/app-server-control/app
 
 For Claude, open the selected existing session in the same Claude profile
 used for prepare. Leave the conversation open while the owner enrolls it.
-Provisioning adds the agent's route to the standard local CSL sender routes
-file so hooks can reconnect even when the connector is down. Other agent
-routes and profiles are preserved.
+Installed hooks call the kit’s Python launcher, which binds the kit adapter
+and its private sender routes even when the connector is down. The kit does
+not write the shared CSL sender routes file or change unrelated profiles.
 Give the owner the session UUID through the approved onboarding handoff.
 The live enrollment is complete after the exact delivery test ACK and
 the owner's pair readback pass.

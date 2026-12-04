@@ -159,17 +159,21 @@ def active(unit):
     return ctl("is-active", "--quiet", unit, check=False).returncode == 0
 
 
-def sender_routes_path():
-    # Stock Claude hooks use this file when launched without a CSL environment.
-    return CONFIG / "sender-routes.json"
+def launcher_source():
+    # The same Python launcher is used by the kit CLI and by installed Claude
+    # hooks, even when a native session starts without any CSL environment.
+    return f"""#!/usr/bin/env python3
+import os
+from pathlib import Path
+import runpy
+import sys
 
-
-def verify_sender_route(agent):
-    routes = sender_routes_path()
-    if os.path.lexists(routes):
-        existing = json.loads(private(routes).read_text())["senders"].get(agent)
-        if existing is not None and existing != str(ADAPTER):
-            raise KitError(f"The agent already has a different local CSL sender route: {agent}")
+sys.path.insert(0, {str(RELEASE)!r})
+os.environ["CSL_NATS_CONFIG"] = {str(ADAPTER)!r}
+import csl_agents
+csl_agents.SENDER_ROUTES = Path({str(ROOT / "senders.json")!r})
+runpy.run_path({str(RELEASE / "csl")!r}, run_name="__main__")
+"""
 
 
 def prepare():
@@ -183,7 +187,6 @@ def prepare():
     if not codex:
         raise KitError("Install Codex and make it available on PATH")
     config = json.loads((KIT / "machine.json").read_text())
-    verify_sender_route(config["agent"])
     if config["client"] == "claude" and not shutil.which("claude"):
         raise KitError("Install Claude Code and make it available on PATH")
     codex_home = Path(os.environ.get("CODEX_HOME", HOME / ".codex")).expanduser().absolute()
@@ -230,12 +233,13 @@ def prepare():
             "machine": config["machine"], "credentials": str(CREDS),
             "credentials_dir": str(ROOT / "credentials"), "mailbox_dir": str(ROOT / "mailboxes"),
             "claude_configs": [plan["claude_home"]] if config["client"] == "claude" else [],
-            "sender_routes": str(sender_routes_path()), "launcher": str(RELEASE / "csl"),
+            "sender_routes": str(ROOT / "senders.json"), "launcher": str(ROOT / "launcher.py"),
         })
         csl("bridge", "--home", ROOT / "bridge", "init", "--id", "machine-kit",
             "--runtime-socket", plan["socket"], stdout=subprocess.DEVNULL)
-        write(ROOT / "bin/csl", ("#!/bin/sh\nexport CSL_NATS_CONFIG=" + shlex.quote(str(ADAPTER)) +
-                               "\nexec " + shlex.join([str(PYTHON), str(RELEASE / "csl")]) + ' "$@"\n').encode(), 0o700)
+        write(ROOT / "launcher.py", launcher_source().encode())
+        write(ROOT / "bin/csl", ("#!/bin/sh\nexec " +
+                               shlex.join([str(PYTHON), str(ROOT / "launcher.py")]) + ' "$@"\n').encode(), 0o700)
         write_json(PLAN, plan)
         print(public_key())
     except BaseException:
@@ -325,7 +329,6 @@ async def broker_check():
 def finish(jwt, digest):
     plan = load_plan()
     verify_units(plan)
-    verify_sender_route(plan["kit"]["agent"])
     check_runtime_path(plan)
     subprocess.run([PYTHON, Path(__file__).resolve(), "_jwt", jwt, digest], check=True, timeout=15)
     subprocess.run([PYTHON, Path(__file__).resolve(), "_broker"], check=True, timeout=18)
