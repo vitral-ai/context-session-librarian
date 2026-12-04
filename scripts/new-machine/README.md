@@ -21,7 +21,8 @@ Select `codex` or `claude` and repeat `--pair` for additional approved peers.
 The resulting private directory has its own instructions, scripts, plan,
 archive and checksum manifest. Send the kit and the SHA-256 of `SHA256SUMS`
 through the approved handoff. The default brokers are DEV East and North.
-The default CA is Fedora's public system bundle. For another trust setup,
+The default CA is the installed public system bundle at
+`/etc/pki/tls/certs/ca-bundle.crt` or `/etc/ssl/certs/ca-certificates.crt`. For another trust setup,
 pass `--east`, `--north`, and if needed `--ca` with an approved public PEM
 bundle. Include only certificates in that file.
 

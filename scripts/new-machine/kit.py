@@ -33,7 +33,7 @@ MACHINE = ROOT / "machine.json"
 CREDS = ROOT / "machine.creds"
 SEED = ROOT / "machine.seed"
 PLAN = ROOT / "plan.json"
-CA_SYSTEM = Path("/etc/pki/tls/certs/ca-bundle.crt")
+SYSTEM_CA_BUNDLES = (Path("/etc/pki/tls/certs/ca-bundle.crt"), Path("/etc/ssl/certs/ca-certificates.crt"))
 DEPENDENCIES = ("nats-py==2.17.0", "nkeys==0.2.1", "PyNaCl==1.6.2")
 
 
@@ -183,7 +183,11 @@ def prepare():
         result = ctl("show", name, "--property=LoadState", "--value", check=False, capture=True)
         if os.path.lexists(UNITS / name) or result.stdout.strip() == "loaded":
             raise KitError(f"Existing unit: {name}")
-    ca = KIT / "ca.pem" if config["bundled_ca"] else CA_SYSTEM
+    ca = KIT / "ca.pem" if config["bundled_ca"] else next(
+        (bundle for bundle in SYSTEM_CA_BUNDLES if bundle.is_file()), None,
+    )
+    if ca is None:
+        raise KitError("System CA bundle missing; install ca-certificates or use a kit with an approved public CA")
     ssl.create_default_context(cafile=str(ca))
     ROOT.mkdir(mode=0o700)
     try:
