@@ -35,7 +35,7 @@ def fixture(sid, cwd="/sender/project"):
 class ClaudeTransferTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.home = self.root / "claude"
         self.codex = self.root / "codex"
         self.cwd = self.root / "recipient project"

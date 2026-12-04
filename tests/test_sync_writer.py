@@ -22,7 +22,7 @@ from sync_support import FakeProvider, FakeTokens, Peer
 class WriterTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.env = patch.dict(os.environ, CODEX_HOME=str(self.root/'codex'), CLAUDE_CONFIG_DIR=str(self.root/'claude'))
         self.env.start(); self.addCleanup(self.env.stop)
         self.state = State(self.root/'state'); self.addCleanup(self.state.close)
