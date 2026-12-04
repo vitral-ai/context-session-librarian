@@ -132,14 +132,13 @@ identity and for a pending `request_id`, relays
 inbox subject, and replies `{"ok": true}`. The kit prints the notice and sends an urgent CSL
 message to comms-orchestrator (`--notify` to change; phase D routes it to Luis's person channel) and keeps waiting for the
 final reply. The person views the plain browser through an SSH tunnel and finishes the
-sign-in and the code approval there, then closes the window. The approver only watches
+sign-in and the code approval there (a second tab, on that display only, shows the device
+code from a 0600 file removed afterwards), then closes the window. The approver only watches
 from outside (is the process running) and replies `person_needed` ("a person took over");
 the kit then gives codex 20 seconds and exits 0 if codex signed in. If the window is still
 open when the wait ends, it is closed and the reply is `person_needed` ("not completed in
-time"). `--reattach-after-check` (off, pending Luis) shares the profile instead and lets the
-approver go on in its own browser once a fresh `cf_clearance` row appears in the cookie
-store (read without values); a second check gets one more hand-off in the same window, a
-third ends with `reattach_rechallenge`.
+time"). The approver never goes on in its own
+browser after a person's check.
 csl-secrets' `approver_timeout` must cover the person wait plus the normal run (15m); the
 kit waits 16 minutes.
 

@@ -64,10 +64,10 @@ class FakeClock:
 
 
 class FakePlain:
-    """The person's plain browser: closes or yields a fresh clearance after a number of polls."""
+    """The person's plain browser: the person closes it after a number of polls (None: never)."""
 
-    def __init__(self, browser, closes_at, clears_at):
-        self.browser, self.closes_at, self.clears_at, self.stopped = browser, closes_at, clears_at, False
+    def __init__(self, browser, closes_at):
+        self.browser, self.closes_at, self.stopped = browser, closes_at, False
 
     def running(self):
         return not self.stopped and (self.closes_at is None or self.browser.polls < self.closes_at)
@@ -78,18 +78,14 @@ class FakePlain:
 
 
 class FakeBrowser:
-    """pages for the first open; after: page lists for each open after a hand-off; plain: (closes_at, clears_at)."""
+    """pages: what the automated browser shows; closes_at: polls until the person closes the plain browser."""
 
-    def __init__(self, pages, clock=None, after=(), plain=()):
-        self.pages, self.log, self.clock, self.after, self.plain_script = pages, [], clock, list(after), list(plain)
-        self.polls, self.opened, self.plains = 0, 0, []
-        self.rows = {('.auth.openai.com', 1, 2)}  # an older clearance already in the profile
+    def __init__(self, pages, clock=None, closes_at=None):
+        self.pages, self.log, self.clock, self.closes_at, self.polls = pages, [], clock, closes_at, 0
 
     async def open(self, url):
         self.log.append(('open', url))
-        pages = self.pages if self.opened == 0 else self.after[self.opened - 1]
-        self.opened += 1
-        return FakePage(pages, self.log, self.clock)
+        return FakePage(self.pages, self.log, self.clock)
 
     async def detach(self):
         self.log.append(('detach',))
@@ -97,20 +93,9 @@ class FakeBrowser:
     async def attach(self):
         self.log.append(('attach',))
 
-    def plain(self, url, shared=False):
-        self.log.append(('plain', url, shared))
-        closes_at, clears_at = self.plain_script.pop(0) if self.plain_script else (None, None)
-        self.polls = 0
-        plain = FakePlain(self, closes_at, clears_at)
-        self.plains.append(plain)
-        return plain
-
-    def clearance(self, host):
-        self.log.append(('clearance', host))
-        plain = self.plains[-1] if self.plains else None
-        if plain and plain.clears_at is not None and self.polls >= plain.clears_at:
-            self.rows.add((f'.{host}', 1000 + len(self.plains), 2000))
-        return frozenset(self.rows)
+    def plain(self, url, code):
+        self.log.append(('plain', url, code == CODE))
+        return FakePlain(self, self.closes_at)
 
     async def sleep(self, seconds):
         self.polls += 1
@@ -310,16 +295,16 @@ class ApproverTests(unittest.TestCase):
 
 
 
-def run_person(pages, person_wait=600, notify=True, after=(), plain=(), reattach=False, person_flag=None):
+def run_person(pages, person_wait=600, notify=True, closes_at=None, person_flag=None):
     clock, notices = FakeClock(), []
-    browser, records = FakeBrowser(pages, clock, after, plain), []
+    browser, records = FakeBrowser(pages, clock, closes_at), []
 
     def send(notice):
         notices.append(notice)
         return {'ok': True}
     subject = approver.Approver(browser, FakeSecrets(), PROCEDURE, log=records.append, evidence='/ev', clock=clock,
-                                person_wait=person_wait, notify=send if notify else None, reattach=reattach,
-                                sleep=browser.sleep, person_flag=person_flag)
+                                person_wait=person_wait, notify=send if notify else None, sleep=browser.sleep,
+                                person_flag=person_flag)
     result = asyncio.run(subject.handle(DEFAULT))
     return result, browser.log, notices, records
 
@@ -398,38 +383,35 @@ class GoogleSignInTests(unittest.TestCase):
 
 
 class HandOffTests(unittest.TestCase):
-    """Cloudflare checks go to a person in a plain browser; the approver never drives it."""
+    """Cloudflare checks go to a person in a plain browser; the approver never drives it or goes on after it."""
 
-    def test_default_person_finishes_in_their_own_profile(self):
-        result, log, notices, records = run_person([CF_WAIT] * 12, plain=[(3, None)])
+    def test_person_finishes_in_the_plain_browser(self):
+        result, log, notices, records = run_person([CF_WAIT] * 12, closes_at=3)
         self.assertEqual(result['state'], 'person_needed')
         self.assertIn('a person took over in a plain browser (security_wait)', result['message'])
         self.assertEqual(notices, [{'request_id': 'r-1', 'attempt_id': ATTEMPT, 'page': 'security_wait',
                                     'wait_seconds': 600, 'account': 'plan@example.test'}])
-        steps = [entry for entry in log if entry[0] in ('close', 'detach', 'plain', 'plain_stop', 'attach')]
-        self.assertEqual(steps, [('close',), ('detach',), ('plain', 'https://auth.openai.com/codex/device', False),
-                                 ('plain_stop',), ('attach',)])
-        self.assertFalse(any(entry[0] in ('fill', 'click', 'clearance') for entry in log))  # no cookie read either
+        steps = [entry for entry in log if entry[0] in ('close', 'detach', 'plain', 'plain_stop', 'attach', 'open')]
+        self.assertEqual(steps, [('open', PROCEDURE['start_url']), ('close',), ('detach',),
+                                 ('plain', 'https://auth.openai.com/codex/device', True), ('plain_stop',), ('attach',),
+                                 ('close',)])  # the automated browser never opens a page again in this run
+        self.assertFalse(any(entry[0] in ('fill', 'click') for entry in log))
         self.assertEqual([r['event'] for r in records],
                          ['codex_handoff', 'codex_person_check', 'codex_person_notice', 'codex_handoff_end',
                           'codex_approval'])
         self.assertEqual(records[3]['outcome'], 'closed')
         self.assertEqual(records[-1]['page'], 'security_wait_handed_off')
+        self.assertNotIn(CODE, str(records) + str(notices) + str(result))
 
-    def test_default_unanswered_window_stops_the_plain_browser(self):
+    def test_unanswered_window_stops_the_plain_browser(self):
         result, log, notices, records = run_person([CF_WAIT] * 12, person_wait=60)
         self.assertIn('not completed in time (security_wait)', result['message'])
         self.assertEqual(len(notices), 1)
-        self.assertEqual(log[-2:], [('plain_stop',), ('attach',)])
+        self.assertEqual(log[-3:], [('plain_stop',), ('attach',), ('close',)])
         self.assertEqual(records[-1]['page'], 'security_wait_unanswered')
 
-    def test_default_ignores_a_clearance(self):
-        result, log, _, _ = run_person([CHECKBOX], person_wait=60, plain=[(None, 1)], after=[[DEVICE, CONSENT, DONE]])
-        self.assertEqual(result['state'], 'person_needed')
-        self.assertEqual([entry for entry in log if entry[0] == 'open'], [('open', PROCEDURE['start_url'])])
-
     def test_captcha_page_is_handed_off_with_evidence(self):
-        result, log, notices, _ = run_person([CHECKBOX], plain=[(1, None)])
+        result, log, notices, _ = run_person([CHECKBOX], closes_at=1)
         self.assertEqual(notices[0]['page'], 'captcha')
         self.assertIn(('screenshot', f'/ev/{ATTEMPT}-captcha.png'), log)
         self.assertIn('captcha', result['message'])
@@ -445,33 +427,6 @@ class HandOffTests(unittest.TestCase):
         self.assertEqual(result['state'], 'person_needed')
         self.assertFalse(any(entry[0] == 'detach' for entry in log))
 
-    def test_reattach_goes_on_after_a_fresh_clearance(self):
-        result, log, notices, records = run_person([CF_WAIT] * 12, reattach=True, plain=[(None, 2)],
-                                                   after=[[DEVICE, CONSENT, DONE]])
-        self.assertEqual(result, {'state': 'approved', 'message': 'approved', 'attempt_id': ATTEMPT})
-        self.assertIn(('plain', 'https://auth.openai.com/codex/device', True), log)
-        handoff_end = log.index(('attach',))
-        self.assertFalse(any(entry[0] in ('fill', 'click') for entry in log[:handoff_end]))
-        self.assertEqual(log[handoff_end + 1], ('open', 'https://auth.openai.com/codex/device'))
-        self.assertEqual(len(notices), 1)
-        self.assertEqual(next(r for r in records if r['event'] == 'codex_handoff_end')['outcome'], 'cleared')
-
-    def test_reattach_rechallenge_gets_one_more_hand_off_then_stops(self):
-        result, log, notices, records = run_person([CHECKBOX], reattach=True, plain=[(None, 1), (None, 1)],
-                                                   after=[[CHECKBOX], [CHECKBOX]])
-        self.assertEqual(result['state'], 'person_needed')
-        self.assertEqual(records[-1]['page'], 'reattach_rechallenge')
-        self.assertEqual(len([e for e in log if e[0] == 'plain']), 2)
-        self.assertEqual(len(notices), 1)  # one notice per request
-        self.assertEqual(log[-1], ('close',))
-
-    def test_reattach_second_hand_off_shares_the_one_window(self):
-        result, _, _, records = run_person([CHECKBOX], person_wait=60, reattach=True, plain=[(None, 10), (None, None)],
-                                           after=[[CHECKBOX]])
-        self.assertEqual(records[-1]['page'], 'captcha_unanswered')
-        polls = sum(1 for r in records if r['event'] == 'codex_handoff')
-        self.assertEqual(polls, 2)  # 10 polls (50s) then the remaining 10s, not another full minute
-
     def test_flag_exists_only_while_the_person_works(self):
         import tempfile
 
@@ -479,11 +434,11 @@ class HandOffTests(unittest.TestCase):
             flag, seen = Path(directory) / 'person-wait', []
 
             class Browser(FakeBrowser):
-                def plain(self, url, shared=False):
+                def plain(self, url, code):
                     seen.append(flag.read_text())
-                    return super().plain(url, shared)
+                    return super().plain(url, code)
             clock = FakeClock()
-            browser = Browser([CHECKBOX], clock, plain=[(1, None)])
+            browser = Browser([CHECKBOX], clock, closes_at=1)
             subject = approver.Approver(browser, FakeSecrets(), PROCEDURE, log=lambda r: None, clock=clock,
                                         person_wait=60, person_flag=flag, sleep=browser.sleep)
             self.assertEqual(asyncio.run(subject.handle(DEFAULT))['state'], 'person_needed')
@@ -496,7 +451,7 @@ class HandOffTests(unittest.TestCase):
             flag = Path(directory) / 'person-wait'
 
             class Browser(FakeBrowser):
-                def plain(self, url, shared=False):
+                def plain(self, url, code):
                     raise OSError('no chromium')
             clock = FakeClock()
             browser = Browser([CHECKBOX], clock)
@@ -514,7 +469,7 @@ class HandOffTests(unittest.TestCase):
 
         def refused(notice):
             raise Refused()
-        browser = FakeBrowser([CHECKBOX], clock, plain=[(2, None)])
+        browser = FakeBrowser([CHECKBOX], clock, closes_at=2)
         subject = approver.Approver(browser, FakeSecrets(), PROCEDURE, log=records.append, clock=clock,
                                     person_wait=600, notify=refused, sleep=browser.sleep)
         self.assertIn('took over', asyncio.run(subject.handle(DEFAULT))['message'])
@@ -541,47 +496,32 @@ class HandOffTests(unittest.TestCase):
 
 
 class PlainBrowserTests(unittest.TestCase):
-    def test_plain_chromium_has_no_automation_flags(self):
-        with unittest.mock.patch('subprocess.Popen') as popen:
-            approver.PlainChromium('/chromium', '/profile-person', 'https://auth.openai.com/codex/device')
-        argv = popen.call_args.args[0]
-        self.assertEqual(argv, ['/chromium', '--user-data-dir=/profile-person', '--no-first-run',
-                                '--no-default-browser-check', 'https://auth.openai.com/codex/device'])
-        self.assertFalse(any('automation' in arg or 'remote-debugging' in arg for arg in argv))
+    def test_plain_chromium_shows_the_code_on_screen_only(self):
+        import tempfile
 
-    def test_person_profile_is_separate_unless_shared(self):
+        with tempfile.TemporaryDirectory() as directory, unittest.mock.patch('subprocess.Popen') as popen:
+            popen.return_value.poll.return_value = 0
+            plain = approver.PlainChromium('/chromium', directory, 'https://auth.openai.com/codex/device', CODE)
+            argv = popen.call_args.args[0]
+            page = Path(directory) / 'codex-device-code.html'
+            self.assertEqual(argv, ['/chromium', f'--user-data-dir={directory}', '--no-first-run',
+                                    '--no-default-browser-check', page.resolve().as_uri(),
+                                    'https://auth.openai.com/codex/device'])
+            self.assertFalse(any('automation' in arg or 'remote-debugging' in arg or CODE in arg for arg in argv))
+            self.assertEqual(page.stat().st_mode & 0o777, 0o600)
+            self.assertIn(CODE, page.read_text())
+            plain.stop()
+            self.assertFalse(page.exists())
+
+    def test_person_profile_is_never_the_automated_one(self):
         import tempfile
 
         with tempfile.TemporaryDirectory() as directory, unittest.mock.patch('subprocess.Popen') as popen:
             browser = approver.PlaywrightBrowser(Path(directory) / 'profile', '/chromium')
-            browser.plain('https://auth.openai.com/')
+            browser.plain('https://auth.openai.com/', CODE)
             person = Path(directory) / 'profile-person'
             self.assertEqual(popen.call_args.args[0][1], f'--user-data-dir={person}')
             self.assertEqual(person.stat().st_mode & 0o777, 0o700)
-            browser.plain('https://auth.openai.com/', shared=True)
-            self.assertEqual(popen.call_args.args[0][1], f'--user-data-dir={Path(directory) / "profile"}')
-
-    def test_clearance_reads_rows_never_values(self):
-        import sqlite3
-        import tempfile
-
-        with tempfile.TemporaryDirectory() as directory:
-            self.assertEqual(approver.clearance(directory, 'auth.openai.com'), frozenset())
-            store = Path(directory) / 'Default' / 'Network'
-            store.mkdir(parents=True)
-            db = sqlite3.connect(store / 'Cookies')
-            db.execute('CREATE TABLE cookies (host_key, name, value, encrypted_value, creation_utc, expires_utc)')
-            db.executemany('INSERT INTO cookies VALUES (?, ?, ?, ?, ?, ?)', [
-                ('.auth.openai.com', 'cf_clearance', 'CANARY-cookie', b'CANARY', 10, 20),
-                ('.chatgpt.com', 'cf_clearance', 'CANARY-cookie', b'CANARY', 11, 21),
-                ('.auth.openai.com', '__cf_bm', 'CANARY-cookie', b'CANARY', 12, 22)])
-            db.commit()
-            db.close()
-            rows = approver.clearance(directory, 'auth.openai.com')
-            self.assertEqual(rows, frozenset({('.auth.openai.com', 10, 20)}))
-            self.assertNotIn('CANARY', str(rows))
-            (store / 'Cookies').write_bytes(b'not a database')
-            self.assertIsNone(approver.clearance(directory, 'auth.openai.com'))
 
 
 class ServeTests(unittest.TestCase):
@@ -589,7 +529,7 @@ class ServeTests(unittest.TestCase):
         import types
 
         args = types.SimpleNamespace(procedure=None, name='codex-approver', nats_config='/c', person_wait=600,
-                                     headed=False, reattach_after_check=False)
+                                     headed=False)
         vars(args).update(overrides)
         with unittest.mock.patch('csl_secrets_kit.runtime_entries', lambda path: {'codex-approver': '/creds'}), \
                 unittest.mock.patch('csl_nats.config', lambda *a, **k: {'agents': {}, 'tenant': 'vi', 'servers': []}), \
@@ -599,10 +539,6 @@ class ServeTests(unittest.TestCase):
     def test_person_wait_needs_a_headed_browser(self):
         with self.assertRaisesRegex(Exception, 'needs --headed'):
             self.serve()
-
-    def test_reattach_needs_person_wait(self):
-        with self.assertRaisesRegex(Exception, 'needs --person-wait'):
-            self.serve(person_wait=0, reattach_after_check=True)
 
 
 if __name__ == '__main__':
