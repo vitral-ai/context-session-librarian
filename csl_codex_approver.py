@@ -457,13 +457,18 @@ class PlainChromium:
         descriptor = os.open(self.code_page, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(descriptor, 'w', encoding='utf-8') as handle:
             shown = html.escape(code)
-            handle.write(f'<!DOCTYPE html><title>Codex code {shown}</title>'
+            handle.write('<!DOCTYPE html><title>Codex device code</title>'
                          f'<p style="font: 48px monospace">{shown}</p>'
                          '<p>Enter this code on the OpenAI tab, approve, then close this browser.</p>')
-        self.process = subprocess.Popen(
-            [executable, f'--user-data-dir={profile}', '--no-first-run', '--no-default-browser-check',
-             self.code_page.resolve().as_uri(), url],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        try:
+            self.process = subprocess.Popen(
+                [executable, f'--user-data-dir={profile}', '--no-first-run', '--no-default-browser-check',
+                 self.code_page.resolve().as_uri(), url],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True)
+        except BaseException:
+            self.code_page.unlink(missing_ok=True)
+            raise
 
     def running(self):
         return self.process.poll() is None

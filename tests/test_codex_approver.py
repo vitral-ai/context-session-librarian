@@ -510,8 +510,18 @@ class PlainBrowserTests(unittest.TestCase):
             self.assertFalse(any('automation' in arg or 'remote-debugging' in arg or CODE in arg for arg in argv))
             self.assertEqual(page.stat().st_mode & 0o777, 0o600)
             self.assertIn(CODE, page.read_text())
+            self.assertNotIn(CODE, page.read_text().split('</title>')[0])  # not in the window title or history
             plain.stop()
             self.assertFalse(page.exists())
+
+    def test_failed_launch_removes_the_code_page(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory, \
+                unittest.mock.patch('subprocess.Popen', side_effect=OSError('no chromium')):
+            with self.assertRaises(OSError):
+                approver.PlainChromium('/chromium', directory, 'https://auth.openai.com/codex/device', CODE)
+            self.assertEqual(list(Path(directory).iterdir()), [])
 
     def test_person_profile_is_never_the_automated_one(self):
         import tempfile
