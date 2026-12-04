@@ -8,6 +8,19 @@ The version records below refer to their original published tags, which are unch
 
 ## Version records
 
+### v0.5.24 — Windows Claude destination namespace
+
+Computed Claude destinations now use the same Windows extended-path namespace
+as the configured provider home before existing containment and reparse checks.
+This repairs cross-device staging and explicit same-ID import into an absent
+Windows Claude destination, preserving native UUIDs, bytes and request replay.
+Generic Claude bundle and transfer consumers use the same construction helper.
+Linux paths and the native containment/reparse rules remain unchanged.
+
+Upgrade from the exact archive with the original retained prefix. Verify the
+exact installed version and binding/workspace/Resume help. v0.5.21 remains
+superseded and must not be installed. Host pairing and rollout are separate.
+
 ### v0.5.23 — standalone handoff release writer header
 
 Standalone handoff release sends the validated source writer generation in
