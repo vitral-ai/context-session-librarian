@@ -53,7 +53,9 @@ class Tokens:
         return self.http.request(checked_url(self.config['token_endpoint']), 'POST',
                                  data=urllib.parse.urlencode(fields).encode(),
                                  headers={'Content-Type': 'application/x-www-form-urlencoded'}, retry=False,
-                                 **({'timeout': timeout} if timeout is not None else {}))
+                                 **({'timeout': timeout} if timeout is not None else {}),
+                                 **({'device_code': True} if fields.get('grant_type') ==
+                                    'urn:ietf:params:oauth:grant-type:device_code' else {}))
 
     def access_token(self, force_refresh=False):
         with exclusive(self.root, 'oauth.lock'):
@@ -190,7 +192,7 @@ class Tokens:
                 approval = self.http.request(checked_url(endpoint), 'POST',
                     data=urllib.parse.urlencode(fields).encode(),
                     headers={'Content-Type': 'application/x-www-form-urlencoded'}, retry=False,
-                    timeout=timeout)
+                    timeout=timeout, device_code=True)
             except SyncError as error:
                 # Only this definitive pre-code refusal permits automatic PKCE
                 # fallback. Poll failures must never start a second approval.

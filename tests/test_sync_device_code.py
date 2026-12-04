@@ -179,6 +179,20 @@ class DeviceCodeTests(unittest.TestCase):
                 self.assertEqual(validated, [] if late_at == 'poll' else [True])
                 self.assertFalse(self.tokens.path.exists())
 
+    def test_device_oauth_errors_are_opted_in_per_request_only(self):
+        import urllib.error
+        from csl_sync_http import HTTP, DEVICE_CODE_ERRORS
+        http = HTTP(attempts=1)
+        for code in DEVICE_CODE_ERRORS:
+            for device in (False, True, False):
+                failure = urllib.error.HTTPError(self.origin + '/token', 400, 'fixture', {},
+                    io.BytesIO(json.dumps({'error': code}).encode()))
+                with self.subTest(code=code, device=device), \
+                        patch.object(http.opener, 'open', side_effect=failure), \
+                        self.assertRaises(SyncError) as raised:
+                    http.request(self.origin + '/token', 'POST', data=b'fixture', device_code=device)
+                self.assertEqual(raised.exception.code, code if device else 'http_400')
+
     def test_deadline_at_dispatch_is_a_typed_timeout_without_a_poll(self):
         reads_after_wait = []
         def clock():

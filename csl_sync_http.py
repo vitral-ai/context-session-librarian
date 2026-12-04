@@ -16,8 +16,8 @@ from csl_sync_state import SyncError
 from csl_version import __version__ as VERSION
 
 MAX_RESPONSE = 16 * 1024 * 1024
-ERROR_CODES = {'authorization_pending', 'slow_down', 'access_denied', 'expired_token', 'unauthorized_client',
-               'account_busy', 'recovery_sign_in_required', 'recovery_unbound',
+DEVICE_CODE_ERRORS = {'authorization_pending', 'slow_down', 'access_denied', 'expired_token', 'unauthorized_client'}
+ERROR_CODES = {'account_busy', 'recovery_sign_in_required', 'recovery_unbound',
                'unauthenticated', 'session_revoked', 'forbidden', 'not_found', 'invalid_input',
                'prefix_mismatch', 'revision_conflict', 'idempotency_conflict', 'limit_exceeded',
                'writer_device_required', 'writer_fenced', 'writer_in_use', 'writer_snapshot_changed',
@@ -132,11 +132,12 @@ class HTTP:
     def error_metadata(self, failure, detail):
         """Optional boundary for a subclass to retain validated public metadata."""
 
-    def request(self, url, method='GET', *, data=None, headers=None, retry=False, writer_busy=False, timeout=None):
+    def request(self, url, method='GET', *, data=None, headers=None, retry=False, writer_busy=False, timeout=None, device_code=False):
         budget = (writer_busy if isinstance(writer_busy, WriterRetryBudget) else
                   WriterRetryBudget() if writer_busy else None)
         deadline = budget.deadline if budget else None
         request_timeout = self.timeout if timeout is None else min(self.timeout, timeout)
+        accepted_errors = self.error_codes | DEVICE_CODE_ERRORS if device_code else self.error_codes
         attempt = 0
         while True:
             if budget:
@@ -171,7 +172,7 @@ class HTTP:
                     code, delay, detail = None, None, None
                 finally:
                     error.close()
-                if not isinstance(code, str) or code not in self.error_codes:
+                if not isinstance(code, str) or code not in accepted_errors:
                     code = 'http_' + str(error.code)
                 transient = error.code in (408, 429, 500, 502, 503, 504)
                 delay = min(max(float(delay), 0), 30) if type(delay) in (float, int) and math.isfinite(delay) else None
