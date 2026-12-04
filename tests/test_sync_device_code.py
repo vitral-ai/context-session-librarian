@@ -113,10 +113,10 @@ class DeviceCodeTests(unittest.TestCase):
     def test_transport_timeout_backs_off_without_http_retries(self):
         real = self.tokens._exchange
         calls = []
-        def exchange(fields):
+        def exchange(fields, **options):
             calls.append(self.elapsed)
             if len(calls) == 1: raise SyncError('registry_unavailable', retryable=True)
-            return real(fields)
+            return real(fields, **options)
         with patch.object(self.tokens, '_exchange', side_effect=exchange): self.sign_in()
         self.assertEqual(calls, [5, 15])
 
@@ -154,6 +154,58 @@ class DeviceCodeTests(unittest.TestCase):
         self.assertIn('--device-code', err.getvalue())
         self.assertNotIn('private-device-code', err.getvalue())
         self.state = State(args.sync_home)
+
+    def test_late_poll_or_validation_never_saves_and_poll_uses_remaining_timeout(self):
+        for late_at in ('poll', 'validation'):
+            with self.subTest(late_at=late_at):
+                self.elapsed = 0
+                self.replies = [(200, {'token_type': 'Bearer', 'access_token': 'private-access',
+                                      'refresh_token': 'private-refresh', 'expires_in': 600})]
+                real = self.tokens._exchange
+                validated = []
+                def exchange(fields, **options):
+                    self.assertEqual(options['timeout'], 5)
+                    value = real(fields, **options)
+                    if late_at == 'poll': self.elapsed = 25
+                    return value
+                def validate(value):
+                    validated.append(True)
+                    self.elapsed = 25
+                with patch.object(self.tokens, '_exchange', side_effect=exchange), \
+                        patch.object(self.tokens.http.opener, 'open', wraps=self.tokens.http.opener.open) as opened:
+                    with self.assertRaisesRegex(SyncError, 'sign_in_timeout'):
+                        self.sign_in(timeout=10, validate=validate)
+                self.assertEqual([call.kwargs['timeout'] for call in opened.call_args_list], [10, 5])
+                self.assertEqual(validated, [] if late_at == 'poll' else [True])
+                self.assertFalse(self.tokens.path.exists())
+
+    def test_only_automatic_pre_code_client_refusal_falls_back_to_pkce(self):
+        from codex_sessions import build_parser
+        from csl_sync import command
+        # Exercise the real authorization request; no code has been issued.
+        original = self.tokens.http.request
+        def refused(url, *args, **options):
+            if url.endswith('/device'):
+                raise SyncError('unauthorized_client', status=400)
+            return original(url, *args, **options)
+        for explicit in (False, True):
+            args = build_parser().parse_args(['sync', '--home', str(self.state.root), 'sign-in',
+                '--endpoint', self.origin + '/registry', '--discovery-url', self.origin + '/discovery',
+                '--client-id', 'personal-client'] + (['--device-code'] if explicit else []))
+            self.state.close()
+            with patch('csl_sync.headless_sign_in', return_value=True), \
+                    patch('csl_sync_auth.HTTP.request', side_effect=refused), \
+                    patch('csl_sync.Tokens.sign_in', return_value={'signed_in': True}) as pkce, \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                if explicit:
+                    with self.assertRaises(SystemExit) as exited: command(args, None)
+                    self.assertEqual(exited.exception.code, 2)
+                    pkce.assert_not_called()
+                else:
+                    command(args, None)
+                    pkce.assert_called_once()
+            self.state = State(args.sync_home)
+            self.assertFalse(self.tokens.path.exists())
 
     def reuse_args(self):
         from codex_sessions import build_parser

@@ -49,10 +49,11 @@ class Tokens:
         with exclusive(self.root, 'oauth.lock'):
             self._save({'refresh_state': 'revoked'})
 
-    def _exchange(self, fields):
+    def _exchange(self, fields, *, timeout=None):
         return self.http.request(checked_url(self.config['token_endpoint']), 'POST',
                                  data=urllib.parse.urlencode(fields).encode(),
-                                 headers={'Content-Type': 'application/x-www-form-urlencoded'}, retry=False)
+                                 headers={'Content-Type': 'application/x-www-form-urlencoded'}, retry=False,
+                                 **({'timeout': timeout} if timeout is not None else {}))
 
     def access_token(self, force_refresh=False):
         with exclusive(self.root, 'oauth.lock'):
@@ -185,9 +186,17 @@ class Tokens:
             fields['expected_account_id'] = expected_account_id
         with exclusive(self.root, 'oauth.lock'):
             started = monotonic()
-            approval = self.http.request(checked_url(endpoint), 'POST',
-                data=urllib.parse.urlencode(fields).encode(),
-                headers={'Content-Type': 'application/x-www-form-urlencoded'}, retry=False)
+            try:
+                approval = self.http.request(checked_url(endpoint), 'POST',
+                    data=urllib.parse.urlencode(fields).encode(),
+                    headers={'Content-Type': 'application/x-www-form-urlencoded'}, retry=False,
+                    timeout=timeout)
+            except SyncError as error:
+                # Only this definitive pre-code refusal permits automatic PKCE
+                # fallback. Poll failures must never start a second approval.
+                if error.code == 'unauthorized_client' and error.status in (400, 401, 403):
+                    raise SyncError('device_code_unavailable') from None
+                raise
             for key in ('device_code', 'user_code', 'verification_uri'):
                 value = approval.get(key)
                 if (not isinstance(value, str) or not value or len(value) > 4096 or
@@ -216,7 +225,7 @@ class Tokens:
                 if monotonic() >= deadline:
                     break
                 try:
-                    value = token_response(self._exchange(poll))
+                    value = token_response(self._exchange(poll, timeout=deadline - monotonic()))
                 except SyncError as error:
                     if error.code == 'authorization_pending':
                         continue
@@ -232,8 +241,12 @@ class Tokens:
                         interval *= 2
                         continue
                     raise
+                if monotonic() >= deadline:
+                    raise SyncError('sign_in_timeout')
                 if validate is not None:
                     validate(value)
+                if monotonic() >= deadline:
+                    raise SyncError('sign_in_timeout')
                 self._save(value)
                 return self.status()
             raise SyncError('sign_in_timeout')

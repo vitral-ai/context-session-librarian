@@ -86,7 +86,10 @@ and tokens are never printed. Approval uses the same private credential file,
 profile device ID, consent scopes and normal registration path.
 
 On Linux with no `DISPLAY`, `WAYLAND_DISPLAY` or explicit `BROWSER`, CSL selects
-device approval automatically when discovery advertises it. `--manual-browser`
+device approval automatically when discovery advertises it. If that initial request
+is definitively refused as unauthorized for the client before a code is issued,
+automatic mode falls back to PKCE; explicit `--device-code` fails instead.
+No poll or ambiguous failure starts a second approval. `--manual-browser`
 or a nonzero `--callback-port` preserves loopback. Windows and macOS keep browser
 PKCE as the default; use `--device-code` explicitly for headless setup. Polling
 honors the advertised interval (default five seconds), adds five seconds on

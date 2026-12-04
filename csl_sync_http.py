@@ -132,10 +132,11 @@ class HTTP:
     def error_metadata(self, failure, detail):
         """Optional boundary for a subclass to retain validated public metadata."""
 
-    def request(self, url, method='GET', *, data=None, headers=None, retry=False, writer_busy=False):
+    def request(self, url, method='GET', *, data=None, headers=None, retry=False, writer_busy=False, timeout=None):
         budget = (writer_busy if isinstance(writer_busy, WriterRetryBudget) else
                   WriterRetryBudget() if writer_busy else None)
         deadline = budget.deadline if budget else None
+        request_timeout = self.timeout if timeout is None else min(self.timeout, timeout)
         attempt = 0
         while True:
             if budget:
@@ -145,8 +146,8 @@ class HTTP:
             try:
                 request = urllib.request.Request(url, data=data, method=method, headers=headers or {})
                 self.request_created(request)
-                with self.opener.open(request, timeout=min(self.timeout, max(0.001, deadline - time.monotonic()))
-                                      if deadline is not None else self.timeout) as response:
+                with self.opener.open(request, timeout=min(request_timeout, max(0.001, deadline - time.monotonic()))
+                                      if deadline is not None else request_timeout) as response:
                     raw = response.read(MAX_RESPONSE + 1)
                     if len(raw) > MAX_RESPONSE:
                         raise SyncError('response_limit_exceeded')

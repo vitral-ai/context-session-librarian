@@ -361,12 +361,21 @@ def command(args, csl):
                         def display_device_code(url, code):
                             print('COLLECTOR verification URL: ' + url + '\nCOLLECTOR user code: ' + code,
                                   file=sys.stderr, flush=True)
-                        result = tokens.sign_in_device_code(display=display_device_code,
-                            device_id=options['device_id'], device_label=args.label,
-                            expected_account_id=settings['expected_account_id'],
-                            timeout=options['timeout'], progress=options['progress'],
-                            validate=validate_identity)
-                    else:
+                        try:
+                            result = tokens.sign_in_device_code(display=display_device_code,
+                                device_id=options['device_id'], device_label=args.label,
+                                expected_account_id=settings['expected_account_id'],
+                                timeout=options['timeout'], progress=options['progress'],
+                                validate=validate_identity)
+                        except SyncError as error:
+                            if getattr(args, 'device_code', False) or error.code != 'device_code_unavailable':
+                                raise
+                            device_code = False
+                            settings['device_code'] = False
+                            state.set('settings', settings)
+                            print('Device approval is unavailable for this client; using COLLECTOR browser sign-in.',
+                                  file=sys.stderr, flush=True)
+                    if not device_code:
                         if settings['expected_account_id']:
                             options['validate'] = validate_identity
                         result = tokens.sign_in(**options)
