@@ -222,10 +222,11 @@ class Tokens:
                     if progress is not None:
                         progress(max(0, int(deadline - monotonic())))
                     sleep(min(10, next_poll - monotonic(), deadline - monotonic()))
-                if monotonic() >= deadline:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
                     break
                 try:
-                    value = token_response(self._exchange(poll, timeout=deadline - monotonic()))
+                    value = token_response(self._exchange(poll, timeout=remaining))
                 except SyncError as error:
                     if error.code == 'authorization_pending':
                         continue

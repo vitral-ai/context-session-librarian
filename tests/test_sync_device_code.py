@@ -179,6 +179,21 @@ class DeviceCodeTests(unittest.TestCase):
                 self.assertEqual(validated, [] if late_at == 'poll' else [True])
                 self.assertFalse(self.tokens.path.exists())
 
+    def test_deadline_at_dispatch_is_a_typed_timeout_without_a_poll(self):
+        reads_after_wait = []
+        def clock():
+            if self.elapsed >= 5:
+                reads_after_wait.append(True)
+                # The wait condition passes just before expiry; dispatch samples
+                # the expired deadline once and must not open a token request.
+                return 5 if len(reads_after_wait) == 1 else 10
+            return self.elapsed
+        with self.assertRaisesRegex(SyncError, 'sign_in_timeout'):
+            self.tokens.sign_in_device_code(display=lambda *args: None, timeout=10,
+                device_id=self.state.get('device_id'), monotonic=clock, sleep=self.sleep)
+        self.assertEqual(self.poll_times, [])
+        self.assertFalse(self.tokens.path.exists())
+
     def test_only_automatic_pre_code_client_refusal_falls_back_to_pkce(self):
         from codex_sessions import build_parser
         from csl_sync import command
