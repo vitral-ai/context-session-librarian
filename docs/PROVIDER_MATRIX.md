@@ -74,6 +74,7 @@ registry. Update implementation, tests and this document in the same change.
 | --- | --- | --- | --- |
 | `admin` | experimental | experimental | not-integrated |
 | `agents` | experimental | experimental | not-integrated |
+| `comms` | experimental | experimental | not-integrated |
 | `annotate` | supported | not-integrated | not-integrated |
 | `backup` | experimental | not-integrated | not-integrated |
 | `bridge` | experimental | experimental | not-integrated |
