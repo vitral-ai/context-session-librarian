@@ -66,3 +66,9 @@ supervisor to repair a receiver where available, and checks delivery again.
 Run credential recovery on the target host with its private adapter file and an
 authorized owner connection. On an unreachable host, use the approved local
 operator path. A closed native window needs the printed provider resume command.
+
+If a Claude session is open twice, its hooks show the other live window and
+hold messages in the inbox. Keep one window open and close the duplicate.
+Status shows duplicate or missing windows from the current delivery check
+and includes a verified locator when available. The connector reports blocked
+wakes to control for the agent's coordinator.
