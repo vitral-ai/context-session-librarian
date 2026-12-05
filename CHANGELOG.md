@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.5.26
+
+- Support a conservative standalone return to an unchanged retired Codex or
+  Claude checkpoint. Require the saved exact release inventory and authenticated
+  handoff history, complete-record transcript ancestry and unchanged companions.
+  Archive old bytes privately and publish companions before the primary under the
+  native lock, with durable exact-request crash recovery.
+- Keep proven post-acquire return conflicts durably fenced with their acquired
+  receipt; ambiguous I/O stays unresolved. Missing historical proof and changed
+  retired checkpoints refuse before acquisition. Older releases without saved
+  proof cannot authorize replacement; forward moves remain supported.
+- Include inherited comms PRs #349 and #351–#358: invitation and resumable join installer, pinned
+  private bootstrap, owner inventory/channel checks and credential reissue.
+  Report exact local credential expiry separately from fleet delivery, and fence
+  delegated inspection and directional receipts against identity changes.
+- Include optional secrets-kit/approver fixes #360–#362: keep Codex waiting
+  after a person handoff, report an immediately failed plain-browser start, and
+  optionally check view-tunnel readiness before notifying the person. These paths
+  require an explicitly running kit/approver; ordinary collector installs are unchanged.
+- Include #364's fixed-reason startup diagnostics and browser-liveness checks
+  throughout view setup, and #365/#366's recipient-scope repair. #368/#369
+  print device approval details to the requesting agent and send them only to
+  registry-selected coordinators; arbitrary notice overrides remain code-free.
+- Include #372's ACS email endpoint repair: require a canonical HTTPS ACS origin
+  and refuse redirects before sending the managed-identity credential.
+- Include #367's explicit comms-join recovery for local app-server conflicts and
+  expired unfinished invitations. Include #370/#371's native-window reports and
+  Claude delivery holds when the registered native window is missing or duplicated.
+  Upgraded comms installs gain duplicate/zero-window detection, second-window hook
+  warnings, held delivery while ambiguous, coordinator notices and status lines.
+  Collector-only installs without comms enrollment do not enable these behaviors.
+
 ## 0.5.25
 
 - Support personal collector sign-in with `--device-code`: display the verification
