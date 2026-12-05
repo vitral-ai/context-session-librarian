@@ -1,0 +1,283 @@
+"""Delivery diagnosis and safe local rendering of recovery commands."""
+
+import asyncio
+from contextlib import closing
+import json
+import shlex
+import sqlite3
+import time
+
+from csl_agents_ops import printable, safe_cwd
+from csl_bridge_store import BridgeError, identifier
+
+REASONS = {
+    'expired': 'expired creds',
+    'no_current_issuance': 'no current issuance',
+    'agent_not_loaded': 'window closed',
+    'adapter_down': 'adapter down',
+    'revoked': 'revoked',
+    'hierarchy_instructions_missing': 'hierarchy instructions missing',
+    'request_unconfirmed': 'check unconfirmed',
+    'no_ack': 'delivery ACK missing',
+    'no_reply': 'check result missing',
+}
+
+
+def open_command(row):
+    """Use structured registration and machine-local path facts only."""
+    try:
+        session = identifier(row['session'])
+    except (BridgeError, KeyError, TypeError, ValueError):
+        return None
+    cwd = safe_cwd(row.get('cwd'))
+    if not cwd:
+        return None
+    provider = row.get('cli')
+    if provider == 'codex':
+        socket = safe_cwd(row.get('runtime_socket'))
+        if not socket:
+            return None
+        from csl_move_target import target_command
+
+        args = target_command('codex', session, cwd, runtime=socket)
+    elif provider == 'claude':
+        args = ['claude', '--resume', session, '--dangerously-skip-permissions']
+        profile = safe_cwd(row.get('claude_config'))
+        if profile:
+            return (f'cd -- {shlex.quote(cwd)} && CLAUDE_CONFIG_DIR={shlex.quote(profile)} '
+                    + shlex.join(args))
+    else:
+        return None
+    return f'cd -- {shlex.quote(cwd)} && {shlex.join(args)}'
+
+
+def diagnosis(row, probe, owner_options):
+    """Combine trusted credential facts with native delivery checks."""
+    credential = row.get('credential_state')
+    if credential in ('revoked', 'expired'):
+        reason = credential
+    elif probe.get('state') == 'replied':
+        return ('OK', '-', '-')
+    else:
+        reason = probe.get('step') or credential or 'request_unconfirmed'
+    fix = shlex.join(['csl', 'comms', 'fix', row['name'], *owner_options])
+    if reason == 'agent_not_loaded':
+        fix = open_command(row) or 'Open the registered session on this machine. Its folder or socket is unavailable.'
+    elif reason == 'revoked':
+        fix = 'Owner approval and a new invite are required.'
+    return ('failed', REASONS.get(reason, 'delivery check failed'), fix)
+
+
+def print_rows(rows):
+    header = ('AGENT', 'MACHINE', 'DELIVERY', 'REASON', 'FIX')
+    clean = [header] + [tuple(map(printable, row)) for row in rows]
+    widths = [max(len(row[index]) for row in clean) for index in range(4)]
+    for row in clean:
+        left = '  '.join(value.ljust(width) for value, width in zip(row, widths))
+        print(left + '  ' + row[-1])
+
+
+
+async def inventory(client, selected_machine):
+    from csl_nats import agent_name
+    from csl_nats_enrollment import machine
+
+    request = {'action': 'comms-status'}
+    if selected_machine:
+        request['machine'] = machine(selected_machine)
+    result = await client.request('ctl.admin', request)
+    rows = result.get('agents')
+    if not isinstance(rows, list):
+        raise BridgeError('Invalid comms inventory')
+    names = set()
+    for row in rows:
+        try:
+            name = agent_name(row['name'], registration=True)
+            label = machine(row['machine'])
+            if (name in names or (selected_machine and label != selected_machine)
+                    or row['credential_state'] not in ('current_issuance', 'no_current_issuance', 'revoked')):
+                raise ValueError
+        except (BridgeError, KeyError, TypeError, ValueError):
+            raise BridgeError('Invalid comms inventory binding') from None
+        names.add(name)
+    return sorted(rows, key=lambda row: (row['machine'], row['name']))
+
+
+def local_facts(settings, row):
+    from csl_bridge_rpc import Runtime, RuntimeRejected, RuntimeUnavailable
+    from csl_nats import private_file
+
+    configured = settings['agents'].get(row['name'])
+    if not configured or configured.get('cli', 'codex') != row['cli']:
+        return {}
+    session = configured.get('session')
+    if not session:
+        return {}
+    facts = {'session': session}
+    try:
+        if row['cli'] == 'claude':
+            from csl_bridge_claude_notify import endpoint
+
+            profile = configured['claude_config']
+            facts['claude_config'] = str(profile)
+            live = endpoint(profile, session, missing_ok=True)
+            if live:
+                facts['cwd'] = live[0].get('cwd')
+        else:
+            database = private_file(settings['connector_home'] / 'bridge.sqlite')
+            with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)) as db:
+                if db.execute('SELECT thread FROM agents WHERE name=?', (row['name'],)).fetchone() != (session,):
+                    return {}
+                entry = db.execute("SELECT value FROM config WHERE key='runtime_socket'").fetchone()
+            if entry:
+                socket = safe_cwd(json.loads(entry[0]))
+                facts['runtime_socket'] = socket
+                if socket:
+                    with closing(Runtime(socket)) as runtime:
+                        thread = runtime.call('thread/read', {'threadId': session, 'includeTurns': False})['thread']
+                    if thread.get('id') == session:
+                        facts['cwd'] = thread.get('cwd')
+    except (BridgeError, OSError, KeyError, ValueError, RuntimeRejected, RuntimeUnavailable, sqlite3.Error):
+        pass
+    return facts
+
+
+async def inspect_target(client, row):
+    from csl_nats import ControlRejected
+
+    try:
+        result = await client.request('ctl.admin', {'action': 'inspect', 'name': row['name']}, timeout=8)
+    except (ControlRejected, OSError, TimeoutError):
+        return {}
+    if result.get('name') != row['name'] or result.get('machine') != row['machine']:
+        return {}
+    details = result.get('inspect')
+    if not isinstance(details, dict):
+        return {}
+    return {key: details.get(key) for key in ('session', 'cwd', 'runtime_socket', 'claude_config')}
+
+
+def owner_options(args):
+    return ['--nats-config', str(args.nats_config), '--owner-creds', str(args.owner_creds)]
+
+
+async def check_rows(client, rows, settings):
+    from csl_nats_check import check
+    from csl_nats_renewal import current_claims
+
+    slots = asyncio.Semaphore(8)
+
+    async def one(row):
+        name = row['name']
+        configured = settings['agents'].get(name)
+        row = dict(row)
+        if configured and row['credential_state'] != 'revoked':
+            try:
+                claim = current_claims(configured['credentials'])
+                if claim['name'] == name and claim['exp'] <= time.time():
+                    row['credential_state'] = 'expired'
+            except (BridgeError, OSError, KeyError):
+                pass
+        if row['cli'] == 'none' or row['credential_state'] in ('expired', 'revoked'):
+            return row, {}
+        async with slots:
+            result = await check(client, agent=name, owner=True)
+            probe = result['agents'][0]
+            if probe.get('step') == 'agent_not_loaded':
+                facts = await asyncio.to_thread(local_facts, settings, row)
+                if not facts.get('cwd'):
+                    facts.update({key: value for key, value in (await inspect_target(client, row)).items()
+                                  if value is not None})
+                row.update(facts)
+        if probe.get('step') == 'adapter_down' and row['credential_state'] == 'no_current_issuance':
+            probe = dict(probe, step='no_current_issuance')
+        return row, probe
+
+    return await asyncio.gather(*(one(row) for row in rows))
+
+
+def status_command(args):
+    from csl_comms import run_owner
+    from csl_nats import config
+
+    settings = config(args.nats_config, quarantine=True)
+
+    async def status(client):
+        return await check_rows(client, await inventory(client, args.machine), settings)
+
+    results = run_owner(args, status)
+    print_status(results, owner_options(args))
+
+
+def print_status(results, options):
+    print_rows([(row['name'], row['machine'], *(
+        ('-', 'no native receiver', '-') if row['cli'] == 'none' else diagnosis(row, probe, options)))
+        for row, probe in results])
+
+
+def fix_command(args):
+    from csl_comms import run_owner
+    from csl_comms_reissue import reissue
+    from csl_nats import ControlRejected, agent_name, config
+
+    if bool(args.name) == args.all:
+        raise SystemExit('Give one agent name or --all')
+    selected = agent_name(args.name, registration=True) if args.name else None
+    settings = config(args.nats_config, quarantine=True)
+
+    async def fix(client):
+        rows = [row for row in await inventory(client, None) if selected is None or row['name'] == selected]
+        if not rows:
+            raise BridgeError('No registered agent matches the requested name')
+        repaired, refused = [], set()
+        for row in rows:
+            name = row['name']
+            local = settings['agents'].get(name)
+            if local is None or row['credential_state'] == 'revoked' or row['cli'] == 'none':
+                continue
+            if local.get('cli', 'codex') != row['cli']:
+                continue
+            try:
+                if await reissue(client, local['credentials'], settings['tenant'], name, row['machine']):
+                    repaired.append(name)
+            except (BridgeError, OSError, TimeoutError):
+                refused.add(name)
+        results = await check_rows(client, rows, settings)
+        # The machine doctor can restart a registered receiver task through
+        # its existing supervisor. It does not stop other machines or units.
+        retry = []
+        for row, probe in results:
+            if probe.get('step') != 'adapter_down':
+                continue
+            try:
+                await client.request('ctl.admin', {'action': 'doctor', 'name': row['name']}, timeout=12)
+            except (ControlRejected, TimeoutError, OSError):
+                continue
+            retry.append(row)
+        if retry:
+            updates = {row['name']: (row, probe) for row, probe in await check_rows(client, retry, settings)}
+            results = [updates.get(row['name'], (row, probe)) for row, probe in results]
+        return repaired, refused, results
+
+    repaired, refused, results = run_owner(args, fix)
+    if repaired:
+        print('reissued: ' + ', '.join(repaired))
+    print_status(results, owner_options(args))
+    if refused:
+        print('reissue unconfirmed: ' + ', '.join(sorted(refused)))
+    if refused or any(row['cli'] != 'none' and probe.get('state') != 'replied' for row, probe in results):
+        raise SystemExit(3)
+
+
+def add_status_and_fix(actions):
+    from csl_comms import add_owner_options
+
+    status = actions.add_parser('status', help='Check delivery and show exact recovery actions.')
+    status.add_argument('--machine')
+    add_owner_options(status)
+    status.set_defaults(func=status_command)
+    fix = actions.add_parser('fix', help='Repair eligible communications and recheck delivery.')
+    fix.add_argument('name', nargs='?', metavar='NAME')
+    fix.add_argument('--all', action='store_true')
+    add_owner_options(fix)
+    fix.set_defaults(func=fix_command)

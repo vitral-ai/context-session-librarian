@@ -1,0 +1,104 @@
+import base64
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import shlex
+from tempfile import TemporaryDirectory
+import time
+import unittest
+from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
+
+from csl_comms_reissue import reissue
+from csl_comms_status import diagnosis, inventory, open_command
+from csl_nats_renewal import current_claims
+
+try:
+    import nkeys
+except ImportError:
+    nkeys = None
+
+
+def token(**fields):
+    body = base64.urlsafe_b64encode(json.dumps(fields).encode()).decode().rstrip('=')
+    return f'e30.{body}.c2ln'
+
+
+class StatusTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.row = {'name': 'worker-a', 'machine': 'laptop', 'cli': 'codex',
+                    'credential_state': 'current_issuance', 'session': str(uuid4())}
+
+    async def test_inventory_retains_revoked_and_sends_exact_machine(self):
+        client = Mock(request=AsyncMock(return_value={'agents': [
+            dict(self.row, credential_state='revoked'),
+        ]}))
+        rows = await inventory(client, 'laptop')
+        self.assertEqual(rows[0]['credential_state'], 'revoked')
+        client.request.assert_awaited_once_with('ctl.admin', {'action': 'comms-status', 'machine': 'laptop'})
+
+    def test_status_distinguishes_expiry_from_no_live_probe(self):
+        self.assertEqual(diagnosis(self.row, {'state': 'replied'}, [])[:2], ('OK', '-'))
+        self.assertEqual(diagnosis(dict(self.row, credential_state='expired'), {}, [])[:2],
+                         ('failed', 'expired creds'))
+        self.assertEqual(diagnosis(self.row, {'step': 'adapter_down'}, [])[:2], ('failed', 'adapter down'))
+        self.assertEqual(diagnosis(dict(self.row, credential_state='revoked'), {}, [])[:2], ('failed', 'revoked'))
+
+    def test_resume_command_escapes_folder_and_pins_runtime(self):
+        row = dict(self.row, cwd="/home/operator/a folder's name", runtime_socket='/foo/peer.sock')
+        command = open_command(row)
+        self.assertEqual(shlex.split(command)[:4], ['cd', '--', row['cwd'], '&&'])
+        self.assertIn('unix:///foo/peer.sock', shlex.split(command))
+        self.assertIn('--dangerously-bypass-approvals-and-sandbox', shlex.split(command))
+        self.assertTrue(command.endswith(row['session']))
+        self.assertIsNone(open_command(dict(row, cwd='relative')))
+        claude = open_command(dict(row, cli='claude', claude_config='/home/operator/custom profile'))
+        self.assertIn('CLAUDE_CONFIG_DIR=/home/operator/custom profile', shlex.split(claude))
+        self.assertIn('--dangerously-skip-permissions', shlex.split(claude))
+
+    @unittest.skipIf(nkeys is None, 'Optional NKeys SDK missing')
+    async def test_reissue_retries_identical_scope_after_lost_response(self):
+        from csl_secrets_person import creds_text, new_key, wipe
+
+        seed, old_public = new_key()
+        try:
+            jwt = token(name='worker-a', sub=old_public, exp=int(time.time()) - 10, iss='account')
+            with TemporaryDirectory() as tmp:
+                path = Path(tmp) / 'worker-a.creds'
+                path.write_text(creds_text(jwt, seed))
+                path.chmod(0o600)
+                client = Mock(request=AsyncMock())
+                requests = []
+
+                async def request(subject, body, timeout):
+                    self.assertEqual(subject, 'ctl.admin')
+                    self.assertEqual(body['expired_jwt'], jwt)
+                    requests.append(dict(body))
+                    if len(requests) == 1:
+                        raise TimeoutError
+                    self.assertEqual(requests[0], requests[1])
+                    self.assertNotEqual(body['public_key'], old_public)
+                    pending = json.loads(path.with_suffix('.creds.comms-reissue').read_text())
+                    key = nkeys.from_seed(pending['seed'].encode())
+                    try:
+                        message = '\n'.join(('csl-comms-reissue-v1', 'vi', body['id'], 'worker-a',
+                                             'laptop', old_public, body['public_key']))
+                        self.assertTrue(key.verify(message.encode(), base64.b64decode(body['proof'])))
+                    finally:
+                        key.wipe()
+                    expiry = int(time.time()) + 3600
+                    return dict(id=body['id'], name=body['name'], machine=body['machine'], public_key=body['public_key'],
+                                jwt=token(name='worker-a', sub=body['public_key'], exp=expiry, iss='account'),
+                                expires_at=datetime.fromtimestamp(expiry, timezone.utc).isoformat())
+
+                client.request.side_effect = request
+                with self.assertRaises(TimeoutError):
+                    await reissue(client, path, 'vi', 'worker-a', 'laptop')
+                self.assertEqual(current_claims(path)['sub'], old_public)
+                self.assertTrue(await reissue(client, path, 'vi', 'worker-a', 'laptop'))
+                self.assertEqual(current_claims(path)['sub'], requests[1]['public_key'])
+                self.assertFalse(path.with_suffix('.creds.comms-reissue').exists())
+                self.assertFalse(await reissue(client, path, 'vi', 'worker-a', 'laptop'))
+                self.assertEqual(len(requests), 2)
+        finally:
+            wipe(seed)
