@@ -384,6 +384,10 @@ class ClaudeInbox:
             db.execute('''UPDATE nats_claude_turns SET wake_pending=1,wake_incarnation=?,wake_sent_at=?,wake_boot=?
                 WHERE tenant=? AND agent=? AND session=?''', (incarnation, now, boot, *self.route))
 
+    def waiting_for_window(self):
+        return bool(self.store.rows('''SELECT 1 FROM nats_claude_inbox
+            WHERE tenant=? AND agent=? AND session=? AND surfaced=0 AND body!='' LIMIT 1''', self.route))
+
     def woken_ids(self, envelope):
         members = envelope['items'] if envelope['kind'] == 'digest' else [envelope]
         rows = self.store.rows('''SELECT id FROM nats_claude_inbox
@@ -525,6 +529,7 @@ class Client:
                 client.ordered_complete = isinstance(hello, dict) and hello.get('ordered_complete') is True
                 client.message_kinds = isinstance(hello, dict) and hello.get('message_kinds') is True
                 client.turn_completion_v1 = isinstance(hello, dict) and hello.get('turn_completion_v1') is True
+                client.native_window_v1 = isinstance(hello, dict) and hello.get('native_window_v1') is True
                 return client
             except (Error, OSError):
                 if client:
@@ -1340,6 +1345,7 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
                        stop=None, ready=None, drain=None):
     from functools import partial
     from nats.errors import Error, TimeoutError as NatsTimeout
+    from csl_native_window import WindowReporter
     from csl_nats_renewal import renew_if_due
     from csl_nats_check import readiness
 
@@ -1363,6 +1369,7 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
     batch_size = 16 if claude else 1
     endpoint = settings['agents'][agent]
     credentials = endpoint['credentials']
+    windows = WindowReporter(endpoint['claude_config'], thread) if claude else None
     check_probe = partial(readiness, connector, agent, endpoint)
     codex_pending = CodexPending() if claude is None else None
     if codex_pending:
@@ -1465,8 +1472,12 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
                         LOG.warning('NATS inbox %s left unacknowledged (%s)', agent, type(error).__name__)
                 if claude and not stopping() and time.monotonic() >= next_wake:
                     try:
-                        await asyncio.to_thread(claude.wake_waiting, settings['agents'][agent]['claude_config'])
-                    except wake_errors as error:
+                        await windows.report(client, claude.waiting_for_window())
+                    except wake_errors + (BridgeError,) as error:
+                        LOG.debug('NATS Claude window report for %s deferred (%s)', agent, type(error).__name__)
+                    try:
+                        await asyncio.to_thread(claude.wake_waiting, endpoint['claude_config'])
+                    except wake_errors + (BridgeError,) as error:
                         LOG.debug('NATS Claude wake for %s unavailable (%s)', agent, type(error).__name__)
                     next_wake = time.monotonic() + 5
         except errors as error:

@@ -93,7 +93,10 @@ def surface(home, agent, event, payload, include_body=False, limit=10, session_b
 
 
 def surface_nats(home, tenant, agent, event, payload, limit, emit, nats_config=None):
+    from csl_bridge_claude_notify import live_session_records
     from csl_nats import ClaudeInbox, agent_name, tenant_name
+    from csl_nats_claude_fallback import enrolled_hook, surface_offline
+    from csl_native_window import locator_text, parent_window, window_locator
     session = hook_session(event, payload, limit, ignore_reentrant_stop=False)
     store = Store(home)
     try:
@@ -101,16 +104,46 @@ def surface_nats(home, tenant, agent, event, payload, limit, emit, nats_config=N
         prompt = payload.get('prompt')
         wake_prompt = isinstance(prompt, str) and (prompt == WAKE_TEXT or prompt.startswith(
             f'Another Claude session sent a message:\n{WAKE_TEXT}\n\n'))
+        enrolled = enrolled_hook(inbox, nats_config)
+        profile = enrolled[2]['claude_config'] if enrolled else None
+
+        def verify_window():
+            if profile is None:
+                return
+            records = live_session_records(profile, session)
+            if len(records) > 1:
+                here = parent_window(records)
+                elsewhere = ', '.join(locator_text(window_locator(record['pid']))
+                                      for record in records if record['pid'] != here)
+                raise HeldWindow(f'This session is already open elsewhere: {elsewhere}. Close the duplicate window.')
+            if not records:
+                raise HeldWindow('CSL is waiting for a verified live window for this session.')
+
+        def checked_emit(text):
+            verify_window()
+            emit(text)
+
         def surface_boundary():
-            inbox.surface(lambda text: hook_output(event, text), emit, limit,
+            verify_window()
+            inbox.surface(lambda text: hook_output(event, text), checked_emit, limit,
                           event=event, wake_prompt=wake_prompt,
                           session_reopened=event == 'SessionStart' and payload.get('source') in ('startup', 'resume'))
 
-        from csl_nats_claude_fallback import surface_offline
-        if not surface_offline(inbox, limit, surface_boundary, nats_config):
-            surface_boundary()
+        try:
+            verify_window()
+            if not surface_offline(inbox, limit, surface_boundary, nats_config):
+                surface_boundary()
+        except HeldWindow as error:
+            if event == 'Stop':
+                print(str(error), file=sys.stderr)
+            else:
+                emit(hook_output(event, str(error)))
     finally:
         store.close()
+
+
+class HeldWindow(BridgeError):
+    pass
 
 
 def main(argv=None):

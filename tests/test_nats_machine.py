@@ -483,7 +483,8 @@ class MachineTests(unittest.TestCase):
         connection = SimpleNamespace(close=AsyncMock(), is_closed=False)
         client = SimpleNamespace(connection=connection, broker='fixture',
                                  pull=AsyncMock(return_value=SimpleNamespace(fetch=fetch)))
-        settings = {'tenant': 'vi', 'agents': {'worker': {'credentials': Path('/fixture/creds')}}}
+        settings = {'tenant': 'vi', 'agents': {'worker': {'credentials': Path('/fixture/creds'),
+                                                         'claude_config': self.profile}}}
         with (patch.dict(sys.modules, {'nats.errors': SimpleNamespace(Error=ConnectionError, TimeoutError=TimeoutError)}),
               patch.object(Client, 'connect_active', AsyncMock(return_value=client)),
               patch('csl_nats_renewal.renew_if_due', AsyncMock(return_value=False)),

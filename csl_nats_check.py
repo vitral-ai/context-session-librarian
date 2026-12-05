@@ -19,9 +19,11 @@ def readiness(connector, agent, endpoint):
         return 'hierarchy_instructions_missing'
     session = endpoint['session']
     if endpoint.get('cli') == 'claude':
-        from csl_bridge_claude_notify import endpoint as live_endpoint
+        from csl_bridge_claude_notify import NativeWindowError, endpoint as live_endpoint
         try:
             live_endpoint(endpoint['claude_config'], session)
+        except NativeWindowError as error:
+            return error.state
         except (BridgeError, OSError):
             return 'agent_not_loaded'
         return None
@@ -73,6 +75,10 @@ async def answer(client, ledger, message, envelope, subject, probe):
 
 
 async def confirm(client, check_id, step):
+    from csl_native_window import PROBLEMS
+
+    if step in PROBLEMS and getattr(client, 'native_window_v1', False) is not True:
+        step = 'agent_not_loaded'
     result = {'id': check_id, 'state': 'failed' if step else 'replied'}
     if step:
         result['step'] = step
