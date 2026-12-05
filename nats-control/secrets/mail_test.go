@@ -50,17 +50,73 @@ func TestACSMailerSends(t *testing.T) {
 }
 
 func TestNewACSMailerChecks(t *testing.T) {
-	for _, c := range []struct{ endpoint, sender, recipient string }{
-		{"http://x.communication.azure.com", "a@b.test", "c@d.test"},
-		{"https://evil.example", "a@b.test", "c@d.test"},
-		{"https://x.communication.azure.com", "not mail", "c@d.test"},
-		{"https://x.communication.azure.com", "a@b.test", ""},
+	for _, endpoint := range []string{
+		"http://x.communication.azure.com",
+		"https://evil.example",
+		"https://evil.example/x.communication.azure.com",
+		"https://evil.example?.communication.azure.com",
+		"https://evil.example#.communication.azure.com",
+		"https://evil.example/?x=.communication.azure.com",
+		"https://x.communication.azure.com@evil.example",
+		"https://user@x.communication.azure.com",
+		"https://user:pw@x.communication.azure.com",
+		"https://x.communication.azure.com:8443",
+		"https://x.communication.azure.com/path",
+		"https://x.communication.azure.com/?q=1",
+		"https://x.communication.azure.com/#f",
+		"https://x.communication.azure.com?",
+		"https://x.communication.azure.com.evil.example",
+		"https://evilcommunication.azure.com",
+		"https://.communication.azure.com",
+		"https://a.b.c.communication.azure.com",
+		"https://X.communication.azure.com",
+		"https://x.communication.azure.com%2f",
+		"https:x.communication.azure.com",
+		"//x.communication.azure.com",
+		"",
 	} {
-		if _, err := NewACSMailer(c.endpoint, c.sender, c.recipient, fakeCredential{}); err == nil {
-			t.Fatalf("accepted %+v", c)
+		if _, err := NewACSMailer(endpoint, "a@b.test", "c@d.test", fakeCredential{}); err == nil {
+			t.Errorf("accepted endpoint %q", endpoint)
 		}
 	}
-	if _, err := NewACSMailer("https://x.unitedstates.communication.azure.com/", "DoNotReply@x.azurecomm.net", "luis.rueda@bizglo.com", fakeCredential{}); err != nil {
-		t.Fatal(err)
+	for _, c := range []struct{ sender, recipient string }{{"not mail", "c@d.test"}, {"a@b.test", ""}} {
+		if _, err := NewACSMailer("https://x.communication.azure.com", c.sender, c.recipient, fakeCredential{}); err == nil {
+			t.Errorf("accepted %+v", c)
+		}
+	}
+	for endpoint, origin := range map[string]string{
+		"https://x.unitedstates.communication.azure.com/": "https://x.unitedstates.communication.azure.com",
+		"https://csl-dev-acs.communication.azure.com":     "https://csl-dev-acs.communication.azure.com",
+	} {
+		mailer, err := NewACSMailer(endpoint, "DoNotReply@x.azurecomm.net", "luis.rueda@bizglo.com", fakeCredential{})
+		if err != nil || mailer.endpoint != origin {
+			t.Fatalf("%q: %v %v", endpoint, mailer, err)
+		}
+	}
+}
+
+// A redirect from the ACS origin is never followed, so the token stays there.
+func TestACSMailerDoesNotFollowRedirects(t *testing.T) {
+	leaked := make(chan string, 1)
+	other := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		leaked <- r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer other.Close()
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+"/emails:send", http.StatusTemporaryRedirect)
+	}))
+	defer origin.Close()
+	client := noRedirectClient()
+	client.Transport = origin.Client().Transport
+	mailer := &ACSMailer{endpoint: origin.URL, sender: "DoNotReply@example.test", recipient: "person@example.test",
+		credential: fakeCredential{}, client: client}
+	if err := mailer.Alert(context.Background(), "subject", "body"); err == nil || err.Error() != "alert mail: status 307" {
+		t.Fatalf("error: %v", err)
+	}
+	select {
+	case got := <-leaked:
+		t.Fatalf("redirect followed; other host got authorization %t", got != "")
+	case <-time.After(100 * time.Millisecond):
 	}
 }
