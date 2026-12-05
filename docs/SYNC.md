@@ -458,8 +458,9 @@ owner/profile/device binding, authenticated prior acquired receipt and fresh
 installed Host stopped proof all match. Releases made before this inventory was
 recorded cannot authorize replacement. The inventory and return records are
 private, durable JSON (retirement inventory at most 256 KiB; return record at most
-1 MiB). Before acquisition, missing proof or
-changed local bytes remain `native_destination_conflict`.
+1 MiB). Oversized retirement proof is omitted without blocking forward release;
+such a checkpoint cannot authorize a later return replacement. Before acquisition,
+missing proof or changed local bytes remain `native_destination_conflict`.
 
 The incoming scoped package must extend every retired append-only transcript or
 subagent at a complete-record boundary; immutable companions must match exactly.

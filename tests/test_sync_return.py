@@ -51,6 +51,7 @@ class ReturnTests(unittest.TestCase):
             manifest = dict(format='codex-session-librarian', version=3, mode='raw',
                 created_at='2026-12-02T12:00:00Z', sessions=[dict(id=self.q['native_id'],
                 provider=self.q['provider'], primary=entries[0]['file'], files=entries)])
+            if getattr(self, 'large_manifest', False): manifest['padding'] = 'x' * (256 * 1024)
             archive.writestr('manifest.json',json.dumps(manifest))
         self.q['manifest_sha256'] = writer.manifest_digest(manifest)
         self.package_bytes = output.getvalue()
@@ -258,7 +259,7 @@ class ReturnTests(unittest.TestCase):
             self.assertEqual(json.loads(output.getvalue()), answer)
             self.assertEqual(errors.getvalue(), '')
 
-    def test_interrupted_conflict_fence_update_recovers_on_exact_readback(self):
+    def test_interrupted_conflict_fence_update_needs_effectful_stage_recovery(self):
         self.fixture()
         self.incoming[0]['raw'] = self.new_raw.replace(b'session_meta', b'session_other') + self.old_raw
         self.seal()
@@ -271,8 +272,12 @@ class ReturnTests(unittest.TestCase):
                 writer.execute(self.state, self.q)
         with self.assertRaisesRegex(SyncError, 'writer_outcome_unknown'):
             writer.return_failure(self.state, self.q)
+        with patch.object(writer, 'record_writer') as writes:
+            with self.assertRaisesRegex(SyncError, 'writer_outcome_unknown'):
+                writer.execute(self.state, self.q | dict(action='readback', readback_action='stage'))
+            writes.assert_not_called()
         with self.assertRaisesRegex(SyncError, 'native_return_conflict'):
-            writer.execute(self.state, self.q | dict(action='readback', readback_action='stage'))
+            writer.execute(self.state, self.q)
         self.assertEqual(writer.return_failure(self.state, self.q)['acquired_receipt'], self.receipt)
 
     def test_unexpected_local_companion_after_partial_publish_stays_held(self):
@@ -357,6 +362,99 @@ class ReturnTests(unittest.TestCase):
         self.assertEqual(self.target.read_bytes(),self.old_raw)
         self.assertEqual(writer.execute(self.state,self.q)['state'],'staged')
         self.assertEqual(len(self.posts()),1)
+
+    def test_settled_held_readback_does_not_write_row_or_fence(self):
+        answer = self.held_conflict()
+        with patch.object(writer, 'record_writer') as writes, patch('csl_sync_writer.save_fence') as fences:
+            with self.assertRaisesRegex(SyncError, 'native_return_conflict'):
+                writer.execute(self.state, self.q | dict(action='readback', readback_action='stage'))
+            self.assertEqual(writer.return_failure(self.state, self.q), answer)
+            writes.assert_not_called(); fences.assert_not_called()
+
+    def interrupt_download(self):
+        with patch.object(self, 'download', side_effect=OSError('download interrupted')):
+            with self.assertRaisesRegex(OSError, 'download interrupted'):
+                writer.execute(self.state, self.q)
+        self.assertEqual(returns.load(self.state, self.q)['acquired'], self.receipt)
+
+    def test_missing_retired_primary_after_acquire_is_held(self):
+        self.fixture(); self.interrupt_download()
+        self.target.unlink()
+        with self.assertRaisesRegex(SyncError, 'native_return_conflict'):
+            writer.execute(self.state, self.q)
+        self.assertEqual(writer.return_failure(self.state, self.q)['acquired_receipt'], self.receipt)
+
+    def test_partial_retired_record_after_acquire_is_held(self):
+        self.fixture(); self.interrupt_download()
+        self.target.write_bytes(self.old_raw + b'{"incomplete":')
+        with self.assertRaisesRegex(SyncError, 'native_return_conflict'):
+            writer.execute(self.state, self.q)
+        self.assertTrue(returns.load(self.state, self.q)['conflict'])
+
+    def test_inventory_io_uncertainty_after_acquire_is_not_terminal(self):
+        self.fixture(); self.interrupt_download()
+        from csl_sync_providers import ProviderError
+        with patch.object(returns, 'inventory', side_effect=ProviderError('source_unavailable')):
+            with self.assertRaisesRegex(ProviderError, 'source_unavailable'):
+                writer.execute(self.state, self.q)
+        self.assertFalse(returns.load(self.state, self.q)['conflict'])
+        with self.assertRaisesRegex(SyncError, 'writer_outcome_unknown'):
+            writer.return_failure(self.state, self.q)
+
+    def test_partial_record_during_publication_verification_is_held(self):
+        self.fixture()
+        original = returns.publish
+        def publish(state, q, value, plans):
+            self.target.write_bytes(self.old_raw + b'{')
+            return original(state, q, value, plans)
+        with patch.object(returns, 'publish', side_effect=publish):
+            with self.assertRaisesRegex(SyncError, 'native_return_conflict'):
+                writer.execute(self.state, self.q)
+        self.assertTrue(returns.load(self.state, self.q)['conflict'])
+
+    def test_oversized_retirement_proof_does_not_block_forward_release(self):
+        self.large_manifest = True
+        self.fixture()
+        self.assertFalse(returns.retirement_path(self.state, self.old_q['request_id']).exists())
+        with self.assertRaisesRegex(SyncError, 'native_destination_conflict'):
+            writer.execute(self.state, self.q)
+        self.assertEqual(self.posts(), [])
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX directory durability fault')
+    def test_archive_link_before_fsync_is_resynced_on_replay(self):
+        self.fixture()
+        from csl_transfer import publish_session_file
+        def interrupted(src, dst):
+            publish_session_file(src, dst)
+            raise OSError('after link before fsync')
+        with patch('csl_transfer.publish_session_file', side_effect=interrupted):
+            with self.assertRaisesRegex(OSError, 'after link before fsync'):
+                writer.execute(self.state, self.q)
+        from csl_sync_fs import flush_directory
+        seen = []
+        def flush(path):
+            seen.append(path); flush_directory(path)
+        with patch('csl_sync_fs.flush_directory', side_effect=flush):
+            self.assertEqual(writer.execute(self.state, self.q)['state'], 'staged')
+        archive = returns.return_path(self.state, self.q).parent / 'archive'
+        self.assertIn(archive, seen); self.assertIn(archive.parent, seen)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX directory durability fault')
+    def test_replacement_before_fsync_is_resynced_on_replay(self):
+        self.fixture()
+        from csl_sync_fs import durable_replace, flush_directory
+        def interrupted(src, dst):
+            durable_replace(src, dst)
+            if str(dst) == str(self.target): raise OSError('after replace before fsync')
+        with patch('csl_sync_fs.durable_replace', side_effect=interrupted):
+            with self.assertRaisesRegex(OSError, 'after replace before fsync'):
+                writer.execute(self.state, self.q)
+        seen = []
+        def flush(path):
+            seen.append(path); flush_directory(path)
+        with patch('csl_sync_fs.flush_directory', side_effect=flush):
+            self.assertEqual(writer.execute(self.state, self.q)['state'], 'staged')
+        self.assertIn(self.target.parent, seen)
 
 
 if __name__=='__main__': unittest.main()

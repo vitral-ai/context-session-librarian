@@ -57,7 +57,12 @@ def capture(state, q, manifest):
     previous = read_private_json(path)
     if previous is not None and previous != value:
         raise SyncError('writer_request_conflict')
-    save(path, value, limit=256 * 1024)
+    # Retirement proof is optional for forward transfer. An oversized checkpoint
+    # remains releasable, but cannot later authorize replacement on this device.
+    try:
+        save(path, value, limit=256 * 1024)
+    except SyncError as error:
+        if error.code != 'writer_checkpoint_limit': raise
 
 
 def prepare(state, registry, q, target):
@@ -208,10 +213,28 @@ def validate_plan(state, q, value, entry, plans):
         conflict(state, q, value)
 
 
+def current_inventory(state, q, value):
+    """Persist definitive local conflicts only after acquisition is known.
+
+    Provider source_unavailable/source_changing and OS errors may be transient
+    read failures; they cannot prove a terminal conflict.
+    """
+    from csl_sync_providers import ProviderError
+    try:
+        return inventory(q['provider'], q['native_id'])
+    except (SyncError, ProviderError) as error:
+        definitive = error.code in {
+            'native_destination_conflict', 'session_not_found', 'ambiguous_native_id',
+            'symlink_source', 'unsafe_source', 'invalid_complete_record', 'record_size_limit'}
+        if definitive and value['acquired'] is not None:
+            conflict(state, q, value)
+        raise
+
+
 def verify_current(state, q, value, *, complete=False):
     """Restart admits only planned old/new bytes, never an extra local branch."""
     expected = {p['path']: p for p in value['plan']}
-    current = inventory(q['provider'], q['native_id'])
+    current = current_inventory(state, q, value)
     present = {f['path'] for f in current}
     for item in current:
         plan = expected.get(item['path'])
@@ -242,13 +265,18 @@ def publish(state, q, value, plans):
         if not backup.exists():
             if not same_bytes(path, old['sha256']): conflict(state, q, value)
             publish_session_file(path, backup)
-            flush_directory(archive)
         if not same_bytes(backup, old['sha256']): conflict(state, q, value)
+        # Matching bytes can be the result of a crash after link but before
+        # directory fsync. Re-establish durability on exact replay as well.
+    flush_directory(archive)
+    flush_directory(archive.parent)
     for primary, local, destination, digest in sorted(plans):
         safe_destination(destination, root)
         item = next(p for p in value['plan'] if p['path'] == str(destination))
         if destination.exists():
-            if same_bytes(destination, digest): continue
+            if same_bytes(destination, digest):
+                flush_directory(destination.parent)
+                continue
             if item['old'] is None or not same_bytes(destination, item['old']['sha256']):
                 conflict(state, q, value)
         elif item['old'] is not None:

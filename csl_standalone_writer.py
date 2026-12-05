@@ -379,10 +379,13 @@ def execute(state, q):
         if previous and previous['state'] == 'complete': return verify_completed(state, registry, q)
         if q['action'] == 'readback':
             if operation(q) == 'stage' and previous:
-                from csl_standalone_return import load, held
+                from csl_standalone_return import load
                 returning = load(state, q)
                 if returning and returning['conflict']:
-                    held(state, q, returning)
+                    # Observational readback never repairs SQLite or the fence.
+                    # Only an explicit stage retry may complete a partial closure.
+                    return_failure(state, q)
+                    raise SyncError('native_return_conflict', retryable=False)
             raise SyncError('writer_outcome_unknown', retryable=True)
         fence = check_fence(state, q['provider'], q['native_id'])
         local = state.session(q['provider'], q['native_id']).get('writer', {})
@@ -471,7 +474,7 @@ def stage(state, registry, q, journal, intent, previous):
     if returning:
         prior = returning['retired']['binding']
         probe(state, prior)
-        if returning['plan'] is None and returns.inventory(q['provider'], q['native_id']) != returning['retired']['files']:
+        if returning['plan'] is None and returns.current_inventory(state, q, returning) != returning['retired']['files']:
             if returning['acquired'] is not None: returns.conflict(state, q, returning)
             raise SyncError('native_destination_conflict')
     record_writer(state, q, 'pending', q['source_generation'] + 1)
