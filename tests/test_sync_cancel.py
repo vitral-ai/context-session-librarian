@@ -161,6 +161,50 @@ class CancelCheckpointTests(unittest.TestCase):
                 with self.assertRaises(SyncError):
                     cancel._exchange(state, registry, other, release)
                 registry.call.assert_not_called()
+    def test_reconciliation_requires_current_authority_and_observation_never_repairs(self):
+        from csl_sync_writer import profile_binding, writer_incarnation
+        with tempfile.TemporaryDirectory() as directory, closing(State(Path(directory) / 'profile')) as state:
+            state.set('device_id', self.release['source_device_id'])
+            state.set('settings', {'endpoint': 'https://registry.invalid/session-registry/v1'})
+            release, intent = cancel.writer.binding(self.release), self.intent()
+            private_json(state.root / 'standalone-writer' / (release['request_id']+'-release.json'),
+                         dict(binding=release, state='complete'), durable=True)
+            binding = cancel.recovery_binding(state, intent, release, self.proof)
+            rc = intent | dict(cancel_sha256=cancel.writer.manifest_digest(intent), state='canceled',
+                restored_device_id=intent['source_device_id'], restored_generation=4,
+                source_stopped_proof_sha256=binding['source_stopped_proof_sha256'],
+                target_terminal_evidence_sha256='f'*64, workspace_preparation_sha256='0'*64,
+                evidence_kind='target_terminal_v1')
+            private_json(cancel.recovery_path(state, intent), dict(binding=binding, receipt=rc, state='pending'))
+            local = dict(endpoint=state.get('settings')['endpoint'], registry_id=intent['recording_id'],
+                snapshot_id=intent['snapshot_id'], account_id=intent['owner'], device_id=intent['source_device_id'],
+                request_id=intent['request_id'], standalone_request=intent['request_sha256'],
+                generation=2, state='released')
+            state.save_session(release['provider'], release['native_id'], {'writer': local})
+            fence = dict(state='released', binding=profile_binding(state))
+            registry = Mock()
+            registry.call.return_value = dict(id=intent['recording_id'], provider=release['provider'],
+                native_id=intent['native_id'], snapshot_id=intent['snapshot_id'],
+                writer=dict(device_id=intent['source_device_id'], generation=4, state='active'))
+            def record(*args):
+                local.update(state='active', generation=4)
+                state.save_session(release['provider'], release['native_id'], {'writer': local})
+                fence.update(state='active', writer=writer_incarnation(local))
+            with patch('csl_sync_writer.check_fence', return_value=fence), \
+                    patch.object(cancel.writer, 'record_writer', side_effect=record) as effect:
+                with self.assertRaises(SyncError) as error:
+                    cancel.reconcile(state, registry, intent, observe=True)
+                self.assertEqual(error.exception.code, 'observation_unverified')
+                effect.assert_not_called()
+                self.assertEqual(cancel.reconcile(state, registry, intent), rc)
+                effect.assert_called_once()
+                with patch.object(state, 'save_session', side_effect=AssertionError('GET wrote')), \
+                        patch('csl_standalone_cancel.private_json', side_effect=AssertionError('GET wrote')):
+                    self.assertEqual(cancel.reconcile(state, registry, intent, observe=True), rc)
+                registry.call.return_value['writer']['generation'] = 5
+                with self.assertRaises(SyncError): cancel.reconcile(state, registry, intent)
+                self.assertEqual(effect.call_count, 1)
+
     def test_exact_full_checkpoint_hash_and_detached_native_subset(self):
         self.proof['recording']['snapshot_id'] = 'checkpoint-\u00e9'
         self.release['snapshot_id'] = 'checkpoint-\u00e9'

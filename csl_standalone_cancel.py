@@ -232,3 +232,44 @@ def stopped_checkpoint(value, release):
         return deepcopy(value), writer.manifest_digest(value), deepcopy(native)
     except (ValueError, TypeError, KeyError, AttributeError):
         raise SyncError('invalid_standalone_cancel_request') from None
+
+
+def reconcile(state, registry, intent, *, observe=False):
+    """Caller holds the admitted source native lock; GET never repairs closure.
+
+    Explicit cancellation owns recovery of a SQLite/fence split. An observation
+    can only confirm a closure already durable in all three local records.
+    """
+    from csl_sync_writer import check_fence, writer_incarnation
+    saved = validate_recovery(state, intent, read_private_json(recovery_path(state, intent)))
+    if saved['receipt'] is None:
+        raise SyncError('writer_outcome_unknown', retryable=True)
+    release = saved['binding']['release']
+    generation = saved['receipt']['restored_generation']
+    # An old receipt is never authority to restore a writer that moved again.
+    row = writer.remote_row(registry, release)
+    if not writer.active_owner(row, intent['source_device_id'], generation):
+        raise SyncError('writer_fenced')
+    fence = check_fence(state, release['provider'], release['native_id'])
+    local = state.session(release['provider'], release['native_id']).get('writer', {})
+    expected = dict(endpoint=state.get('settings', {})['endpoint'], registry_id=intent['recording_id'],
+        snapshot_id=intent['snapshot_id'], account_id=intent['owner'], device_id=intent['source_device_id'],
+        request_id=intent['request_id'], standalone_request=intent['request_sha256'])
+    if (not fence or any(type(local.get(k)) is not type(v) or local.get(k) != v for k, v in expected.items()) or
+            not (local.get('state') == 'released' and local.get('generation') == intent['source_generation'] or
+                 local.get('state') == 'active' and local.get('generation') == generation) or
+            fence['state'] not in ('released', 'active')):
+        raise SyncError('writer_fenced')
+    active = local.get('state') == 'active' and local.get('generation') == generation
+    closed = active and fence['state'] == 'active' and fence.get('writer') == writer_incarnation(local)
+    if fence['state'] == 'active' and not closed:
+        raise SyncError('writer_fenced')
+    if observe:
+        if not closed or saved['state'] != 'complete':
+            raise SyncError('observation_unverified', retryable=True)
+        return saved['receipt']
+    if not closed:
+        writer.record_writer(state, release, 'active', generation)
+    if saved['state'] != 'complete':
+        private_json(recovery_path(state, intent), saved | dict(state='complete'), durable=True)
+    return saved['receipt']

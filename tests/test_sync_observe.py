@@ -1,0 +1,61 @@
+"""Observational state must see committed WAL without changing live files."""
+from contextlib import closing
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from csl_sync_state import State, SyncError
+from csl_sync_observe import ObservedState, committed_image
+
+
+class ObservationTests(unittest.TestCase):
+    def test_live_wal_and_checkpoint_are_read_without_any_file_change(self):
+        with tempfile.TemporaryDirectory() as directory, closing(State(Path(directory) / 'profile')) as state:
+            state.set('settings', {'enabled': True, 'endpoint': 'https://registry.invalid'})
+            state.save_session('claude', 'synthetic', {'status': 'synced', 'writer': {'generation': 4}})
+            def files():
+                return {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in state.root.iterdir()}
+            device, settings = state.get('device_id'), state.get('settings')
+            session = state.session('claude', 'synthetic')
+            before = files()
+            self.assertTrue(before['state.sqlite-wal'][0])
+            with closing(ObservedState(state.root)) as observed:
+                self.assertEqual(observed.get('device_id'), device)
+                self.assertEqual(observed.get('settings'), settings)
+                self.assertEqual(observed.session('claude', 'synthetic'), session)
+                with self.assertRaises(SyncError): observed.set('settings', {})
+                with self.assertRaises(Exception): observed.db.execute('DELETE FROM config')
+            self.assertEqual(files(), before)
+            state.db.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+            before = files()
+            with closing(ObservedState(state.root)) as observed:
+                self.assertEqual(observed.get('settings'), settings)
+            self.assertEqual(files(), before)
+
+    def test_missing_profile_and_corrupt_wal_stay_unverified_without_creation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            absent = Path(directory) / 'absent'
+            with self.assertRaises(SyncError): ObservedState(absent)
+            self.assertFalse(absent.exists())
+            with closing(State(Path(directory) / 'profile')) as state:
+                raw = (state.root / 'state.sqlite').read_bytes()
+                wal = bytearray((state.root / 'state.sqlite-wal').read_bytes())
+                wal[-1] ^= 1
+                with self.assertRaises(ValueError): committed_image(raw, wal)
+                with patch('csl_sync_observe.committed_image', side_effect=ValueError):
+                    with self.assertRaises(SyncError) as error: ObservedState(state.root)
+                self.assertEqual(error.exception.code, 'observation_unverified')
+
+    def test_concurrent_copy_change_is_not_accepted(self):
+        with tempfile.TemporaryDirectory() as directory, closing(State(Path(directory) / 'profile')) as state:
+            from csl_sync_observe import _read
+            calls = 0
+            def moving(path, **kwargs):
+                nonlocal calls
+                value, stamp = _read(path, **kwargs)
+                calls += 1
+                if calls == 3: stamp = ('changed',)
+                return value, stamp
+            with patch('csl_sync_observe._read', side_effect=moving), self.assertRaises(SyncError):
+                ObservedState(state.root)
