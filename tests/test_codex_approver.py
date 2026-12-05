@@ -1,5 +1,6 @@
 """Codex approver: L6 procedure classification and the approval flow with a scripted fake browser."""
 import asyncio
+import os
 from pathlib import Path
 import unittest
 import unittest.mock
@@ -577,6 +578,21 @@ class PlainBrowserTests(unittest.TestCase):
             with self.assertRaisesRegex(Exception, 'separate directory'):
                 asyncio.run(browser.attach())
             popen.assert_not_called()
+
+    def test_relative_profiles_become_absolute(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory, unittest.mock.patch('subprocess.Popen') as popen:
+            previous = os.getcwd()
+            os.chdir(directory)
+            try:
+                browser = approver.PlaywrightBrowser(Path('profile'), '/chromium', person_profile=Path('person'))
+                plain = browser.plain('https://auth.openai.com/', CODE)
+                self.assertEqual(popen.call_args.args[0][1], f'--user-data-dir={os.path.abspath("person")}')
+                self.assertTrue(popen.call_args.args[0][4].startswith('file:///'))
+                plain.remove_code()
+            finally:
+                os.chdir(previous)
 
     def test_same_inode_under_another_path_is_refused(self):
         stats = unittest.mock.Mock(st_dev=1, st_ino=2)

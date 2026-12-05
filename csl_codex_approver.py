@@ -456,7 +456,7 @@ class PlainChromium:
         import tempfile
 
         # mkdtemp: a new, unpredictable 0700 directory; O_EXCL | O_NOFOLLOW: never an existing file or a symlink.
-        self.code_dir = Path(tempfile.mkdtemp(prefix='codex-code-', dir=profile))
+        self.code_dir = Path(os.path.abspath(tempfile.mkdtemp(prefix='codex-code-', dir=profile)))
         self.code_page = self.code_dir / 'device-code.html'
         try:
             descriptor = os.open(self.code_page, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -522,7 +522,9 @@ class PlaywrightBrowser:
         self.profile, self.executable, self.headless, self.selectors = profile, executable, headless, selectors
         # The person's plain browser always gets its own profile: whatever the person earns there (a Cloudflare
         # clearance, a sign-in) never reaches the automated browser.
-        self.person_profile = person_profile or Path(f'{profile}-person')
+        # Absolute (not resolved: distinct_profiles must still see a symlink for what it is).
+        self.profile = Path(os.path.abspath(profile))
+        self.person_profile = Path(os.path.abspath(person_profile or f'{profile}-person'))
         distinct_profiles(self.profile, self.person_profile)
         self.playwright = self.context = None
 
