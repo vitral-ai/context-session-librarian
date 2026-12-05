@@ -99,7 +99,11 @@ func TestOperatorMode(t *testing.T) {
 		KeyValue: readGate, started: make(chan struct{}, 1), release: make(chan struct{}),
 		filters: []string{"message.*", "msg.*"},
 	}
-	service.state = deliveryGate
+	statusGate := &conversationReadGate{
+		KeyValue: deliveryGate, started: make(chan struct{}, 1), release: make(chan struct{}),
+		filters: []string{"agent.*", "revoked.*", "credential.*.*", "session.*"},
+	}
+	service.state = statusGate
 	if _, err := service.Subscribe(); err != nil {
 		t.Fatal(err)
 	}
@@ -2732,6 +2736,82 @@ func TestOperatorMode(t *testing.T) {
 		if raw := check(map[string]any{"action": "status"}, ""); !strings.Contains(string(raw), "delegated-worker-a") {
 			t.Fatalf("delegated status does not list the fleet: %s", raw)
 		}
+		t.Run("CommsStatusIdentityFence", func(t *testing.T) {
+			request := map[string]any{"action": "comms-status"}
+			check(request, "")
+			for _, change := range []string{"rebind", "revoke"} {
+				t.Run(change, func(t *testing.T) {
+					payload, err := json.Marshal(request)
+					if err != nil {
+						t.Fatal(err)
+					}
+					statusGate.enabled.Store(true)
+					defer statusGate.enabled.Store(false)
+					readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+					defer cancel()
+					type reply struct {
+						message *nats.Msg
+						err     error
+					}
+					done := make(chan reply, 1)
+					go func() {
+						message, err := delegate.RequestWithContext(readCtx, subject, payload)
+						done <- reply{message, err}
+					}()
+					select {
+					case <-statusGate.started:
+					case <-readCtx.Done():
+						t.Fatal("delegated status did not reach its scan")
+					}
+
+					const caller = "comms-orchestrator"
+					var restore func() error
+					func() {
+						service.mu.Lock()
+						defer service.mu.Unlock()
+						if change == "revoke" {
+							key := "revoked." + caller
+							_, err := service.writeExpiring(ctx, key, revocation{Blocked: true}, 0, messageAge)
+							if err != nil {
+								t.Fatal(err)
+							}
+							restore = func() error { return service.state.Delete(ctx, key) }
+							return
+						}
+						key := "agent." + caller
+						original, revision, err := readState[Agent](ctx, service.state, key)
+						if err != nil {
+							t.Fatal(err)
+						}
+						changed := original
+						changed.RebindID = randomID()
+						if err := writeState(ctx, service.state, key, changed, revision); err != nil {
+							t.Fatal(err)
+						}
+						restore = func() error {
+							_, revision, err := readState[Agent](ctx, service.state, key)
+							if err != nil {
+								return err
+							}
+							return writeState(ctx, service.state, key, original, revision)
+						}
+					}()
+					defer func() {
+						service.mu.Lock()
+						defer service.mu.Unlock()
+						if err := restore(); err != nil {
+							t.Error(err)
+						}
+					}()
+					statusGate.release <- struct{}{}
+					result := <-done
+					if result.err != nil {
+						t.Fatal(result.err)
+					}
+					assertResponseCode(t, result.message.Data, "forbidden")
+				})
+			}
+		})
 		t.Run("RoleInPlace", func(t *testing.T) {
 			const lead, member = "role-change-lead", "role-change-member"
 			leadConn := register(lead, "worker")

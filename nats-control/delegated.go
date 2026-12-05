@@ -27,14 +27,25 @@ func (s *Service) handleDelegated(msg *nats.Msg) {
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
 		s.mu.Lock()
-		err := s.delegatedAuthority(ctx, caller)
+		agent, err := s.delegatedAgent(ctx, caller)
 		s.mu.Unlock()
 		var response any
 		if err == nil {
 			response, err = s.runInspection(ctx, header.Action, msg.Data)
 		}
+		if err == nil {
+			s.mu.Lock()
+			var current Agent
+			current, err = s.delegatedAgent(ctx, caller)
+			if err == nil && (!current.RegisteredAt.Equal(agent.RegisteredAt) || current.RebindID != agent.RebindID) {
+				err = forbidden("delegate identity changed during read")
+			}
+			s.respond(msg, header.Action, response, err)
+			s.mu.Unlock()
+		} else {
+			s.respond(msg, header.Action, nil, err)
+		}
 		s.auditDelegated(actor, header.Action, header.Name, "", err == nil)
-		s.respond(msg, header.Action, response, err)
 		return
 	}
 	async := header.Action == "onboard" || header.Action == "offboard" || header.Action == "rebind" || header.Action == "fork" ||
@@ -81,14 +92,19 @@ func (s *Service) auditDelegated(actor, action, agent, step string, success bool
 }
 
 func (s *Service) delegatedAuthority(ctx context.Context, caller string) error {
+	_, err := s.delegatedAgent(ctx, caller)
+	return err
+}
+
+func (s *Service) delegatedAgent(ctx context.Context, caller string) (Agent, error) {
 	if err := s.activeAgent(ctx, caller); err != nil {
-		return err
+		return Agent{}, err
 	}
 	agent, _, err := readState[Agent](ctx, s.state, "agent."+caller)
 	if errors.Is(err, jetstream.ErrKeyNotFound) || (err == nil && agent.Role != "orchestrator") {
-		return forbidden("delegated actions require an active orchestrator")
+		return Agent{}, forbidden("delegated actions require an active orchestrator")
 	}
-	return err
+	return agent, err
 }
 
 func (s *Service) delegatedOperation(ctx context.Context, actor, action string, body []byte) (any, error) {
