@@ -8,12 +8,30 @@ from uuid import uuid4
 
 from csl_bridge_claude_notify import NativeWindowError, endpoint
 from csl_comms_status import diagnosis, verified_window
-from csl_native_window import WindowReporter
+from csl_native_window import WindowReporter, window_departed, window_identity
 
 
 class NativeWindowTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.session = str(uuid4())
+
+    def test_turn_owner_identity_distinguishes_pid_reuse_and_reboot(self):
+        with TemporaryDirectory() as root:
+            boot = Path(root) / 'boot_id'
+            boot.write_text('original-boot\n')
+            with (patch('csl_native_window.BOOT_ID', boot),
+                  patch('csl_native_window.start_ticks', return_value='1') as ticks):
+                owner = window_identity({'pid': 123, 'procStart': '1'})
+                self.assertFalse(window_departed(owner))
+                ticks.assert_called_once_with(123)
+                ticks.return_value = '2'
+                self.assertTrue(window_departed(owner))
+                ticks.side_effect = FileNotFoundError
+                self.assertTrue(window_departed(owner))
+                ticks.reset_mock()
+                boot.write_text('next-boot\n')
+                self.assertTrue(window_departed(owner))
+                ticks.assert_not_called()
 
     def test_endpoint_distinguishes_live_duplicates_from_stale_records_and_empty(self):
         with TemporaryDirectory() as root:
@@ -62,6 +80,7 @@ class NativeWindowTests(unittest.IsolatedAsyncioTestCase):
 
     def test_status_does_not_use_legacy_locator_for_a_different_binding(self):
         evidence = {'legacy': True, 'session': self.session, 'state': 'duplicate_session',
+                    'observed_at': '2026-12-01T18:00:00Z',
                     'windows': [{'pid': 123, 'tty': '/dev/pts/4'}, {'pid': 124, 'tty': '/dev/pts/5'}],
                     'close_pid': 124}
         row = {'name': 'worker', 'cli': 'claude', 'sessions': [], 'legacy_native_window': evidence}
@@ -72,4 +91,6 @@ class NativeWindowTests(unittest.IsolatedAsyncioTestCase):
         status = diagnosis(dict(row, verified_native_window=picked), {'step': 'duplicate_session'}, [])
         self.assertEqual(status[:2], ('failed', 'duplicate session'))
         self.assertIn('PID 124 (/dev/pts/5)', status[2])
+        self.assertIn('Last observed at 2026-12-01T18:00:00+00:00', status[2])
+        self.assertNotIn('Close the extra window at', status[2])
         self.assertEqual(diagnosis(row, {'step': 'no_live_window'}, [])[:2], ('failed', 'no live window'))

@@ -96,7 +96,7 @@ def surface_nats(home, tenant, agent, event, payload, limit, emit, nats_config=N
     from csl_bridge_claude_notify import live_session_records
     from csl_nats import ClaudeInbox, agent_name, tenant_name
     from csl_nats_claude_fallback import enrolled_hook, surface_offline
-    from csl_native_window import locator_text, parent_window, window_locator
+    from csl_native_window import locator_text, parent_window, window_identity, window_locator
     session = hook_session(event, payload, limit, ignore_reentrant_stop=False)
     store = Store(home)
     try:
@@ -114,20 +114,24 @@ def surface_nats(home, tenant, agent, event, payload, limit, emit, nats_config=N
             if not records:
                 raise HeldWindow('CSL is waiting for a verified live window for this session.')
             here = parent_window(records)
+            current = next((window_identity(record) for record in records if record['pid'] == here), None)
             if len(records) > 1 or here is None:
                 elsewhere = ', '.join(locator_text(window_locator(record['pid']))
                                       for record in records if record['pid'] != here)
-                raise HeldWindow(f'This session is already open elsewhere: {elsewhere}. Close the duplicate window.')
+                raise HeldWindow(f'This session is already open elsewhere: {elsewhere}. Close the duplicate window.',
+                                 current)
+            return current
 
         def checked_emit(text):
             verify_window()
             emit(text)
 
         def surface_boundary():
-            verify_window()
+            window = verify_window()
             inbox.surface(lambda text: hook_output(event, text), checked_emit, limit,
                           event=event, wake_prompt=wake_prompt,
-                          session_reopened=event == 'SessionStart' and payload.get('source') in ('startup', 'resume'))
+                          session_reopened=event == 'SessionStart' and payload.get('source') in ('startup', 'resume'),
+                          window=window)
 
         try:
             verify_window()
@@ -135,6 +139,7 @@ def surface_nats(home, tenant, agent, event, payload, limit, emit, nats_config=N
                 surface_boundary()
         except HeldWindow as error:
             if event == 'Stop':
+                inbox.finish_held_window_turn(error.window)
                 print(str(error), file=sys.stderr)
             else:
                 emit(hook_output(event, str(error)))
@@ -143,7 +148,9 @@ def surface_nats(home, tenant, agent, event, payload, limit, emit, nats_config=N
 
 
 class HeldWindow(BridgeError):
-    pass
+    def __init__(self, message, window=None):
+        super().__init__(message)
+        self.window = window
 
 
 def main(argv=None):

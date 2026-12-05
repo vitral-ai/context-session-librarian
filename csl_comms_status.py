@@ -80,10 +80,13 @@ def duplicate_remedy(evidence):
     if isinstance(evidence, dict) and isinstance(evidence.get('windows'), list):
         windows = {window['pid']: label for window in evidence['windows'] if (label := locator_text(window))}
         if len(windows) >= 2:
-            close_pid = evidence.get('close_pid')
-            if type(close_pid) is int and close_pid in windows:
-                return f'Close the extra window at {windows[close_pid]} and leave the other window open.'
-            return 'Keep one window open and close the others. Last observed: ' + ', '.join(windows.values()) + '.'
+            try:
+                observed = datetime.fromisoformat(evidence['observed_at'])
+                timestamp = f' at {observed.isoformat()}' if observed.utcoffset() is not None else ''
+            except (KeyError, ValueError, TypeError):
+                timestamp = ''
+            return (f'Check the current windows and keep one open. Last observed{timestamp}: '
+                    + ', '.join(windows.values()) + '.')
     return 'Keep one window open for this session and close the duplicate.'
 
 

@@ -155,6 +155,43 @@ class ClaudeFallbackTests(unittest.TestCase):
         self.assertIn('already open elsewhere: PID 728', self.outputs[0])
         self.connect.assert_not_awaited()
 
+    def test_stop_from_turn_owner_recovers_idle_while_a_duplicate_holds_the_mail(self):
+        first = [{'pid': 728, 'procStart': '112'}]
+        both = first + [{'pid': 729, 'procStart': '113'}]
+        self.windows.side_effect = [first, first, both]
+        self.hook('UserPromptSubmit')
+        self.assertTrue(self.inbox.waiting_for_window())
+        self.assertNotIn(self.member['body'], self.outputs[0])
+        self.frame.ack_sync.assert_not_awaited()
+
+        self.windows.side_effect = None
+        self.windows.return_value = both
+        with patch('csl_native_window.parent_window', return_value=729):
+            self.hook('Stop')
+        self.assertEqual(self.claude_store.rows('SELECT running FROM nats_claude_turns')[0]['running'], 1)
+        self.hook('Stop')
+        self.assertEqual(self.claude_store.rows('SELECT running FROM nats_claude_turns')[0]['running'], 0)
+        self.assertTrue(self.inbox.waiting_for_window())
+        self.frame.ack_sync.assert_not_awaited()
+
+        self.windows.return_value = first
+        with patch('csl_bridge_claude_notify.wake', return_value='728:112') as wake:
+            self.inbox.wake_waiting(self.endpoint['claude_config'])
+        wake.assert_called_once_with(self.session, self.endpoint['claude_config'])
+        self.assertTrue(self.inbox.waiting_for_window())
+
+    def test_wake_reconciles_a_departed_exact_turn_owner_but_keeps_waiting_mail(self):
+        self.inbox.surface(str, Mock(), 1, event='UserPromptSubmit', window='boot:728:112')
+        self.inbox.stage(self.member, delivery_fingerprint(self.member), config_path=self.config)
+        with (patch('csl_native_window.window_departed', side_effect=[False, True]) as departed,
+              patch('csl_bridge_claude_notify.wake', return_value='729:113') as wake):
+            self.inbox.wake_waiting(self.endpoint['claude_config'])
+            wake.assert_not_called()
+            self.inbox.wake_waiting(self.endpoint['claude_config'])
+        self.assertEqual([call.args for call in departed.call_args_list], [('boot:728:112',)] * 2)
+        wake.assert_called_once_with(self.session, self.endpoint['claude_config'])
+        self.assertTrue(self.inbox.waiting_for_window())
+
     def test_broker_failure_still_surfaces_local_rows_once(self):
         from csl_nats import delivery_fingerprint
 

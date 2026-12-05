@@ -263,6 +263,8 @@ class ClaudeInbox:
                     WHERE wake_pending=1''', (now, boot))
             if 'move_operation' not in columns:
                 db.execute('ALTER TABLE nats_claude_turns ADD COLUMN move_operation TEXT')
+            if 'running_window' not in columns:
+                db.execute('ALTER TABLE nats_claude_turns ADD COLUMN running_window TEXT')
             db.execute('''INSERT OR IGNORE INTO nats_claude_turns(tenant,agent,session,wake_pending,wake_sent_at,wake_boot)
                 VALUES (?,?,?,EXISTS(SELECT 1 FROM nats_claude_inbox
                     WHERE tenant=? AND agent=? AND session=? AND surfaced=0 AND body!='' AND woke!=0),?,?)''',
@@ -355,13 +357,19 @@ class ClaudeInbox:
 
     def wake_waiting(self, claude_config):
         from csl_bridge_claude_notify import wake, wake_incarnation
+        from csl_native_window import window_departed
         with self.store.transaction() as db:
             self.require_session(db)
-            turn = db.execute('''SELECT running,wake_pending,wake_incarnation,wake_sent_at,wake_boot,move_operation
+            turn = db.execute('''SELECT running,running_window,wake_pending,wake_incarnation,wake_sent_at,wake_boot,move_operation
                 FROM nats_claude_turns
                 WHERE tenant=? AND agent=? AND session=?''', self.route).fetchone()
-            if turn['running'] or turn['move_operation']:
+            if turn['move_operation']:
                 return
+            if turn['running']:
+                owner = turn['running_window']
+                if not owner or not window_departed(owner):
+                    return
+                self.finish_window_turn(db, owner)
             waiting = db.execute('''SELECT 1 FROM nats_claude_inbox
                 WHERE tenant=? AND agent=? AND session=? AND surfaced=0 AND body!='' LIMIT 1''', self.route).fetchone()
             boot, now = claude_wake_clock()
@@ -423,12 +431,26 @@ class ClaudeInbox:
                 WHERE tenant=? AND agent=? AND session=?''', self.route).fetchone()
             csl_nats_turns.observe(db, self.route, 'running' if row['running'] else 'idle', snapshot=True)
 
-    def surface(self, render, emit, limit, *, event=None, wake_prompt=False, session_reopened=False):
+    def finish_window_turn(self, db, window, *, allow_unowned=False):
+        transitioned = db.execute('''UPDATE nats_claude_turns SET running=0,running_window=NULL
+            WHERE tenant=? AND agent=? AND session=? AND running=1
+            AND (running_window=? OR (? AND running_window IS NULL))''',
+                                  (*self.route, window, allow_unowned)).rowcount
+        if transitioned:
+            csl_nats_turns.observe(db, self.route, 'idle')
+
+    def finish_held_window_turn(self, window):
+        if window is not None:
+            with self.store.transaction() as db:
+                self.require_session(db)
+                self.finish_window_turn(db, window)
+
+    def surface(self, render, emit, limit, *, event=None, wake_prompt=False, session_reopened=False, window=None):
         if event == 'UserPromptSubmit':
             with self.store.transaction() as db:
                 self.require_session(db)
-                db.execute('''UPDATE nats_claude_turns SET running=1
-                    WHERE tenant=? AND agent=? AND session=?''', self.route)
+                db.execute('''UPDATE nats_claude_turns SET running=1,running_window=?
+                    WHERE tenant=? AND agent=? AND session=?''', (window, *self.route))
                 csl_nats_turns.observe(db, self.route, 'running')
         with self.store.transaction() as db:
             self.require_session(db)
@@ -474,10 +496,7 @@ class ClaudeInbox:
                         WHERE tenant=? AND agent=? AND session=? AND surfaced=0 AND woke!=0))''',
                            (*self.route, session_reopened, *self.route))
             if session_reopened or (event == 'Stop' and output is None):
-                transitioned = db.execute('''UPDATE nats_claude_turns SET running=0
-                    WHERE tenant=? AND agent=? AND session=? AND running=1''', self.route).rowcount
-                if transitioned:
-                    csl_nats_turns.observe(db, self.route, 'idle')
+                self.finish_window_turn(db, window, allow_unowned=True)
             return output is not None
 
 

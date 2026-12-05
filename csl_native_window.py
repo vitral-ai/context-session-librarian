@@ -5,12 +5,27 @@ import os
 from pathlib import Path
 import re
 
-from csl_bridge_claude_notify import live_session_records
+from csl_bridge_claude_notify import live_session_records, start_ticks
 from csl_bridge_store import BridgeError
 
 LOG = logging.getLogger(__name__)
 TTY = re.compile(r'/dev/(?:pts/[0-9]{1,8}|tty[0-9]{1,4})\Z')
 PROBLEMS = {'duplicate_session', 'no_live_window'}
+BOOT_ID = Path('/proc/sys/kernel/random/boot_id')
+
+
+def window_identity(record):
+    return f'{BOOT_ID.read_text(encoding="ascii").strip()}:{record["pid"]}:{record["procStart"]}'
+
+
+def window_departed(identity):
+    boot, pid, ticks = identity.split(':', 2)
+    if BOOT_ID.read_text(encoding='ascii').strip() != boot:
+        return True
+    try:
+        return start_ticks(int(pid)) != ticks
+    except (FileNotFoundError, ProcessLookupError):
+        return True
 
 
 def window_locator(pid):
