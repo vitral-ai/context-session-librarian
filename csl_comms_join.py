@@ -112,7 +112,7 @@ def prepared_install(payload, kit):
         if file_digest(source, 'sha256').hexdigest() != release['sha256']:
             raise BootstrapError('Join archive digest differs from the verified release')
     with kit.locked_config():
-        kit.prepare(archive=archive, join_config=configuration)
+        kit.prepare(archive=archive, join_config=configuration, join_expiry=plan['expires_at'])
     # SDK and local key generation belong to the new private venv. Pass the
     # relay exchange through the pipe, never as a process argument.
     return subprocess.run([kit.PYTHON, kit.RELEASE / 'csl_comms_join.py', '--enroll'],
@@ -121,7 +121,7 @@ def prepared_install(payload, kit):
 
 def start_app_server(kit, local):
     kit.verify_units(local)
-    kit.check_runtime_path(local)
+    kit.check_runtime_path(local, handoff=True)
     kit.UNITS.mkdir(parents=True, exist_ok=True)
     for name, contents in kit.unit_files(local).items():
         path = kit.UNITS / name
@@ -227,7 +227,7 @@ def claim_and_install(kit, plan, token, endpoint, local, session):
     agent = load_seed(kit, kit.ROOT / 'join-agent.seed')
     try:
         request = claim_request(plan['id'], token, session, machine, agent)
-        result = relay_request(endpoint, request)
+        result = relay_request(endpoint, request, expires_at=plan['expires_at'])
         if result.get('state') == 'claimed':
             raise BootstrapError('Invite claim is recorded. Retry the same join when issuance is available.')
         test_id = confirm_claim(result, plan, request)
@@ -247,7 +247,7 @@ def announce(kit, endpoint, request, plan, test_id):
     import time
 
     for attempt in range(12):
-        result = relay_request(endpoint, request)
+        result = relay_request(endpoint, request, expires_at=plan['expires_at'])
         if confirm_claim(result, plan, request) != test_id:
             raise BootstrapError('Enrollment delivery test changed unexpectedly')
         if result['state'] == 'connected':

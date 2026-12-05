@@ -1,5 +1,6 @@
 """Machine kits use disposable directories and never contact live services."""
 import copy
+from datetime import datetime, timedelta, timezone
 import gzip
 import importlib.util
 import json
@@ -113,6 +114,99 @@ class MachineKitTests(unittest.TestCase):
             ctl.assert_not_called()
             self.assertEqual(foreign.read_text(), "unrelated unit")
 
+
+    def test_join_hands_off_confirmed_managed_app_server(self):
+        owner = (210, 3, 4, 5)
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            daemon = home / "app-server-daemon"
+            daemon.mkdir(mode=0o700)
+            record = daemon / "daemon.pid"
+            KIT.write_json(record, {"pid": owner[0]})
+            plan = {"socket": str(home / "app-server-control.sock"), "codex": "/fixture/codex",
+                    "codex_home": str(home)}
+            status = SimpleNamespace(returncode=0, stdout=json.dumps({
+                "status": "running", "backend": "pid", "socketPath": plan["socket"],
+                "managedCodexPath": str(home / "packages/app-server-daemon/current/codex"),
+            }))
+            with (patch.object(KIT, "socket_owner", side_effect=[owner, owner, owner, None]),
+                  patch.object(KIT, "active", return_value=False),
+                  patch.object(KIT, "confirm_on_terminal", return_value=True) as confirm,
+                  patch.object(KIT.subprocess, "run", return_value=status) as run):
+                KIT.check_runtime_path(plan, handoff=True)
+            KIT.write_json(record, {"pid": owner[0] + 1})
+            with patch.object(KIT.subprocess, "run", return_value=status):
+                self.assertIsNone(KIT.managed_daemon(plan, owner[0]))
+        self.assertIn("may disconnect", confirm.call_args.args[0])
+        self.assertEqual([call.args[0][-1] for call in run.call_args_list], ["version", "version", "stop"])
+        self.assertTrue(run.call_args.kwargs["check"])
+        self.assertEqual(run.call_args.kwargs["env"]["CODEX_HOME"], plan["codex_home"])
+
+    def test_join_handoff_never_stops_a_changed_or_unconfirmed_owner(self):
+        plan = {"socket": "/fixture/app-server-control.sock", "codex": "/fixture/codex",
+                "codex_home": "/fixture"}
+        owner = (210, 3, 4, 5)
+        for answer, replacement, message in ((False, owner, "cancelled"), (True, (211, 3, 5, 6), "owner changed")):
+            with (patch.object(KIT, "socket_owner", side_effect=[owner, replacement]),
+                  patch.object(KIT, "active", return_value=False),
+                  patch.object(KIT, "confirm_on_terminal", return_value=answer),
+                  patch.object(KIT, "managed_daemon", return_value=(["codex"], {})),
+                  patch.object(KIT.subprocess, "run") as run, self.assertRaisesRegex(KIT.KitError, message)):
+                KIT.check_runtime_path(plan, handoff=True)
+            run.assert_not_called()
+        with (patch.object(KIT, "socket_owner", side_effect=[owner, None]),
+              patch.object(KIT, "active", return_value=False),
+              patch.object(KIT, "confirm_on_terminal", return_value=True) as confirm,
+              patch.object(KIT, "managed_daemon", return_value=None),
+              patch.object(KIT.subprocess, "run") as run):
+            KIT.check_runtime_path(plan, handoff=True)
+        self.assertIn("original terminal", confirm.call_args.args[0])
+        run.assert_not_called()
+
+    def test_join_archives_only_the_expired_unfinished_kit(self):
+        config = {"invite": str(uuid4()), "machine": "fixture", "agent": "worker", "client": "codex"}
+        incoming = dict(config, invite=str(uuid4()))
+        now = datetime.now(timezone.utc)
+        expired = (now - timedelta(minutes=1)).isoformat()
+        future = (now + timedelta(minutes=1)).isoformat()
+        for expires_at, connected, expected in (
+            (expired, False, None), (future, False, "still valid"), (expired, True, "issued credentials"),
+        ):
+            with self.subTest(expires_at=expires_at, connected=connected), TemporaryDirectory() as directory:
+                parent = Path(directory)
+                root, units = parent / "machine-kit", parent / "units"
+                root.mkdir(mode=0o700)
+                units.mkdir(mode=0o700)
+                (root / "credentials").mkdir(mode=0o700)
+                plan = {"kit": config, "invite_expires_at": expires_at}
+                KIT.write_json(root / "adapter.json", {"agents": {}})
+                KIT.write_json(root / "plan.json", plan)
+                if connected:
+                    KIT.write_json(root / "join-connected.json", {"id": config["invite"]})
+                unit = units / KIT.APP
+                KIT.write(unit, b"fixture unit")
+                with (patch.multiple(KIT, ROOT=root, UNITS=units, ADAPTER=root / "adapter.json",
+                                     CREDS=root / "machine.creds", PLAN=root / "plan.json"),
+                      patch.object(KIT, "verify_units") as verify,
+                      patch.object(KIT, "unit_stopped", return_value=True),
+                      patch.object(KIT, "confirm_on_terminal") as confirm,
+                      patch.object(KIT, "ctl") as ctl):
+                    if expected:
+                        with self.assertRaisesRegex(KIT.KitError, expected):
+                            KIT.archive_expired_join(plan, incoming)
+                        self.assertTrue(root.exists())
+                        self.assertTrue(unit.exists())
+                        ctl.assert_not_called()
+                    else:
+                        KIT.archive_expired_join(plan, incoming)
+                        saved = parent / ("machine-kit-" + config["invite"])
+                        self.assertFalse(root.exists())
+                        self.assertEqual(json.loads((saved / "plan.json").read_text()), plan)
+                        self.assertEqual((saved / "saved-user-units" / KIT.APP).read_bytes(), b"fixture unit")
+                        verify.assert_called_once_with(plan)
+                        self.assertEqual([call.args for call in ctl.call_args_list],
+                                         [("disable", "--now", KIT.APP), ("daemon-reload",)])
+                    confirm.assert_not_called()
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux connector lock")
     def test_claude_offline_boundary_uses_private_routes_after_foreign_claim(self):

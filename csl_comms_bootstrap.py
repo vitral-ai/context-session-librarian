@@ -3,6 +3,7 @@
 
 import argparse
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import hashlib
 from http.client import HTTPException
 import json
@@ -21,6 +22,7 @@ from uuid import UUID
 MAX_ARCHIVE = 64 * 1024 * 1024
 MAX_EXPANDED = 256 * 1024 * 1024
 MAX_REPLY = 64 * 1024
+INVITE_EXPIRED = 'Invite expired. Ask the owner for a new invite.'
 HEX = r'[0-9a-f]'
 
 
@@ -64,17 +66,35 @@ def join_endpoint(origin, invite_id):
     return urlunsplit((url.scheme, url.netloc, f'/v1/comms/join/{invite_id}', '', ''))
 
 
-def relay_request(endpoint, request):
+def invite_deadline(value):
+    try:
+        result = datetime.fromisoformat(value)
+        if result.utcoffset() != timezone.utc.utcoffset(None):
+            raise ValueError
+        return result
+    except (TypeError, ValueError):
+        raise BootstrapError('The invite expiry is invalid. Ask the owner for the exact invite.') from None
+
+
+def relay_request(endpoint, request, *, expires_at=None):
     encoded = json.dumps(request, separators=(',', ':')).encode()
     frame = Request(endpoint, data=encoded, headers={'Content-Type': 'application/json'}, method='POST')
     try:
         with build_opener(NoRedirects()).open(frame, timeout=30) as response:
             body = response.read(MAX_REPLY + 1)
     except HTTPError as error:
+        date = error.headers.get('Date') if error.headers else None
         error.close()
+        expired = error.code == 410
+        if error.code == 403 and expires_at is not None and date:
+            try:
+                expired = parsedate_to_datetime(date) >= invite_deadline(expires_at)
+            except (TypeError, ValueError, OverflowError):
+                pass
+        if expired:
+            raise BootstrapError(INVITE_EXPIRED) from None
         hints = {401: 'Ask the owner for the exact invite', 403: 'Ask the owner to verify the invite',
-                 409: 'Resume on the original machine with its saved keys',
-                 410: 'Ask the owner for a new invite'}
+                 409: 'Resume on the original machine with its saved keys'}
         hint = hints.get(error.code, 'Retry the same join when the relay is reachable')
         raise BootstrapError(f'Enrollment relay refused the request. {hint}.') from None
     except (OSError, URLError, HTTPException):
@@ -91,6 +111,8 @@ def relay_request(endpoint, request):
 
 
 def release_descriptor(prepared, now):
+    if now >= invite_deadline(prepared.get('expires_at')):
+        raise BootstrapError(INVITE_EXPIRED)
     release = prepared.get('release')
     if not isinstance(release, dict):
         raise BootstrapError('Invite has no release descriptor')
@@ -150,10 +172,16 @@ def extract(archive, destination):
         raise BootstrapError('Could not extract the verified release archive') from None
 
 
-def bootstrap(origin, code, *, expected_sha256, session=None):
+def bootstrap(origin, code, *, expected_sha256, session=None, expires_at=None):
     invite_id, token = split_code(code)
     endpoint = join_endpoint(origin, invite_id)
-    prepared = relay_request(endpoint, {'action': 'prepare', 'token': token})
+    if expires_at is not None:
+        invite_deadline(expires_at)
+        prepared = relay_request(endpoint, {'action': 'prepare', 'token': token}, expires_at=expires_at)
+        if invite_deadline(prepared.get('expires_at')) != invite_deadline(expires_at):
+            raise BootstrapError('The relay returned a different invite expiry.')
+    else:
+        prepared = relay_request(endpoint, {'action': 'prepare', 'token': token})
     if prepared.get('id') != invite_id or prepared.get('state') not in ('prepared', 'claimed'):
         raise BootstrapError('Enrollment relay returned a different invite')
     release = release_descriptor(prepared, datetime.now(timezone.utc))
@@ -186,13 +214,14 @@ def main(argv=None):
     parser.add_argument('--relay', required=True, help='Trusted HTTPS enrollment relay origin.')
     parser.add_argument('--release-sha256', required=True, help='Owner-pinned archive SHA-256.')
     parser.add_argument('--session', help='Adopt an existing native session UUID.')
+    parser.add_argument('--invite-expires-at', help='Exact UTC expiry from the owner invite.')
     args = parser.parse_args(argv)
     try:
         # The opaque invite belongs on stdin, never in a child command line.
         if not re.fullmatch(HEX + '{64}', args.release_sha256):
             raise BootstrapError('Use the SHA-256 from the owner-pinned join command')
         return bootstrap(args.relay, sys.stdin.readline(128).strip(),
-                         expected_sha256=args.release_sha256, session=args.session)
+                         expected_sha256=args.release_sha256, session=args.session, expires_at=args.invite_expires_at)
     except BootstrapError as error:
         print(str(error), file=sys.stderr)
         return 1
