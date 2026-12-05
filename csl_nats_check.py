@@ -101,12 +101,15 @@ def owner_check(args):
     return 0
 
 
-async def check(client, *, agent=None, machine=None, owner=False):
+async def check(client, *, agent=None, machine=None, owner=False, directional_from=None):
     from csl_nats import ControlRejected, agent_name
     from csl_nats_enrollment import machine as machine_name
     from nats.errors import TimeoutError as NatsTimeout
 
     async def dispatch(body, **options):
+        if directional_from is not None:
+            return await client.request('ctl.admin', {**body, 'action': 'comms-channel-check', 'from': directional_from, 'to': agent},
+                **options)
         if owner:
             return await client.request('ctl.admin', dict(body, action='check'), **options)
         return await client.request('ctl.check', body, **options)

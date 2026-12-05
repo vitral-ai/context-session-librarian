@@ -47,17 +47,21 @@ async def channel(client, a, b, *, remove):
     if (not isinstance(result, dict) or (result.get('a'), result.get('b')) != (a, b)
             or result.get('allowed') is not allowed):
         raise BridgeError('Channel change was not confirmed')
-    probes = await asyncio.gather(*(check(client, agent=name, owner=True) for name in (a, b)),
-                                  return_exceptions=True)
-    ready = []
-    for name, probe in zip((a, b), probes):
-        if isinstance(probe, dict):
-            rows = probe.get('agents')
-            if isinstance(rows, list) and len(rows) == 1:
-                row = rows[0]
-                if isinstance(row, dict) and row.get('agent') == name and row.get('state') == 'replied':
-                    ready.append(name)
-    return ready
+    async def verify(source, target):
+        if remove:
+            decision = await client.request('ctl.admin', {
+                'action': 'comms-channel-check', 'from': source, 'to': target,
+            }, timeout=OWNER_TIMEOUT)
+            return (isinstance(decision, dict) and decision.get('from') == source
+                    and decision.get('to') == target and decision.get('allowed') is False
+                    and decision.get('pending') is False)
+        probe = await check(client, agent=target, directional_from=source)
+        rows = probe.get('agents')
+        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+            return False
+        return rows[0].get('agent') == target and rows[0].get('state') == 'replied'
+
+    return await asyncio.gather(verify(a, b), verify(b, a), return_exceptions=True)
 
 
 def channel_command(args):
@@ -71,6 +75,8 @@ def channel_command(args):
         raise SystemExit('Give two distinct agent names')
     ready = run_owner(args, lambda client: channel(client, a, b, remove=args.remove))
     print(f'channel {"closed" if args.remove else "open"}: {a} <-> {b}')
-    print('delivery: ' + ', '.join(f'{name} {"OK" if name in ready else "failed"}' for name in (a, b)))
-    if len(ready) != 2:
+    for (source, target), confirmed in zip(((a, b), (b, a)), ready):
+        outcome = ('denied' if args.remove else 'delivery OK') if confirmed is True else 'unconfirmed'
+        print(f'{source} -> {target}: {outcome}')
+    if any(confirmed is not True for confirmed in ready):
         raise SystemExit(3)

@@ -8,7 +8,7 @@ csl comms channel A B --nats-config "$adapter" --owner-creds "$owner_creds"
 csl comms channel A B --remove --nats-config "$adapter" --owner-creds "$owner_creds"
 ```
 
-Control confirms the channel decision in both directions, then the CLI runs a
-native delivery check for each endpoint. If a delivery check fails, the command
-shows which endpoint failed and exits with status 3. The confirmed channel decision
-still applies.
+Control confirms the channel decision in both directions. Opening runs a native
+delivery check under each direction's pair authorization. Closing confirms
+both directions deny new sends. If either direction is unconfirmed, the
+command exits with status 3 and shows which direction needs checking.

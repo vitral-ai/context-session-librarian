@@ -13,25 +13,37 @@ class ChannelTests(IsolatedAsyncioTestCase):
         self.client = Mock()
         self.client.request = AsyncMock()
 
-    async def test_allow_and_deny_confirm_both_endpoints(self):
-        async def check_endpoint(client, *, agent, owner):
+    async def test_allow_checks_both_directions(self):
+        async def check_endpoint(client, *, agent, directional_from):
             self.assertIs(client, self.client)
-            self.assertTrue(owner)
+            self.assertNotEqual(agent, directional_from)
             return {'agents': [{'agent': agent, 'state': 'replied'}]}
 
-        for remove in (False, True):
-            self.client.request.reset_mock()
-            self.client.request.return_value = {'a': 'worker-a', 'b': 'worker-b', 'allowed': not remove}
-            with patch('csl_nats_check.check', side_effect=check_endpoint) as check:
-                self.assertEqual(await channel(self.client, 'worker-a', 'worker-b', remove=remove),
-                                 ['worker-a', 'worker-b'])
-            self.client.request.assert_awaited_once()
-            self.assertEqual(self.client.request.await_args.args, (
-                'ctl.admin', {'action': 'pairs', 'pair_action': 'deny' if remove else 'allow',
-                              'a': 'worker-a', 'b': 'worker-b'},
-            ))
-            self.assertEqual({call.kwargs['agent'] for call in check.await_args_list},
-                             {'worker-a', 'worker-b'})
+        self.client.request.return_value = {'a': 'worker-a', 'b': 'worker-b', 'allowed': True}
+        with patch('csl_nats_check.check', side_effect=check_endpoint) as check:
+            self.assertEqual(await channel(self.client, 'worker-a', 'worker-b', remove=False), [True, True])
+        self.client.request.assert_awaited_once()
+        self.assertEqual(self.client.request.await_args.args, (
+            'ctl.admin', {'action': 'pairs', 'pair_action': 'allow', 'a': 'worker-a', 'b': 'worker-b'},
+        ))
+        self.assertEqual({(call.kwargs['directional_from'], call.kwargs['agent'])
+                          for call in check.await_args_list}, {('worker-a', 'worker-b'), ('worker-b', 'worker-a')})
+
+    async def test_remove_checks_two_directions_and_refuses_pending(self):
+        self.client.request.side_effect = [
+            {'a': 'worker-a', 'b': 'worker-b', 'allowed': False},
+            {'from': 'worker-a', 'to': 'worker-b', 'allowed': False, 'pending': False},
+            {'from': 'worker-b', 'to': 'worker-a', 'allowed': False, 'pending': True},
+        ]
+        with patch('csl_nats_check.check') as check:
+            self.assertEqual(await channel(self.client, 'worker-a', 'worker-b', remove=True), [True, False])
+        check.assert_not_called()
+        requests = [call.args[1] for call in self.client.request.await_args_list]
+        self.assertEqual(requests, [
+            {'action': 'pairs', 'pair_action': 'deny', 'a': 'worker-a', 'b': 'worker-b'},
+            {'action': 'comms-channel-check', 'from': 'worker-a', 'to': 'worker-b'},
+            {'action': 'comms-channel-check', 'from': 'worker-b', 'to': 'worker-a'},
+        ])
 
     async def test_bad_pair_readback_does_not_probe(self):
         self.client.request.return_value = {'a': 'worker-b', 'b': 'worker-a', 'allowed': True}
@@ -43,9 +55,11 @@ class ChannelTests(IsolatedAsyncioTestCase):
     async def test_probe_failure_preserves_confirmed_pair_result(self):
         self.client.request.return_value = {'a': 'worker-a', 'b': 'worker-b', 'allowed': True}
         with patch('csl_nats_check.check', side_effect=[
-            {'agents': [{'agent': 'worker-a', 'state': 'replied'}]}, OSError(),
+            {'agents': [{'agent': 'worker-b', 'state': 'replied'}]}, OSError(),
         ]):
-            self.assertEqual(await channel(self.client, 'worker-a', 'worker-b', remove=False), ['worker-a'])
+            first, second = await channel(self.client, 'worker-a', 'worker-b', remove=False)
+        self.assertTrue(first)
+        self.assertIsInstance(second, OSError)
 
     def test_cli_rejects_same_endpoint_before_transport(self):
         parser = ArgumentParser()
