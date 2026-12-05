@@ -3450,6 +3450,57 @@ func TestOperatorMode(t *testing.T) {
 		}
 	})
 
+	t.Run("CommsChannelCheck", func(t *testing.T) {
+		service.mu.Lock()
+		originalVerify := service.config.VerifyPairs
+		service.config.VerifyPairs = func(context.Context, []PairReadback) error { return nil }
+		service.mu.Unlock()
+		defer func() {
+			service.mu.Lock()
+			service.config.VerifyPairs = originalVerify
+			service.mu.Unlock()
+		}()
+		const a, b = "check-channel-a", "check-channel-b"
+		left, right := register(a, "worker"), register(b, "worker")
+		check := func(from, to, id, code string) []byte {
+			return call(owner, "ctl.admin.owner", adminRequest{Action: "comms-channel-check", From: from, To: to, ID: id}, code)
+		}
+		id, reverse := randomID(), randomID()
+		check(a, b, id, "forbidden")
+		check(b, a, reverse, "forbidden")
+		admin(map[string]any{"action": "pairs", "pair_action": "allow", "a": a, "b": b})
+		for _, probe := range []struct {
+			from, to, id string
+			conn         *nats.Conn
+		}{{a, b, id, right}, {b, a, reverse, left}} {
+			check(probe.from, probe.to, probe.id, "")
+			for _, stage := range []string{"delivered", "acked"} {
+				call(probe.conn, "ctl.receipt."+probe.to, sendResult{probe.id, stage}, "")
+			}
+			call(probe.conn, "ctl.check_result."+probe.to, map[string]string{"id": probe.id, "state": "replied"}, "")
+			var receipt checkReceipt
+			raw := check(probe.from, probe.to, probe.id, "")
+			if err := json.Unmarshal(raw, &receipt); err != nil || receipt.State != "replied" {
+				t.Fatalf("channel receipt: %s (%v)", raw, err)
+			}
+		}
+		check(b, a, id, "not_found")
+		call(left, "ctl.check."+a, checkRequest{ID: id}, "not_found")
+		admin(map[string]any{"action": "pairs", "pair_action": "deny", "a": a, "b": b})
+		for _, direction := range [][2]string{{a, b}, {b, a}} {
+			var result struct {
+				From, To         string
+				Allowed, Pending bool
+			}
+			raw := check(direction[0], direction[1], "", "")
+			if err := json.Unmarshal(raw, &result); err != nil || result.From != direction[0] ||
+				result.To != direction[1] || result.Allowed || result.Pending {
+				t.Fatalf("channel denial readback: %s (%v)", raw, err)
+			}
+			check(direction[0], direction[1], randomID(), "forbidden")
+		}
+	})
+
 	t.Run("DeliveryCheck", func(t *testing.T) {
 		coordinator := register("check-orch", "orchestrator")
 		worker := register("check-worker", "worker")

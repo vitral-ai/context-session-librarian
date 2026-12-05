@@ -70,6 +70,8 @@ func (s *Service) adminAs(ctx context.Context, body []byte, actor string) (respo
 			"action", request.Action, "agent", request.Name, "target_tenant", request.Tenant, "notices_to", request.NoticesTo, "success", err == nil, "at", s.clock().UTC())
 	}()
 	switch request.Action {
+	case "comms-channel-check":
+		return s.commsChannelCheck(ctx, request.From, request.To, request.ID)
 	case "check":
 		return s.performCheck(ctx, "owner", Agent{}, checkRequest{ID: request.ID, To: request.To, Machine: request.Machine})
 	case "drain":
