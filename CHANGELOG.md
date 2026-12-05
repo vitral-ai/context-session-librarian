@@ -14,6 +14,9 @@
 - Include the Linux new-machine installation kit and owner runbook: checksummed
   source archives, locally generated machine keys and user-service setup for
   approved agent/coordinator pairs. Live issuance still requires owner approval.
+- Include the optional Codex approver's plain-browser person handoff, with
+  distinct resolved profiles and a private, exclusively created device-code page.
+  Renew NATS receiver credentials before attaching the inbox.
 
 ## 0.5.24
 
