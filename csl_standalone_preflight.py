@@ -8,6 +8,7 @@ from pathlib import Path
 import stat
 import time
 
+from csl_sync_observe import missing_lock
 import csl_standalone_writer as writer
 from csl_sync_state import SyncError
 from csl_sync_fs import observational_reads
@@ -105,21 +106,6 @@ def eligibility(state, registry, q):
     return 'eligible_return', writer.manifest_digest(result['retired'])
 
 
-def missing_lock(root, lock):
-    """Prove absence without following a dangling/redirected ancestor."""
-    from csl_sync_fs import reparse
-    for path in (root, lock.parent, lock):
-        try:
-            info = path.lstat()
-        except FileNotFoundError:
-            if path == root: raise
-            return True
-        if (reparse(path) or (path != lock and not stat.S_ISDIR(info.st_mode)) or
-                (path == lock and not stat.S_ISREG(info.st_mode))):
-            raise SyncError('observation_unverified', retryable=True)
-    return False
-
-
 def fresh_without_lock(state, q):
     """Error-propagating enumeration; never inspect retirement without a lock."""
     from csl_sync_providers import provider_home, _resolve, ProviderError
@@ -209,7 +195,8 @@ def observe_source(root, value):
             identity = watcher(state)
             intent = q['intent']
             key = hashlib.sha256(intent['native_id'].encode()).hexdigest()
-            with existing_lock(provider_home(intent['provider']) / '.csl-writers' / (key + '.lock')):
+            native = provider_home(intent['provider'])
+            with existing_lock(native / '.csl-writers' / (key + '.lock'), native_root=native):
                 release, digest = source_release(state, q, identity)
                 settings = state.get('settings', {})
                 if not settings.get('enabled'): return answer

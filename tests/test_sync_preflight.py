@@ -268,6 +268,16 @@ class SourceReleaseEvidenceTests(unittest.TestCase):
                     state.save_session(release['provider'], release['native_id'], local | {'snapshot_id':'drift'})
                     self.assertEqual(observe()['status'], 'unverified')
                     state.save_session(release['provider'], release['native_id'], local)
+                    if os.name != 'nt':
+                        relocated = native/'relocated-locks'
+                        locks.rename(relocated)
+                        locks.symlink_to(relocated, target_is_directory=True)
+                        try:
+                            self.assertEqual(observe()['status'], 'unverified')
+                        finally:
+                            locks.unlink()
+                            relocated.rename(locks)
+                        self.assertEqual(observe()['status'], 'stopped_released')
                     state.set('host_binding', None)
                     self.assertEqual(observe()['status'], 'unverified')
 

@@ -151,7 +151,22 @@ class ObservedTokens:
         raise SyncError('observation_unverified', retryable=True)
 
 
-def existing_lock(path):
+def missing_lock(root, lock):
+    """Prove absence without following a dangling/redirected ancestor."""
+    from csl_sync_fs import reparse
+    for path in (root, lock.parent, lock):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            if path == root: raise
+            return True
+        if (reparse(path) or (path != lock and not stat.S_ISDIR(info.st_mode)) or
+                (path == lock and not stat.S_ISREG(info.st_mode))):
+            raise SyncError('observation_unverified', retryable=True)
+    return False
+
+
+def existing_lock(path, *, native_root=None):
     """Acquire only an existing private native lock; never create or chmod it."""
     from contextlib import contextmanager
     from csl_sync_fs import WINDOWS, try_lock
@@ -160,6 +175,8 @@ def existing_lock(path):
     def locked():
         fd = None
         try:
+            if native_root is not None and missing_lock(native_root, path):
+                raise SyncError('observation_unverified', retryable=True)
             before = path.lstat()
             if not stat.S_ISREG(before.st_mode) or reparse(path):
                 raise OSError()

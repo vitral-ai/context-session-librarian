@@ -132,6 +132,26 @@ else:
                     self.assertEqual(watcher(observed)['pid'], __import__('os').getpid())
                 self.assertEqual({p.name: p.read_bytes() for p in state.root.iterdir()}, before)
 
+    @unittest.skipIf(os.name == 'nt', 'POSIX directory symlink control')
+    def test_required_native_lock_rejects_linked_parent_without_opening_leaf(self):
+        from csl_sync_observe import existing_lock
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            locks = root/'.csl-writers'
+            relocated = root/'retained-locks'
+            relocated.mkdir(mode=0o700)
+            (relocated/'native.lock').touch(mode=0o600)
+            locks.symlink_to(relocated, target_is_directory=True)
+            before = {str(p): p.read_bytes() for p in relocated.iterdir()}
+            with patch('csl_sync_observe.os.open', side_effect=AssertionError('must not follow parent')):
+                with self.assertRaises(SyncError), existing_lock(locks/'native.lock', native_root=root): pass
+            self.assertEqual({str(p): p.read_bytes() for p in relocated.iterdir()}, before)
+            locks.unlink()
+            relocated.rename(locks)
+            with existing_lock(locks/'native.lock', native_root=root): pass
+            with self.assertRaises(SyncError), existing_lock(locks/'absent.lock', native_root=root): pass
+            self.assertFalse((locks/'absent.lock').exists())
+
     def test_concurrent_copy_change_is_not_accepted(self):
         with tempfile.TemporaryDirectory() as directory, closing(State(Path(directory) / 'profile')) as state:
             from csl_sync_observe import _read

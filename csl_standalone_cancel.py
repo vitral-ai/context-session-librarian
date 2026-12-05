@@ -304,7 +304,8 @@ def observe(root, q):
                 raise SyncError('writer_device_required')
             from csl_sync_providers import provider_home
             key = hashlib.sha256(release['native_id'].encode()).hexdigest()
-            with existing_lock(provider_home(release['provider']) / '.csl-writers' / (key + '.lock')):
+            native = provider_home(release['provider'])
+            with existing_lock(native / '.csl-writers' / (key + '.lock'), native_root=native):
                 value = registry.call('GET', registry_path(intent, readback=True))
                 value = receipt(intent, value, saved['binding']['source_stopped_proof_sha256'])
                 if value != saved['receipt']:
