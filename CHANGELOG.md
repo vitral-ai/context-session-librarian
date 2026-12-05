@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.5.26
+
+- Support a conservative standalone return to an unchanged retired Codex or
+  Claude checkpoint. Require the saved exact release inventory and authenticated
+  handoff history, complete-record transcript ancestry and unchanged companions.
+  Archive old bytes privately and publish companions before the primary under the
+  native lock, with durable exact-request crash recovery.
+- Keep proven post-acquire return conflicts durably fenced with their acquired
+  receipt; ambiguous I/O stays unresolved. Missing historical proof and changed
+  retired checkpoints refuse before acquisition. Older releases without saved
+  proof cannot authorize replacement; forward moves remain supported.
+- Include inherited comms PRs #349 and #351–#358: invitation and resumable join installer, pinned
+  private bootstrap, owner inventory/channel checks and credential reissue.
+  Report exact local credential expiry separately from fleet delivery, and fence
+  delegated inspection and directional receipts against identity changes.
+- Include optional secrets-kit/approver fixes #360–#362: keep Codex waiting
+  after a person handoff, report an immediately failed plain-browser start, and
+  optionally check view-tunnel readiness before notifying the person. These paths
+  require an explicitly running kit/approver; ordinary collector installs are unchanged.
+- Include #364's fixed-reason startup diagnostics and browser-liveness checks
+  throughout view setup, plus #365's explicit kit-to-coordinator device-code/URL
+  person notice for approval in the person's browser.
+
 ## 0.5.25
 
 - Support personal collector sign-in with `--device-code`: display the verification
