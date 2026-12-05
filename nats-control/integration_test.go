@@ -3912,7 +3912,8 @@ func TestOperatorMode(t *testing.T) {
 			JWT       string
 			ExpiresAt time.Time `json:"expires_at"`
 		}
-		for range 2 {
+		var firstJWT string
+		for attempt := range 2 {
 			result := fixtureRequest(t, ctx, owner, subject, req)
 			assertResponseCode(t, result, "")
 			if err := json.Unmarshal(result, &issued); err != nil || issued.JWT == "" ||
@@ -3925,6 +3926,21 @@ func TestOperatorMode(t *testing.T) {
 			updated, err := jwt.DecodeUserClaims(issued.JWT)
 			if err != nil || updated.Subject != public || updated.Name != name {
 				t.Fatal("reissue JWT identity mismatch")
+			}
+			stamp, _, err := readState[time.Time](ctx, service.state, "credential_issued."+name+"."+public)
+			if err != nil || stamp.Unix() != updated.IssuedAt {
+				t.Fatal("issuance marker does not match the signed IAT")
+			}
+			if attempt == 0 {
+				firstJWT = issued.JWT
+				// Model a crash after writing the issuance marker and before
+				// writing the credential expiration marker.
+				if err := service.state.Delete(ctx, "credential."+name+"."+public); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(time.Second)
+			} else if issued.JWT != firstJWT {
+				t.Fatal("reissue replay replaced the signed JWT")
 			}
 		}
 		_, afterRevision, err := readState[Agent](ctx, service.state, "agent."+name)

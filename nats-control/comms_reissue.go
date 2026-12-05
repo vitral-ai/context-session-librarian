@@ -35,6 +35,12 @@ type commsReissueIntent struct {
 	IssuedAt     time.Time `json:"issued_at"`
 }
 
+type commsReissueResult struct {
+	JWT       string    `json:"jwt"`
+	IssuedAt  time.Time `json:"issued_at"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
 func (s *Service) reissueCommsCredential(ctx context.Context, body []byte) (any, error) {
 	var req commsReissueRequest
 	if len(body) > 8192 {
@@ -114,16 +120,48 @@ func (s *Service) reissueCommsCredential(ctx context.Context, body []byte) (any,
 	case reservedBy != req.ID:
 		return nil, forbidden("reissue key is reserved by a different operation")
 	}
-	cred, err := signAgentCredential(s.config.Signer, s.config.Account, s.config.Tenant,
-		req.Name, agent, req.PublicKey, intent.IssuedAt, s.config.Domains...)
+	resultKey := "comms-reissue-result." + req.ID
+	result, _, err := readState[commsReissueResult](ctx, s.state, resultKey)
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		for _, prefix := range []string{"credential_issued.", "credential."} {
+			_, _, markerErr := readState[time.Time](ctx, s.state, prefix+req.Name+"."+req.PublicKey)
+			if markerErr == nil {
+				return nil, forbidden("reissue result unavailable for an existing issuance")
+			}
+			if !errors.Is(markerErr, jetstream.ErrKeyNotFound) {
+				return nil, markerErr
+			}
+		}
+		cred, err := signAgentCredential(s.config.Signer, s.config.Account, s.config.Tenant,
+			req.Name, agent, req.PublicKey, intent.IssuedAt, s.config.Domains...)
+		if err != nil {
+			return nil, err
+		}
+		// The key-bound JWT contains no seed. Persist the exact signed claims
+		// before either marker so a retry never produces a different IAT/JTI.
+		result = commsReissueResult{cred.JWT, cred.IssuedAt, cred.ExpiresAt}
+		if _, err := s.writeExpiring(ctx, resultKey, result, 0, result.ExpiresAt.Sub(now)); err != nil {
+			return nil, err
+		}
+	} else if err != nil {
+		return nil, err
+	}
+	if !result.ExpiresAt.Equal(intent.IssuedAt.Add(credentialLifetime)) || !now.Before(result.ExpiresAt) {
+		return nil, forbidden("reissue result expired")
+	}
+	claims, err := jwt.DecodeUserClaims(result.JWT)
 	if err != nil {
 		return nil, err
 	}
-	ttl := cred.ExpiresAt.Sub(now)
+	if claims.Subject != req.PublicKey || claims.IssuedAt != result.IssuedAt.Unix() ||
+		claims.Expires != result.ExpiresAt.Unix() {
+		return nil, errors.New("reissue result does not match its key or issuance metadata")
+	}
+	ttl := result.ExpiresAt.Sub(now)
 	for _, mark := range []struct {
 		prefix string
 		at     time.Time
-	}{{"credential_issued.", intent.IssuedAt}, {"credential.", cred.ExpiresAt}} {
+	}{{"credential_issued.", result.IssuedAt}, {"credential.", result.ExpiresAt}} {
 		key := mark.prefix + req.Name + "." + req.PublicKey
 		current, _, err := readState[time.Time](ctx, s.state, key)
 		switch {
@@ -138,7 +176,7 @@ func (s *Service) reissueCommsCredential(ctx context.Context, body []byte) (any,
 		}
 	}
 	s.config.Logger.Info("comms credential reissued", "tenant", s.config.Tenant, "actor", "owner",
-		"operation_id", req.ID, "agent", req.Name, "machine", req.Machine, "expires_at", cred.ExpiresAt)
+		"operation_id", req.ID, "agent", req.Name, "machine", req.Machine, "expires_at", result.ExpiresAt)
 	return struct {
 		ID        string    `json:"id"`
 		Name      string    `json:"name"`
@@ -146,5 +184,5 @@ func (s *Service) reissueCommsCredential(ctx context.Context, body []byte) (any,
 		PublicKey string    `json:"public_key"`
 		JWT       string    `json:"jwt"`
 		ExpiresAt time.Time `json:"expires_at"`
-	}{req.ID, req.Name, req.Machine, req.PublicKey, cred.JWT, cred.ExpiresAt}, nil
+	}{req.ID, req.Name, req.Machine, req.PublicKey, result.JWT, result.ExpiresAt}, nil
 }
