@@ -3,7 +3,7 @@ from copy import deepcopy
 import re
 from urllib.parse import urlencode
 
-from csl_sync_state import SyncError
+from csl_sync_state import SyncError, read_private_json
 import csl_standalone_writer as writer
 
 INTENT = {'schema_version', 'recovery_id', 'owner', 'recording_id', 'native_id', 'snapshot_id',
@@ -91,6 +91,64 @@ def registry_path(intent, *, readback=False):
         path += '?' + urlencode(dict(request_sha256=intent['request_sha256'],
             recovery_id=intent['recovery_id'], cancel_sha256=writer.manifest_digest(intent)))
     return path
+
+
+def completed_release(state, intent):
+    """Recover omitted Host/provider scope from the exact old private journal.
+
+    The .24/.25 release journal shape is sufficient. Return inventory, introduced
+    later, is deliberately not required for cancellation.
+    """
+    intent = validate_intent(intent)
+    try:
+        saved = read_private_json(state.root / 'standalone-writer' / (intent['request_id'] + '-release.json'))
+        if (not isinstance(saved, dict) or set(saved) != {'binding', 'state'} or
+                saved['state'] != 'complete' or not isinstance(saved['binding'], dict)):
+            raise ValueError()
+        release = saved['binding']
+        # Transport incarnation was never persisted in this journal. Validate
+        # its original closed schema using a syntactic placeholder only; this
+        # does not admit a watcher or perform an effect.
+        writer.validate(release | dict(expected_watch_pid=1, expected_watch_birth=['journal-validation']))
+        expected = dict(action='release', account_id=intent['owner'],
+            expected_device_id=intent['source_device_id'], native_id=intent['native_id'],
+            registry_session_id=intent['recording_id'], snapshot_id=intent['snapshot_id'],
+            request_id=intent['request_id'], request_sha256=intent['request_sha256'],
+            source_device_id=intent['source_device_id'], target_device_id=intent['target_device_id'],
+            source_generation=intent['source_generation'])
+        if (any(type(release[k]) is not type(v) or release[k] != v for k, v in expected.items()) or
+                state.get('device_id') != intent['source_device_id']):
+            raise ValueError()
+        return deepcopy(release)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise SyncError('writer_fenced') from None
+
+
+def recovery_binding(state, intent, release, proof):
+    from csl_sync_writer import profile_binding
+    full, digest, _ = stopped_checkpoint(proof, release)
+    return dict(intent=validate_intent(intent), cancel_sha256=writer.manifest_digest(intent),
+                release=deepcopy(release), profile=profile_binding(state),
+                source_stopped_proof=full, source_stopped_proof_sha256=digest)
+
+
+def validate_recovery(state, intent, value):
+    """Pure validation shared by POST recovery and observational readback."""
+    try:
+        if (not isinstance(value, dict) or set(value) != {'binding', 'receipt', 'state'} or
+                value['state'] not in ('pending', 'complete') or not isinstance(value['binding'], dict)):
+            raise ValueError()
+        release = completed_release(state, intent)
+        expected = recovery_binding(state, intent, release, value['binding']['source_stopped_proof'])
+        if value['binding'] != expected:
+            raise ValueError()
+        if value['receipt'] is not None:
+            receipt(intent, value['receipt'], expected['source_stopped_proof_sha256'])
+        elif value['state'] == 'complete':
+            raise ValueError()
+        return deepcopy(value)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise SyncError('writer_fenced') from None
 
 
 def stopped_checkpoint(value, release):

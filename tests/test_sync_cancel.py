@@ -1,11 +1,15 @@
 """Cancellation binds the complete existing Host stopped checkpoint."""
 import copy
+from contextlib import closing
 import hashlib
 import json
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
 from test_sync_mutation import request
-from csl_sync_state import SyncError
+from csl_sync_state import SyncError, State, private_json
 import csl_standalone_cancel as cancel
 from csl_standalone_cancel import stopped_checkpoint
 
@@ -74,6 +78,41 @@ class CancelCheckpointTests(unittest.TestCase):
                        {'source_device_id': self.release['target_device_id']}, {'extra': None}):
             with self.subTest(change=change), self.assertRaises(SyncError):
                 cancel.validate_intent(self.intent() | change)
+
+    def test_old_release_journal_works_without_return_inventory(self):
+        with tempfile.TemporaryDirectory() as directory, closing(State(Path(directory) / 'profile')) as state:
+            state.set('device_id', self.release['source_device_id'])
+            state.set('settings', {'endpoint': 'https://registry.invalid/session-registry/v1'})
+            release = cancel.writer.binding(self.release)
+            journal = state.root / 'standalone-writer' / (self.release['request_id'] + '-release.json')
+            private_json(journal, dict(binding=release, state='complete'), durable=True)
+            self.assertFalse((state.root / 'standalone-retired').exists())
+            before = journal.read_bytes()
+            binding = cancel.recovery_binding(state, self.intent(), release, self.proof)
+            value = dict(binding=binding, receipt=None, state='pending')
+            with patch('csl_sync_state.private_json', side_effect=AssertionError('readback wrote')), \
+                    patch.object(state, 'set', side_effect=AssertionError('readback wrote')):
+                self.assertEqual(cancel.completed_release(state, self.intent()), release)
+                self.assertEqual(cancel.validate_recovery(state, self.intent(), value), value)
+            self.assertEqual(journal.read_bytes(), before)
+            for field in ('profile', 'release', 'source_stopped_proof_sha256'):
+                bad = copy.deepcopy(value)
+                bad['binding'][field] = None
+                with self.subTest(field=field), self.assertRaises(SyncError):
+                    cancel.validate_recovery(state, self.intent(), bad)
+            other = self.intent() | dict(request_sha256='1'*64)
+            with self.assertRaises(SyncError):
+                cancel.completed_release(state, other)
+
+    def test_missing_or_pending_release_cannot_bind_cancellation(self):
+        with tempfile.TemporaryDirectory() as directory, closing(State(Path(directory) / 'profile')) as state:
+            state.set('device_id', self.release['source_device_id'])
+            with self.assertRaises(SyncError):
+                cancel.completed_release(state, self.intent())
+            path = state.root / 'standalone-writer' / (self.release['request_id'] + '-release.json')
+            private_json(path, dict(binding=cancel.writer.binding(self.release), state='pending'))
+            with self.assertRaises(SyncError):
+                cancel.completed_release(state, self.intent())
 
     def test_exact_full_checkpoint_hash_and_detached_native_subset(self):
         self.proof['recording']['snapshot_id'] = 'checkpoint-\u00e9'
