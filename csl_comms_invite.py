@@ -53,7 +53,10 @@ def ttl_seconds(value):
     if not match:
         raise ValueError('Use a TTL such as 30m')
     quantity, unit = match.groups()
-    return int(quantity) * {'s': 1, 'm': 60, 'h': 3600}[unit]
+    seconds = int(quantity) * {'s': 1, 'm': 60, 'h': 3600}[unit]
+    if seconds > 3600:
+        raise ValueError('Invite TTL must be at most one hour')
+    return seconds
 
 
 def invite_request(args, invite_id, token, digest):
@@ -62,11 +65,11 @@ def invite_request(args, invite_id, token, digest):
 
     name = agent_name(args.agent, registration=True)
     channels = [agent_name(peer.strip(), registration=True) for peer in args.channel.split(',')]
-    if len(channels) != len(set(channels)) or name in channels:
+    if len(channels) > 32 or len(channels) != len(set(channels)) or name in channels:
         raise BridgeError('Give distinct invited channels and no self-channel')
     request = {
         'action': 'comms-invite', 'id': invite_id, 'machine': machine(args.machine),
-        'name': name, 'cli': args.cli, 'channels': channels, 'ttl_seconds': ttl_seconds(args.ttl),
+        'name': name, 'cli': args.cli, 'channels': sorted(channels), 'ttl_seconds': ttl_seconds(args.ttl),
         'release_sha256': digest, 'token_sha256': hashlib.sha256(bytes.fromhex(token)).hexdigest(),
     }
     if args.coordinator:
@@ -84,6 +87,18 @@ def join_line(invite_id, token, relay, bootstrap_digest, release_digest):
     return "printf '%s\\n' " + shlex.quote(invite_id + '.' + token) + ' | ' + loader
 
 
+def confirm_invite(result, request, now):
+    scope = ('id', 'machine', 'name', 'cli', 'channels', 'coordinator', 'release_sha256')
+    try:
+        expiry = datetime.fromisoformat(result['expires_at'])
+        valid = (all(result.get(key) == request.get(key) for key in scope)
+                 and result.get('state') == 'prepared' and expiry > now)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        valid = False
+    if not valid:
+        raise BridgeError('Control did not confirm the exact invite scope')
+
+
 def invite_command(args):
     from csl_comms import run_owner
     from csl_nats_enrollment import OWNER_TIMEOUT
@@ -97,14 +112,7 @@ def invite_command(args):
 
     async def create(client):
         result = await client.request('ctl.admin', request, timeout=OWNER_TIMEOUT)
-        try:
-            expiry = datetime.fromisoformat(result['expires_at'])
-            valid = (result['id'] == invite_id and result['release_sha256'] == digest
-                     and expiry > datetime.now(timezone.utc))
-        except (KeyError, TypeError, ValueError):
-            valid = False
-        if not valid:
-            raise BridgeError('Control did not confirm the exact invite')
+        confirm_invite(result, request, datetime.now(timezone.utc))
 
     run_owner(args, create)
     print(join_line(invite_id, token, relay, bootstrap_digest, digest))

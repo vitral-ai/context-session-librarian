@@ -1,5 +1,6 @@
 from argparse import Namespace
 import base64
+from datetime import datetime, timedelta, timezone
 import hashlib
 import re
 import shlex
@@ -9,7 +10,7 @@ from uuid import uuid4
 
 from csl_bridge_store import BridgeError
 from csl_comms_bootstrap import BootstrapError
-from csl_comms_invite import invite_request, join_line
+from csl_comms_invite import confirm_invite, invite_request, join_line
 from csl_comms_join import claim_request, codex_session, confirm_claim, plan_for
 
 try:
@@ -47,6 +48,18 @@ class JoinTests(unittest.TestCase):
         args.channel = 'secrets-fork,seb-secrets'
         with self.assertRaises(BridgeError):
             invite_request(args, self.invite_id, self.token, self.plan['release_sha256'])
+
+    def test_invite_output_gate_compares_complete_control_scope(self):
+        request = dict(self.plan)
+        now = datetime.now(timezone.utc)
+        reply = dict(request, state='prepared', expires_at=(now + timedelta(minutes=30)).isoformat())
+        confirm_invite(reply, request, now)
+        for key, mismatch in {
+            'machine': 'other-machine', 'name': 'other-agent', 'cli': 'claude', 'coordinator': None,
+            'channels': ['secrets-fork', 'other-agent'], 'state': 'claimed', 'expires_at': now.isoformat(),
+        }.items():
+            with self.subTest(key=key), self.assertRaisesRegex(BridgeError, 'exact invite scope'):
+                confirm_invite(dict(reply, **{key: mismatch}), request, now)
 
     @unittest.skipIf(nkeys is None, 'Optional NKeys SDK missing')
     def test_two_local_keys_sign_exact_claim_with_no_seed(self):
