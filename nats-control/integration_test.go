@@ -134,7 +134,7 @@ func TestOperatorMode(t *testing.T) {
 		request := commsInviteRequest{
 			Action: "comms-invite", TokenSHA256: tokenHash,
 			commsInvitePlan: commsInvitePlan{ID: id, Machine: "fixture-new", Name: "invite-worker",
-				CLI: "codex", Channels: []string{"sender"}, Coordinator: "sender", ReleaseSHA256: strings.Repeat("a", 64)},
+				CLI: "codex", Channels: []string{"worker-b"}, Coordinator: "sender", ReleaseSHA256: strings.Repeat("a", 64)},
 		}
 		invite := fixtureRequest(t, ctx, owner, "csl.vi.ctl.admin.owner", request)
 		var initial commsInviteReply
@@ -202,6 +202,69 @@ func TestOperatorMode(t *testing.T) {
 			t.Fatalf("claim replay changed result: %s", replay)
 		}
 		assertResponseCode(t, fixtureRequest(t, ctx, relay, subject, claim(randomID())), "forbidden")
+		service.mu.Lock()
+		originalVerify := service.config.VerifyPairs
+		service.config.VerifyPairs = func(context.Context, []PairReadback) error { return nil }
+		service.config.EnableCommsEnrollment = true
+		service.mu.Unlock()
+		defer func() {
+			service.mu.Lock()
+			service.config.EnableCommsEnrollment = false
+			service.config.VerifyPairs = originalVerify
+			service.mu.Unlock()
+			for _, key := range []string{"agent." + request.Name, "pair.worker-b." + request.Name, "pair." + request.Name + ".worker-b"} {
+				if err := service.state.Delete(ctx, key); err != nil {
+					t.Error(err)
+				}
+			}
+		}()
+		read := func(expected string) commsEnrollmentResult {
+			t.Helper()
+			raw := fixtureRequest(t, ctx, relay, subject, first)
+			assertResponseCode(t, raw, "")
+			var result commsEnrollmentResult
+			if err := json.Unmarshal(raw, &result); err != nil || result.State != expected ||
+				result.commsJoinBinding != first.commsJoinBinding || result.TestID == "" {
+				t.Fatalf("invalid enrollment result state or binding, err=%v", err)
+			}
+			return result
+		}
+		issued := read("enrolling")
+		machine, err := jwt.DecodeUserClaims(issued.MachineJWT)
+		if err != nil || machine.Subject != first.MachineKey || len(machine.Pub.Allow) != 0 ||
+			!slices.Equal(machine.Sub.Allow, []string{"csl.vi.adapter.fixture-new.provision"}) ||
+			machine.Resp == nil || machine.Resp.MaxMsgs != 1 {
+			t.Fatal("machine JWT did not have exact responder scope")
+		}
+		if replay := read("enrolling"); replay.AgentJWT != issued.AgentJWT || replay.MachineJWT != issued.MachineJWT ||
+			replay.TestID != issued.TestID {
+			t.Fatal("exact enrollment retry changed the credentials or witness")
+		}
+		seed, err := agentKey.Seed()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer clear(seed)
+		joined := fixtureConnect(t, url, request.Name, credentials{JWT: issued.AgentJWT, Seed: string(seed)})
+		receiptSubject := "csl.vi.ctl.receipt." + request.Name
+		assertResponseCode(t, fixtureRequest(t, ctx, joined, receiptSubject,
+			map[string]string{"id": issued.TestID, "state": "delivered"}), "")
+		assertResponseCode(t, fixtureRequest(t, ctx, joined, receiptSubject,
+			map[string]string{"id": issued.TestID, "state": "acked"}), "forbidden")
+		signature, err := agentKey.Sign([]byte("csl-onboard:" + issued.TestID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertResponseCode(t, fixtureRequest(t, ctx, joined, receiptSubject,
+			map[string]string{"id": issued.TestID, "state": "acked", "proof": base64.StdEncoding.EncodeToString(signature)}), "")
+		read("connected")
+		read("connected")
+		for _, endpoints := range [][2]string{{request.Name, "worker-b"}, {"worker-b", request.Name}, {request.Name, "sender"}} {
+			allowed, _, _, err := service.pairAllowed(ctx, endpoints[0], endpoints[1])
+			if err != nil || allowed != (endpoints[1] != "sender") {
+				t.Fatalf("channel scope mismatch for %v: %t, %v", endpoints, allowed, err)
+			}
+		}
 		service.mu.Lock()
 		originalClock := service.clock
 		service.clock = func() time.Time { return initial.ExpiresAt }

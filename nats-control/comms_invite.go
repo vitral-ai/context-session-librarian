@@ -51,6 +51,7 @@ type commsInvite struct {
 	CreatedAt   time.Time        `json:"created_at"`
 	ExpiresAt   time.Time        `json:"expires_at"`
 	Binding     commsJoinBinding `json:"binding"`
+	ClaimedAt   time.Time        `json:"claimed_at,omitzero"`
 }
 
 type commsJoinRequest struct {
@@ -230,14 +231,21 @@ func (s *Service) claimCommsInvite(ctx context.Context, id string, body []byte) 
 		if invite.Binding != request.commsJoinBinding {
 			return nil, forbidden("invite already claimed")
 		}
+		if s.config.EnableCommsEnrollment {
+			return s.finishCommsJoin(ctx, invite)
+		}
 		return invite.reply(), nil
 	}
 	invite.Binding = request.commsJoinBinding
+	invite.ClaimedAt = now.Truncate(time.Second)
 	if _, err := s.writeExpiring(ctx, key, invite, revision, commsInviteRetention-now.Sub(invite.CreatedAt)); err != nil {
 		return nil, err
 	}
 	s.config.Logger.Info("comms invite claimed", "tenant", s.config.Tenant, "invite_id", id,
 		"agent", invite.Name, "machine", invite.Machine)
+	if s.config.EnableCommsEnrollment {
+		return s.finishCommsJoin(ctx, invite)
+	}
 	return invite.reply(), nil
 }
 
