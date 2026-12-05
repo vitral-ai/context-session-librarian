@@ -19,20 +19,21 @@ import (
 )
 
 type Config struct {
-	Tenant         string
-	Account        string
-	Signer         nkeys.KeyPair
-	Upgrade        string
-	Logger         *slog.Logger
-	Domains        []string
-	RevokeUsers    func(context.Context, []string, time.Time) error
-	CreateTenant   func(context.Context, TenantRequest) (TenantInfo, error)
-	EraseTenant    string
-	MirrorProbe    func(context.Context) (map[string]uint64, error)
-	VerifyPairs    func(context.Context, []PairReadback) error
-	ProvisionConn  *nats.Conn
-	CommsJoinConn  *nats.Conn
-	RebindMachines []string
+	Tenant                string
+	Account               string
+	Signer                nkeys.KeyPair
+	Upgrade               string
+	Logger                *slog.Logger
+	Domains               []string
+	RevokeUsers           func(context.Context, []string, time.Time) error
+	CreateTenant          func(context.Context, TenantRequest) (TenantInfo, error)
+	EraseTenant           string
+	MirrorProbe           func(context.Context) (map[string]uint64, error)
+	VerifyPairs           func(context.Context, []PairReadback) error
+	ProvisionConn         *nats.Conn
+	CommsJoinConn         *nats.Conn
+	EnableCommsEnrollment bool
+	RebindMachines        []string
 	// UnprovisionedMachines have no machine adapter (today: the laptop).
 	// Only for these may the owner delegate issue a credential directly.
 	UnprovisionedMachines []string
