@@ -3976,11 +3976,11 @@ func TestOperatorMode(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer agentKey.Wipe()
-		claim := func(session string) commsJoinRequest {
+		claim := func(inviteID, session string) commsJoinRequest {
 			t.Helper()
 			machine, _ := machineKey.PublicKey()
 			agent, _ := agentKey.PublicKey()
-			payload := []byte(strings.Join([]string{"csl-comms-join-v1", id, session, machine, agent}, "\n"))
+			payload := []byte(strings.Join([]string{"csl-comms-join-v1", inviteID, session, machine, agent}, "\n"))
 			ms, err := machineKey.Sign(payload)
 			if err != nil {
 				t.Fatal(err)
@@ -3993,7 +3993,7 @@ func TestOperatorMode(t *testing.T) {
 				commsJoinBinding: commsJoinBinding{session, machine, agent},
 				MachineProof:     base64.StdEncoding.EncodeToString(ms), AgentProof: base64.StdEncoding.EncodeToString(as)}
 		}
-		first := claim(randomID())
+		first := claim(id, randomID())
 		bad := first
 		bad.AgentProof = bad.MachineProof
 		assertResponseCode(t, fixtureRequest(t, ctx, relay, subject, bad), "forbidden")
@@ -4005,7 +4005,7 @@ func TestOperatorMode(t *testing.T) {
 		if replay := fixtureRequest(t, ctx, relay, subject, first); !bytes.Equal(claimed, replay) {
 			t.Fatalf("claim replay changed result: %s", replay)
 		}
-		assertResponseCode(t, fixtureRequest(t, ctx, relay, subject, claim(randomID())), "forbidden")
+		assertResponseCode(t, fixtureRequest(t, ctx, relay, subject, claim(id, randomID())), "forbidden")
 		service.mu.Lock()
 		originalVerify := service.config.VerifyPairs
 		service.config.VerifyPairs = func(context.Context, []PairReadback) error { return nil }
@@ -4069,9 +4069,39 @@ func TestOperatorMode(t *testing.T) {
 				t.Fatalf("channel scope mismatch for %v: %t, %v", endpoints, allowed, err)
 			}
 		}
+		create := func(inviteID, machine, name string) string {
+			t.Helper()
+			other := request
+			other.ID, other.Machine, other.Name = inviteID, machine, name
+			assertResponseCode(t, fixtureRequest(t, ctx, owner, "csl.vi.ctl.admin.owner", other), "")
+			return "csl.vi.comms.join." + inviteID
+		}
+		relayFor := func(inviteID, target string) *nats.Conn {
+			t.Helper()
+			name := "csl-control.comms.join." + inviteID
+			return fixtureConnect(t, url, name, fixtureCredentials(t, account, "fixture-retry-relay",
+				[]string{target}, []string{"_INBOX.csl.vi." + name + ".>"}))
+		}
+		const recoveryMachine = "fixture-join-recovery"
+		oldID := randomID()
+		oldSubject := create(oldID, recoveryMachine, "invite-recovery-old")
+		oldRelay := relayFor(oldID, oldSubject)
+		assertResponseCode(t, fixtureRequest(t, ctx, oldRelay, oldSubject, claim(oldID, first.Session)), "forbidden")
+		reservation, revision, err := readState[commsMachineReservation](ctx, service.state, "comms-machine."+recoveryMachine)
+		if err != nil || reservation.Committed || reservation.InviteID != oldID {
+			t.Fatalf("expected only an uncommitted reservation: %v", err)
+		}
+		if _, _, err := readState[Agent](ctx, service.state, "agent.invite-recovery-old"); !errors.Is(err, jetstream.ErrKeyNotFound) {
+			t.Fatalf("refused claim left an agent registration: %v", err)
+		}
+		newID := randomID()
+		newSubject := create(newID, recoveryMachine, "invite-recovery-new")
+		newRelay := relayFor(newID, newSubject)
+		newClaim := claim(newID, randomID())
+		assertResponseCode(t, fixtureRequest(t, ctx, newRelay, newSubject, newClaim), "forbidden")
 		service.mu.Lock()
 		originalClock := service.clock
-		service.clock = func() time.Time { return initial.ExpiresAt }
+		service.clock = func() time.Time { return reservation.ExpiresAt }
 		service.mu.Unlock()
 		defer func() {
 			service.mu.Lock()
@@ -4079,6 +4109,19 @@ func TestOperatorMode(t *testing.T) {
 			service.mu.Unlock()
 		}()
 		assertResponseCode(t, fixtureRequest(t, ctx, relay, subject, first), "forbidden")
+		assertResponseCode(t, fixtureRequest(t, ctx, oldRelay, oldSubject, claim(oldID, first.Session)), "forbidden")
+		freshID := randomID()
+		freshSubject := create(freshID, recoveryMachine, "invite-recovery-fresh")
+		freshRelay := relayFor(freshID, freshSubject)
+		assertResponseCode(t, fixtureRequest(t, ctx, freshRelay, freshSubject, claim(freshID, randomID())), "")
+		recovered, currentRevision, err := readState[commsMachineReservation](ctx, service.state, "comms-machine."+recoveryMachine)
+		if err != nil || !recovered.Committed || recovered.InviteID != freshID || currentRevision <= revision {
+			t.Fatalf("fresh invite did not commit the exact replacement: %v", err)
+		}
+		conflictID := randomID()
+		conflictSubject := create(conflictID, request.Machine, "invite-existing-machine")
+		conflictRelay := relayFor(conflictID, conflictSubject)
+		assertResponseCode(t, fixtureRequest(t, ctx, conflictRelay, conflictSubject, claim(conflictID, randomID())), "forbidden")
 	})
 }
 

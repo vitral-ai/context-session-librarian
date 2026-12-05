@@ -19,6 +19,13 @@ type commsEnrollmentResult struct {
 	TestID     string `json:"test_id"`
 }
 
+type commsMachineReservation struct {
+	InviteID  string    `json:"invite_id"`
+	PublicKey string    `json:"public_key"`
+	ExpiresAt time.Time `json:"expires_at"`
+	Committed bool      `json:"committed,omitempty"`
+}
+
 type commsSignedCredentials struct {
 	MachineJWT     string    `json:"machine_jwt"`
 	AgentJWT       string    `json:"agent_jwt"`
@@ -99,6 +106,9 @@ func (s *Service) finishCommsJoin(ctx context.Context, invite commsInvite) (comm
 	if session != invite.Name {
 		return result, forbidden("invite session ownership changed")
 	}
+	if err := s.commitCommsMachine(ctx, invite); err != nil {
+		return result, err
+	}
 	if err := s.ensureConsumer(ctx, invite.Name); err != nil {
 		return result, err
 	}
@@ -152,21 +162,21 @@ func (s *Service) ensureCommsEnrollmentTest(ctx context.Context, id string, invi
 
 func (s *Service) reserveCommsMachine(ctx context.Context, invite commsInvite) error {
 	key := "comms-machine." + invite.Machine
-	type reservation struct {
-		InviteID  string `json:"invite_id"`
-		PublicKey string `json:"public_key"`
-	}
-	want := reservation{invite.ID, invite.Binding.MachineKey}
-	current, _, err := readState[reservation](ctx, s.state, key)
-	if err == nil && current == want {
-		return nil
-	}
-	if err == nil {
-		return forbidden("machine already has a join reservation")
-	}
-	if !errors.Is(err, jetstream.ErrKeyNotFound) {
+	want := commsMachineReservation{InviteID: invite.ID, PublicKey: invite.Binding.MachineKey, ExpiresAt: invite.ExpiresAt}
+	current, revision, err := readState[commsMachineReservation](ctx, s.state, key)
+	switch {
+	case err == nil:
+		if current.InviteID == want.InviteID && current.PublicKey == want.PublicKey {
+			return nil
+		}
+		if current.Committed || current.ExpiresAt.IsZero() || s.clock().Before(current.ExpiresAt) {
+			return forbidden("machine already has a join reservation")
+		}
+	case !errors.Is(err, jetstream.ErrKeyNotFound):
 		return err
 	}
+	// An expired pending reservation can be replaced only if registration
+	// never completed. Recheck the registry before changing the exact revision.
 	if err := s.visitSnapshot(ctx, "agent.*", func(entry jetstream.KeyValueEntry) error {
 		var agent Agent
 		if err := json.Unmarshal(entry.Value(), &agent); err != nil {
@@ -179,7 +189,24 @@ func (s *Service) reserveCommsMachine(ctx context.Context, invite commsInvite) e
 	}); err != nil {
 		return err
 	}
-	return writeState(ctx, s.state, key, want, 0)
+	return writeState(ctx, s.state, key, want, revision)
+}
+
+func (s *Service) commitCommsMachine(ctx context.Context, invite commsInvite) error {
+	key := "comms-machine." + invite.Machine
+	current, revision, err := readState[commsMachineReservation](ctx, s.state, key)
+	if err != nil {
+		return err
+	}
+	if current.InviteID != invite.ID || current.PublicKey != invite.Binding.MachineKey {
+		return forbidden("invite machine reservation changed")
+	}
+	if current.Committed {
+		return nil
+	}
+	// Make the binding permanent before the first machine JWT can be issued.
+	current.Committed = true
+	return writeState(ctx, s.state, key, current, revision)
 }
 
 func (s *Service) commsJoinCredentials(ctx context.Context, invite commsInvite, agent Agent) (commsSignedCredentials, error) {
