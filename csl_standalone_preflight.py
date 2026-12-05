@@ -83,7 +83,6 @@ def flat(q, identity):
 
 def eligibility(state, registry, q):
     from csl_sync_providers import _resolve, provider_home, ProviderError
-    from csl_sync_writer import check_fence
     from csl_standalone_return import inspect_retirement
     from csl_resume import safe_destination
     try:
@@ -92,12 +91,9 @@ def eligibility(state, registry, q):
         if error.code == 'session_not_found':
             # Enumeration alone cannot prove absence when the provider tree is
             # unavailable. Do not turn permissions/identity uncertainty into yes.
-            root = provider_home(q['provider'])
-            if not root.is_dir(): raise SyncError('observation_unverified', retryable=True)
-            fence = check_fence(state, q['provider'], q['native_id'])
-            if fence or state.session(q['provider'], q['native_id']).get('writer'):
-                return 'local_conflict', None
-            return 'eligible_fresh', None
+            if fresh_without_lock(state, q):
+                return 'eligible_fresh', None
+            return 'local_conflict', None
         if error.code in ('ambiguous_native_id', 'symlink_source', 'unsafe_source'):
             return 'local_conflict', None
         raise SyncError('observation_unverified', retryable=True) from None
@@ -115,7 +111,8 @@ def missing_lock(root, lock):
         except FileNotFoundError:
             if path == root: raise
             return True
-        if reparse(path) or (path != lock and not stat.S_ISDIR(info.st_mode)):
+        if (reparse(path) or (path != lock and not stat.S_ISDIR(info.st_mode)) or
+                (path == lock and not stat.S_ISREG(info.st_mode))):
             raise SyncError('observation_unverified', retryable=True)
     return False
 

@@ -158,13 +158,17 @@ def existing_lock(path):
     def locked():
         fd = None
         try:
+            before = path.lstat()
+            if not stat.S_ISREG(before.st_mode) or reparse(path):
+                raise OSError()
             if WINDOWS:
                 from csl_sync_windows import open_lock
                 fd = open_lock(path, create=False)
             else:
-                fd = open_read(path)
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
             info = os.fstat(fd)
-            if not private_file(path, info):
+            if (not private_file(path, info) or
+                    (before.st_dev, before.st_ino) != (info.st_dev, info.st_ino)):
                 raise OSError()
             try_lock(fd)
             yield

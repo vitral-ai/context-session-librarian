@@ -45,6 +45,16 @@ class PreflightTests(unittest.TestCase):
                 with patch('csl_sync_providers.provider_home', return_value=root), \
                         self.assertRaises(PermissionError):
                     preflight.fresh_without_lock(Mock(), q)
+                from csl_sync_observe import existing_lock
+                locks = root/'.csl-writers'
+                locks.mkdir(mode=0o700)
+                lock = locks/'native.lock'
+                lock.touch(mode=0o600)
+                with existing_lock(lock), patch('csl_sync_providers.provider_home', return_value=root), \
+                        self.assertRaises(PermissionError):
+                    preflight.eligibility(Mock(), Mock(), q)
+                lock.unlink()
+                locks.rmdir()
             finally:
                 project.chmod(0o700)
             (root/'.csl-writers').symlink_to(root/'missing', target_is_directory=True)
@@ -53,6 +63,30 @@ class PreflightTests(unittest.TestCase):
             with patch('csl_sync_providers.provider_home', return_value=root), \
                     patch('csl_standalone_return.inspect_retirement', side_effect=AssertionError('unlocked return inspection')):
                 self.assertFalse(preflight.fresh_without_lock(Mock(), q))
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX FIFO and nonblocking open')
+    def test_observational_lock_rejects_fifo_and_fifo_replacement_without_blocking(self):
+        from csl_sync_observe import existing_lock
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            locks = root/'.csl-writers'
+            locks.mkdir(mode=0o700)
+            lock = locks/'native.lock'
+            os.mkfifo(lock, 0o600)
+            with self.assertRaises(SyncError): preflight.missing_lock(root, lock)
+            with patch('csl_sync_observe.os.open', side_effect=AssertionError('must reject before open')):
+                with self.assertRaises(OSError), existing_lock(lock): pass
+            lock.unlink()
+            lock.touch(mode=0o600)
+            real_open = os.open
+            def replace_before_open(path, flags):
+                self.assertTrue(flags & os.O_NONBLOCK)
+                self.assertTrue(flags & os.O_NOFOLLOW)
+                lock.unlink()
+                os.mkfifo(lock, 0o600)
+                return real_open(path, flags)
+            with patch('csl_sync_observe.os.open', side_effect=replace_before_open):
+                with self.assertRaises(OSError), existing_lock(lock): pass
 
     @unittest.skipIf(os.name == 'nt', 'POSIX executable fixture; Windows uses installed Host')
     def test_observational_stopped_proof_uses_bounded_memory_capture(self):
