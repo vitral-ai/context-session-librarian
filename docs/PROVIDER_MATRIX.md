@@ -79,6 +79,7 @@ registry. Update implementation, tests and this document in the same change.
 | `bridge` | experimental | experimental | not-integrated |
 | `capabilities` | supported | supported | not-integrated |
 | `cockpit` | supported | not-integrated | not-integrated |
+| `comms` | experimental | experimental | not-integrated |
 | `convert` | experimental | experimental | not-integrated |
 | `cut` | supported | not-integrated | not-integrated |
 | `doctor` | supported | supported | not-integrated |
