@@ -113,6 +113,18 @@ def response(q):
 
 
 def validate_response(q, value):
+    if isinstance(value, dict) and value.get('error') == 'native_return_conflict':
+        expected = dict(schema_version=1, action='stage', request_id=q['request_id'],
+                        request_sha256=q['request_sha256'], error='native_return_conflict', retryable=False)
+        if (operation(q) != 'stage' or set(value) != set(expected) | {'acquired_receipt'} or
+                any(type(value[k]) is not type(v) or value[k] != v for k, v in expected.items())):
+            raise SyncError('writer_outcome_unknown', retryable=True)
+        try:
+            receipt = validate_handoff(q, value['acquired_receipt'])
+            if receipt['state'] != 'acquired': raise SyncError('invalid_writer_response')
+        except SyncError:
+            raise SyncError('writer_outcome_unknown', retryable=True) from None
+        return value
     if not isinstance(value, dict) or set(value) != RESPONSE or any(value[k] != v or type(value[k]) is not type(v) for k, v in response(q).items()):
         raise SyncError('writer_outcome_unknown', retryable=True)
     return value
@@ -247,11 +259,15 @@ def handoff(registry, q, verb=None):
         value = registry.call('POST', path + verb, body=handoff_body(q), key=q['request_id'], **options)
     else:
         value = registry.call('GET', path + q['request_id'] + '?request_sha256=' + q['request_sha256'])
+    return validate_handoff(q, value)
+
+
+def validate_handoff(q, value):
     expected = {k: q[k] for k in ('request_id', 'request_sha256', 'source_device_id', 'target_device_id', 'source_generation')}
     expected.update(recording_id=q['registry_session_id'], snapshot_id=q['snapshot_id'], target_generation=q['source_generation'] + 1)
     if (not isinstance(value, dict) or set(value) != set(expected) | {'state'} or
             any(value[k] != v or type(value[k]) is not type(v) for k, v in expected.items()) or
-            value['state'] not in ('released', 'acquired')):
+            not isinstance(value['state'], str) or value['state'] not in ('released', 'acquired')):
         raise SyncError('invalid_writer_response')
     return value
 
@@ -280,6 +296,31 @@ def verify_local_owner(state, q, *, completed=False):
             raise SyncError('writer_fenced')
         if phase == 'active' and fence.get('writer') != writer_incarnation(record): raise SyncError('writer_fenced')
     return record
+
+
+def return_failure(state, q):
+    """Expose held authority only after exact durable conflict/fence validation."""
+    from csl_standalone_return import load
+    from csl_sync_writer import check_fence
+    try:
+        if operation(q) != 'stage': raise ValueError()
+        value = load(state, q)
+        if value is None or value['conflict'] is not True: raise ValueError()
+        receipt = validate_handoff(q, value['acquired'])
+        if receipt['state'] != 'acquired': raise ValueError()
+        local = verify_local_owner(state, q)
+        journal = read_private_json(state.root / 'standalone-writer' / (q['request_id'] + '-stage.json'))
+        if journal != {'binding': binding(q), 'state': 'pending'}: raise ValueError()
+        fence = check_fence(state, q['provider'], q['native_id'])
+        if (fence['state'] != 'pending' or local.get('state') != 'pending' or
+                type(local.get('generation')) is not int or local['generation'] != q['source_generation'] + 1 or
+                local.get('return_conflict') is not True or local.get('registry_acquired') != receipt):
+            raise ValueError()
+        return validate_response(q, dict(schema_version=1, action='stage', request_id=q['request_id'],
+            request_sha256=q['request_sha256'], error='native_return_conflict', retryable=False,
+            acquired_receipt=receipt))
+    except (SyncError, ValueError, KeyError, TypeError):
+        raise SyncError('writer_outcome_unknown', retryable=True) from None
 
 
 def verify_completed(state, registry, q):
@@ -336,7 +377,16 @@ def execute(state, q):
         if previous and (set(previous) != {'binding', 'state'} or previous['binding'] != intent or previous['state'] not in ('pending', 'complete')):
             raise SyncError('writer_request_conflict')
         if previous and previous['state'] == 'complete': return verify_completed(state, registry, q)
-        if q['action'] == 'readback': raise SyncError('writer_outcome_unknown', retryable=True)
+        if q['action'] == 'readback':
+            if operation(q) == 'stage' and previous:
+                from csl_standalone_return import load
+                returning = load(state, q)
+                if returning and returning['conflict']:
+                    # Observational readback never repairs SQLite or the fence.
+                    # Only an explicit stage retry may complete a partial closure.
+                    return_failure(state, q)
+                    raise SyncError('native_return_conflict', retryable=False)
+            raise SyncError('writer_outcome_unknown', retryable=True)
         fence = check_fence(state, q['provider'], q['native_id'])
         local = state.session(q['provider'], q['native_id']).get('writer', {})
         admitted = previous and local.get('request_id') == q['request_id'] and local.get('standalone_request') == q['request_sha256']
@@ -363,7 +413,10 @@ def execute(state, q):
                 if not active_owner(row, q['source_device_id'], q['source_generation'], legacy=operation(q) == 'adopt_legacy'):
                     raise SyncError('writer_fenced')
                 if row.get('sync', {}).get('complete') is not True: raise SyncError('source_incomplete')
-                source_manifest(state, registry, q)
+                manifest = source_manifest(state, registry, q)
+                if operation(q) == 'release':
+                    from csl_standalone_return import capture
+                    capture(state, q, manifest)
                 # Intent precedes local fence, which precedes every remote effect.
                 private_json(path, {'binding': intent, 'state': 'pending'}, durable=True)
             if operation(q) == 'adopt_legacy':
@@ -394,28 +447,44 @@ def stage(state, registry, q, journal, intent, previous):
     from csl_sync_writer import Writer
     from csl_transfer import publish_session_file
     from csl_sync_fs import flush_directory
+    import csl_standalone_return as returns
     cwd = Path(q['cwd'])
     if not cwd.is_dir(): raise SyncError('native_cwd_missing')
+    returning = returns.load(state, q)
+    if returning and returning['conflict']:
+        returns.held(state, q, returning)
     receipt = handoff(registry, q)
     if not previous and receipt['state'] != 'released': raise SyncError('writer_fenced')
+    if returning and receipt['state'] == 'acquired':
+        # A lost acquire ACK is an effect, even before the first package read.
+        returns.acquired(state, q, returning, receipt)
     row = remote_row(registry, q)
     if receipt['state'] == 'acquired' and not active_owner(row, q['target_device_id'], q['source_generation'] + 1):
         raise SyncError('writer_fenced')
-    # Refuse a pre-existing native target before reserving this new operation.
-    # A retry may reuse only files belonging to its already durable intent.
+    # Only a completed local release with a frozen unchanged checkpoint can
+    # admit an existing target. Acquisition alone never proves ancestry.
     if not previous:
         try:
             _, existing = _resolve(q['provider'], q['native_id'], None)
         except ProviderError as error:
             if error.code != 'session_not_found': raise
         else:
-            if existing.exists(): raise SyncError('native_destination_conflict')
+            if existing.exists(): returning = returns.prepare(state, registry, q, existing)
         private_json(journal, {'binding': intent, 'state': 'pending'}, durable=True)
+    if returning:
+        prior = returning['retired']['binding']
+        probe(state, prior)
+        if returning['plan'] is None and returns.current_inventory(state, q, returning) != returning['retired']['files']:
+            if returning['acquired'] is not None: returns.conflict(state, q, returning)
+            raise SyncError('native_destination_conflict')
     record_writer(state, q, 'pending', q['source_generation'] + 1)
     # Acquisition precedes scoped package access. Lost ACK recovery reads the
     # same sealed request; no package or native file is admitted on uncertainty.
     if receipt['state'] != 'acquired': receipt = handoff(registry, q, 'acquire')
     if receipt['state'] != 'acquired': raise SyncError('invalid_writer_response')
+    if returning:
+        returns.acquired(state, q, returning, receipt)
+        record_writer(state, q, 'pending', q['source_generation'] + 1, registry_acquired=receipt)
     if not active_owner(remote_row(registry, q), q['target_device_id'], q['source_generation'] + 1):
         raise SyncError('writer_fenced')
     with tempfile.TemporaryDirectory(prefix='standalone-', dir=state.root) as directory:
@@ -441,7 +510,9 @@ def stage(state, registry, q, journal, intent, previous):
                         target = provider_home('codex') / 'sessions' / stamp[:4] / stamp[5:7] / stamp[8:10] / ('rollout-' + stamp + '-' + q['native_id'] + '.jsonl')
                 # A target already present before this operation could be live;
                 # no overwrite/adoption without its own durable staged intent.
-                if target.exists() and not previous: raise SyncError('native_destination_conflict')
+                if returning:
+                    target = Path(returning['target'])
+                if target.exists() and not previous and not returning: raise SyncError('native_destination_conflict')
                 companion = target.with_suffix('') if q['provider'] == 'claude' else target.parent / q['native_id']
                 plans = []
                 for i, item in enumerate(entry['files']):
@@ -453,14 +524,31 @@ def stage(state, registry, q, journal, intent, previous):
                         os.chmod(local, 0o600)
                         while chunk := source.read(1024**2): output.write(chunk)
                     if primary: verify_native_content(local, q['provider'], q['native_id'])
-                    if destination.exists() and not same_bytes(destination, item['sha256']): raise SyncError('native_destination_conflict')
+                    if not returning and destination.exists() and not same_bytes(destination, item['sha256']): raise SyncError('native_destination_conflict')
                     plans.append((primary, local, destination, item['sha256']))
-        except (ValueError, zipfile.BadZipFile, KeyError): raise SyncError('writer_package_mismatch') from None
+                if returning: returns.validate_plan(state, q, returning, entry, plans)
+        except (ValueError, zipfile.BadZipFile, KeyError):
+            if returning: returns.conflict(state, q, returning)
+            raise SyncError('writer_package_mismatch') from None
+        except SyncError as error:
+            if returning and error.code in ('writer_package_mismatch', 'invalid_native_primary_content', 'native_destination_conflict'):
+                returns.conflict(state, q, returning)
+            raise
+        if returning and not active_owner(remote_row(registry, q), q['target_device_id'], q['source_generation'] + 1):
+            raise SyncError('writer_fenced')
         record_writer(state, q, 'publishing', q['source_generation'] + 1)
-        for _, local, destination, digest in sorted(plans):
-            safe_destination(destination, provider_home(q['provider']))
-            if not destination.exists(): publish_session_file(local, destination)
-            if not same_bytes(destination, digest): raise SyncError('native_destination_conflict')
-            flush_directory(destination.parent)
+        if returning:
+            try:
+                returns.publish(state, q, returning, plans)
+            except SyncError as error:
+                if error.code == 'native_destination_conflict':
+                    returns.conflict(state, q, returning)
+                raise
+        else:
+            for _, local, destination, digest in sorted(plans):
+                safe_destination(destination, provider_home(q['provider']))
+                if not destination.exists(): publish_session_file(local, destination)
+                if not same_bytes(destination, digest): raise SyncError('native_destination_conflict')
+                flush_directory(destination.parent)
         Writer(state, registry).published(q['provider'], q['native_id'])
         state.select(q['provider'], q['native_id'], True)

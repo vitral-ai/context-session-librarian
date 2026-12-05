@@ -228,6 +228,12 @@ def worker(root):
         if request is not None and workspace_request(request):
             from csl_workspace_response import failure
             answer = failure(request, error)
+        elif request is not None and error.code == 'native_return_conflict':
+            from csl_standalone_writer import return_failure
+            try:
+                answer = return_failure(state, request)
+            except SyncError as refusal:
+                answer = {'error': refusal.code, 'retryable': refusal.retryable}
         else:
             answer = {'error': error.code, 'retryable': error.retryable}
         print(json.dumps(answer), flush=True)
