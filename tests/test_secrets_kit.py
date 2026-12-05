@@ -649,7 +649,8 @@ class LoginCodexTests(unittest.TestCase):
         out = io.StringIO()
         command = self.script(child_body)
         with mock.patch.object(kit, 'CODE_WAIT', 5), mock.patch.object(kit, 'FINISH_WAIT', 5), \
-                mock.patch.object(kit, 'PERSON_GRACE', 4), mock.patch.object(sys, 'stdout', out):
+                mock.patch.object(kit, 'PERSON_GRACE', 4), mock.patch.object(kit, 'HANDOFF_WAIT', 6), \
+                mock.patch.object(sys, 'stdout', out):
             status, err = run(parse('login', 'codex', *extra, '--', *command), session)
         return status, err, out.getvalue(), session.sent
 
@@ -678,6 +679,28 @@ class LoginCodexTests(unittest.TestCase):
                                                         'message': 'a person took over in a plain browser'})
         self.assertEqual(status, 0, err)
         self.assertIn('a person approved the code; codex signed in', err)
+
+    def test_hand_off_keeps_codex_waiting_past_the_grace(self):
+        late = ("import sys, time\nprint('code AB12-CD345', flush=True)\ntime.sleep(5); sys.exit(0)\n")
+        status, err, _, _ = self.run_codex(late, {'v': 1, 'request_id': 'r', 'state': 'person_needed',
+                                                  'message': 'a person took over in a plain browser (captcha)'})
+        self.assertEqual(status, 0, err)
+        self.assertIn('codex keeps waiting', err)
+        self.assertIn('codex signed in', err)
+
+    def test_hand_off_window_ends_without_sign_in(self):
+        status, err, _, _ = self.run_codex("import time\nprint('code AB12-CD345', flush=True)\ntime.sleep(60)\n",
+                                          {'v': 1, 'request_id': 'r', 'state': 'person_needed',
+                                           'message': 'a person took over in a plain browser (captcha)'})
+        self.assertEqual(status, 3)
+        self.assertIn('Person hand-off: codex was not signed in (timed out)', err)
+
+    def test_other_person_needed_keeps_the_short_grace(self):
+        late = ("import sys, time\nprint('code AB12-CD345', flush=True)\ntime.sleep(5); sys.exit(0)\n")
+        status, err, _, _ = self.run_codex(late, {'v': 1, 'request_id': 'r', 'state': 'person_needed',
+                                                  'message': 'phone check'})
+        self.assertEqual(status, 3)
+        self.assertIn('person channel: phone check', err)
 
     def test_failed_and_refusal(self):
         status, err, _, _ = self.run_codex(self.WAITS, {'v': 1, 'request_id': 'r', 'state': 'failed', 'message': 'timeout'})
