@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.5.25
+
+- Support personal collector sign-in with `--device-code`: display the verification
+  URL and user code, honor polling interval and slow_down, and refuse denied,
+  expired or late approvals before saving credentials. Validate the signed owner
+  and original installation ID before storing a device-flow token.
+- Offer device approval on headless Linux; preserve PKCE if the initial device
+  request definitively rejects that client. Explicit device mode remains strict.
+- Allow `--reuse-existing` to validate the exact enabled profile and live collector
+  identity without repeating consent, registration or checkpoint initialization.
+  `--expected-account-id` refuses a different owner. Default GUI PKCE is unchanged.
+- Include the Linux new-machine installation kit and owner runbook: checksummed
+  source archives, locally generated machine keys and user-service setup for
+  approved agent/coordinator pairs. Live issuance still requires owner approval.
+
 ## 0.5.24
 
 - Normalize computed Claude destinations to the Windows extended-path namespace
