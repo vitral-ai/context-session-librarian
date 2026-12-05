@@ -12,9 +12,10 @@ import (
 )
 
 type checkRequest struct {
-	ID      string `json:"id,omitempty"`
-	To      string `json:"to,omitempty"`
-	Machine string `json:"machine,omitempty"`
+	ID           string `json:"id,omitempty"`
+	To           string `json:"to,omitempty"`
+	Machine      string `json:"machine,omitempty"`
+	pairRevision uint64
 }
 
 type checkReceipt struct {
@@ -79,7 +80,8 @@ func (s *Service) performCheck(ctx context.Context, caller string, agent Agent, 
 	record, revision, err := readState[messageRecord](ctx, s.state, key)
 	switch {
 	case err == nil:
-		if record.CheckCaller != caller || (req.To != "" && req.To != record.Envelope.To) {
+		if record.CheckCaller != caller || record.CheckPairRevision != req.pairRevision ||
+			(req.To != "" && req.To != record.Envelope.To) {
 			return nil, missing("check unavailable")
 		}
 	case !errors.Is(err, jetstream.ErrKeyNotFound):
@@ -97,7 +99,12 @@ func (s *Service) performCheck(ctx context.Context, caller string, agent Agent, 
 		if err := s.activeAgent(ctx, req.To); err != nil {
 			return nil, err
 		}
-		allowed, err := s.checkScope(ctx, caller, agent, req.To, target)
+		scopeCaller := caller
+		if req.pairRevision != 0 {
+			// The owner path already validated the exact directional grant.
+			scopeCaller = "owner"
+		}
+		allowed, err := s.checkScope(ctx, scopeCaller, agent, req.To, target)
 		if err != nil {
 			return nil, err
 		}
@@ -112,13 +119,28 @@ func (s *Service) performCheck(ctx context.Context, caller string, agent Agent, 
 			return nil, err
 		}
 		env := serviceEnvelope(req.ID, req.To, "check", "CSL delivery check.", now)
-		record = messageRecord{Envelope: env, AcceptedAt: now, ReadyAt: now, CheckCaller: caller}
+		record = messageRecord{Envelope: env, AcceptedAt: now, ReadyAt: now,
+			CheckCaller: caller, CheckPairRevision: req.pairRevision}
+		if req.pairRevision != 0 {
+			// Older writers skip future-ready records. Only a writer that
+			// understands the exact pair fence may recover this publication.
+			record.ReadyAt = time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC)
+		}
 		revision, err = s.writeExpiring(ctx, key, record, 0, messageAge)
 		if err != nil {
 			return nil, err
 		}
 	}
 	if record.Sequence == 0 {
+		if req.pairRevision != 0 {
+			state, _, err := readState[messageState](ctx, s.state, "msg."+req.ID)
+			if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+				return nil, err
+			}
+			if state.State == "dropped" || state.State == "refused" {
+				return s.readCheckReceipt(ctx, record)
+			}
+		}
 		if err := s.activeAgent(ctx, record.Envelope.To); err != nil {
 			return nil, err
 		}
@@ -136,6 +158,41 @@ func (s *Service) performCheck(ctx context.Context, caller string, agent Agent, 
 		}
 	}
 	return s.readCheckReceipt(ctx, record)
+}
+
+const channelCheckPrefix = "comms-channel:"
+
+// commsChannelCheck runs under the owner control mutex and uses the normal
+// directional pair record before sending a model-free check to the recipient.
+func (s *Service) commsChannelCheck(ctx context.Context, from, to, id string) (any, error) {
+	if !isRegisteredName(from) || !isRegisteredName(to) || from == to {
+		return nil, invalid("channel check requires distinct agents")
+	}
+	for _, name := range []string{from, to} {
+		agent, _, err := s.controlAgent(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+		if !agent.conversational() {
+			return nil, forbidden("channel endpoint is not a conversational agent")
+		}
+	}
+	allowed, revision, pending, err := s.pairAllowed(ctx, from, to)
+	if err != nil {
+		return nil, err
+	}
+	if id == "" {
+		return struct {
+			From    string `json:"from"`
+			To      string `json:"to"`
+			Allowed bool   `json:"allowed"`
+			Pending bool   `json:"pending"`
+		}{from, to, allowed, pending}, nil
+	}
+	if !allowed || pending || revision == 0 {
+		return nil, forbidden("channel direction is not allowed")
+	}
+	return s.performCheck(ctx, channelCheckPrefix+from, Agent{}, checkRequest{ID: id, To: to, pairRevision: revision})
 }
 
 func (s *Service) readCheckReceipt(ctx context.Context, record messageRecord) (checkReceipt, error) {
