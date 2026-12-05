@@ -31,6 +31,26 @@ checks, and credential reissue for existing registrations. Local credential
 expiry is reported separately from fleet delivery; join and inspection replies
 remain bound to their exact registered identity and persisted credential.
 
+Inherited comms PRs merged into the protected parent:
+
+- #349: owner-operated channel allow/deny and bidirectional confirmation.
+- #351: scoped, expiring invitations and exact local-key claim binding.
+- #352: invite-pinned private bootstrap and resumable local join installer.
+- #353: directional owner channel checks and grant-bound delivery receipts.
+- #354: owner-bound expired-credential reissue without changing registration/pairs.
+- #355: read-only broker inventory for owner/delegated comms status.
+- #356: explicit status/fix commands and local credential recovery.
+- #357: scoped join issuance, signed delivery acknowledgement and invited channels.
+- #358: exact installed-credential expiry diagnostics, separate from fleet delivery.
+
+Installing CSL does not enroll agents, start the machine kit, or create channels.
+Channel changes require an explicit authorized owner operation or an explicitly
+redeemed invitation and its signed delivery acknowledgement. The private join
+responder stays disabled without its separate configured credential. Existing
+non-comms users gain CLI commands but no automatic enrollment or channel changes.
+Existing opted-in NATS clients gain the #358 local expiry diagnostic before dial;
+status/fix/reissue remain explicit operations.
+
 Upgrade a retained install from its exact archive and check the full commit
 version plus binding/workspace/Resume help. Host integration and product witness
 remain separate from CSL artifact validation. v0.5.21 remains DO NOT USE.

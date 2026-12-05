@@ -11,7 +11,7 @@
   receipt; ambiguous I/O stays unresolved. Missing historical proof and changed
   retired checkpoints refuse before acquisition. Older releases without saved
   proof cannot authorize replacement; forward moves remain supported.
-- Include the inherited comms invitation and resumable join installer, pinned
+- Include inherited comms PRs #349 and #351–#358: invitation and resumable join installer, pinned
   private bootstrap, owner inventory/channel checks and credential reissue.
   Report exact local credential expiry separately from fleet delivery, and fence
   delegated inspection and directional receipts against identity changes.
