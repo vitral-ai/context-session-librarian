@@ -4472,7 +4472,7 @@ func TestOperatorMode(t *testing.T) {
 			id := stableID("native-window." + record.Episode + "." + coordinator)
 			row, _, err := readState[messageRecord](ctx, service.state, "message."+id)
 			if err != nil || row.Sequence == 0 || row.Envelope.To != coordinator || row.Envelope.Urgency != "urgent" ||
-				!strings.Contains(row.Envelope.Body, message) {
+				(!strings.Contains(row.Envelope.Body, message) || strings.Contains(row.Envelope.Body, "PID ")) {
 				t.Fatalf("native window notice unavailable: %v", err)
 			}
 			return row.Sequence
@@ -4485,11 +4485,14 @@ func TestOperatorMode(t *testing.T) {
 		if !slices.Equal(duplicate.Notified, []string{coordinator}) {
 			t.Fatalf("unexpected recipients: %v", duplicate.Notified)
 		}
-		sequence := notice(duplicate, "Close the extra window PID 200 (tmux:keeper)")
-		report.Windows[0].TTY = "tmux:other"
-		request(worker, name, report, "")
+		sequence := notice(duplicate, "Check current CSL comms status")
+		report.Windows[0] = nativeWindowLocator{PID: 201, TTY: "tmux:other"}
+		report.ClosePID = 201
+		if updated := request(worker, name, report, ""); updated.ClosePID != 201 {
+			t.Fatal("latest locator was not updated")
+		}
 		unchanged := readRecord(session)
-		if unchanged.Episode != duplicate.Episode || notice(unchanged, "tmux:keeper") != sequence {
+		if unchanged.Episode != duplicate.Episode || notice(unchanged, "Check current CSL comms status") != sequence {
 			t.Fatal("duplicate-state replay republished the notice")
 		}
 		request(worker, name, nativeWindowReport{Session: session, State: windowMissing}, "")
@@ -4546,6 +4549,22 @@ func TestOperatorMode(t *testing.T) {
 		fallback := readRecord(session)
 		if !slices.Equal(fallback.Notified, []string{service.config.OwnerDelegate}) {
 			t.Fatalf("uncoordinated receiver missed fallback: %v", fallback.Notified)
+		}
+		for range 4 {
+			another := randomID()
+			reported := request(worker, name, nativeWindowReport{Session: another, State: windowMissing}, "")
+			suppressed := readRecord("legacy")
+			if reported.Session != another || len(suppressed.Notified) != 0 {
+				t.Fatal("budget must suppress notices without preventing legacy evidence updates")
+			}
+			id := stableID("native-window." + suppressed.Episode + "." + service.config.OwnerDelegate)
+			if _, _, err := readState[messageRecord](ctx, service.state, "message."+id); !errors.Is(err, jetstream.ErrKeyNotFound) {
+				t.Fatal("budget allowed a new urgent publication")
+			}
+		}
+		budget, _, err := readState[[]nativeWindowNotice](ctx, service.state, "native-window-budget."+name)
+		if err != nil || len(budget) != windowNoticeLimit {
+			t.Fatalf("expected bounded budget across registered and legacy reports: %v", err)
 		}
 	})
 }

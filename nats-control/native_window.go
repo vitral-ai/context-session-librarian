@@ -7,16 +7,17 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
 )
 
 const (
-	windowReady     = "ready"
-	windowDuplicate = "duplicate_session"
-	windowMissing   = "no_live_window"
+	windowReady          = "ready"
+	windowDuplicate      = "duplicate_session"
+	windowMissing        = "no_live_window"
+	windowNoticeLimit    = 4
+	windowNoticeInterval = 5 * time.Minute
 )
 
 var nativeWindowTTY = regexp.MustCompile(`^(?:(?:/dev/)?(?:pts/[0-9]{1,9}|tty[S]?[0-9]{1,9})|tmux:[A-Za-z0-9][A-Za-z0-9_.:-]{0,47})$`)
@@ -157,6 +158,31 @@ func (s *Service) nativeWindowRecipients(ctx context.Context, caller string, coo
 	return []string{s.config.OwnerDelegate}, nil
 }
 
+type nativeWindowNotice struct {
+	ID string    `json:"id"`
+	At time.Time `json:"at"`
+}
+
+func (s *Service) reserveNativeWindowNotice(ctx context.Context, agent, id string) (bool, error) {
+	key := "native-window-budget." + agent
+	budget, revision, err := readState[[]nativeWindowNotice](ctx, s.state, key)
+	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+		return false, err
+	}
+	now := s.clock().UTC()
+	threshold := now.Add(-windowNoticeInterval)
+	budget = slices.DeleteFunc(budget, func(item nativeWindowNotice) bool { return !item.At.After(threshold) })
+	if slices.ContainsFunc(budget, func(item nativeWindowNotice) bool { return item.ID == id }) {
+		return true, nil
+	}
+	if len(budget) >= windowNoticeLimit {
+		return false, nil
+	}
+	budget = append(budget, nativeWindowNotice{ID: id, At: now})
+	_, err = s.writeExpiring(ctx, key, budget, revision, messageAge)
+	return err == nil, err
+}
+
 func (s *Service) notifyNativeWindow(ctx context.Context, key string, record nativeWindowRecord, revision uint64, coordinators []string) error {
 	recipients, err := s.nativeWindowRecipients(ctx, record.Agent, coordinators)
 	if err != nil {
@@ -169,6 +195,13 @@ func (s *Service) notifyNativeWindow(ctx context.Context, key string, record nat
 			continue
 		}
 		id := stableID("native-window." + record.Episode + "." + name)
+		allowed, err := s.reserveNativeWindowNotice(ctx, record.Agent, id)
+		if err != nil {
+			failures = append(failures, err)
+		}
+		if !allowed {
+			continue
+		}
 		notice := serviceEnvelope(id, name, "system", record.notice(), record.ObservedAt)
 		notice.Urgency = "urgent"
 		if err := s.recordServiceMessage(ctx, notice); err != nil {
@@ -185,26 +218,10 @@ func (s *Service) notifyNativeWindow(ctx context.Context, key string, record nat
 }
 
 func (r nativeWindowRecord) notice() string {
+	state := "Duplicate session"
 	if r.State == windowMissing {
-		return fmt.Sprintf("No live window for %s on %s (session %s). Resume that session to receive queued messages.",
-			r.Agent, r.Machine, r.Session)
+		state = "No live window"
 	}
-	windows := make([]string, 0, len(r.Windows))
-	var closeWindow string
-	for _, window := range r.Windows {
-		label := fmt.Sprintf("PID %d", window.PID)
-		if window.TTY != "" {
-			label += " (" + window.TTY + ")"
-		}
-		windows = append(windows, label)
-		if r.ClosePID == window.PID {
-			closeWindow = label
-		}
-	}
-	instruction := "Keep one verified window open."
-	if closeWindow != "" {
-		instruction = "Close the extra window " + closeWindow + " and keep one verified window open."
-	}
-	return fmt.Sprintf("Duplicate session for %s on %s (session %s). Live windows: %s. %s",
-		r.Agent, r.Machine, r.Session, strings.Join(windows, ", "), instruction)
+	return fmt.Sprintf("%s reported for %s on %s (session %s). Check current CSL comms status for verified windows and recovery guidance.",
+		state, r.Agent, r.Machine, r.Session)
 }
