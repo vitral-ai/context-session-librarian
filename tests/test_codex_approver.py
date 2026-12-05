@@ -77,6 +77,9 @@ class FakePlain:
         self.stopped = True
         self.browser.log.append(('plain_stop',))
 
+    def failure(self):
+        return {'exit': 1, 'stderr_tail': ['No usable sandbox!']}
+
 
 class FakeBrowser:
     """pages: what the automated browser shows; closes_at: polls until the person closes the plain browser."""
@@ -387,7 +390,7 @@ class HandOffTests(unittest.TestCase):
     """Cloudflare checks go to a person in a plain browser; the approver never drives it or goes on after it."""
 
     def test_person_finishes_in_the_plain_browser(self):
-        result, log, notices, records = run_person([CF_WAIT] * 12, closes_at=3)
+        result, log, notices, records = run_person([CF_WAIT] * 12, closes_at=4)
         self.assertEqual(result['state'], 'person_needed')
         self.assertIn('a person took over in a plain browser (security_wait)', result['message'])
         self.assertEqual(notices, [{'request_id': 'r-1', 'attempt_id': ATTEMPT, 'page': 'security_wait',
@@ -404,6 +407,15 @@ class HandOffTests(unittest.TestCase):
         self.assertEqual(records[-1]['page'], 'security_wait_handed_off')
         self.assertNotIn(CODE, str(records) + str(notices) + str(result))
 
+    def test_browser_that_dies_at_once_is_a_failed_start_not_a_person(self):
+        result, log, notices, records = run_person([CHECKBOX], closes_at=1)
+        self.assertEqual(result['state'], 'failed')
+        self.assertIn("the person's browser did not start (captcha)", result['message'])
+        end = next(r for r in records if r['event'] == 'codex_handoff_end')
+        self.assertEqual((end['outcome'], end['exit'], end['stderr_tail']),
+                         ('browser_failed', 1, ['No usable sandbox!']))
+        self.assertEqual(log[-3:], [('plain_stop',), ('attach',), ('close',)])
+
     def test_unanswered_window_stops_the_plain_browser(self):
         result, log, notices, records = run_person([CF_WAIT] * 12, person_wait=60)
         self.assertIn('not completed in time (security_wait)', result['message'])
@@ -412,7 +424,7 @@ class HandOffTests(unittest.TestCase):
         self.assertEqual(records[-1]['page'], 'security_wait_unanswered')
 
     def test_captcha_page_is_handed_off_with_evidence(self):
-        result, log, notices, _ = run_person([CHECKBOX], closes_at=1)
+        result, log, notices, _ = run_person([CHECKBOX], closes_at=4)
         self.assertEqual(notices[0]['page'], 'captcha')
         self.assertIn(('screenshot', f'/ev/{ATTEMPT}-captcha.png'), log)
         self.assertIn('captcha', result['message'])
@@ -439,7 +451,7 @@ class HandOffTests(unittest.TestCase):
                     seen.append(flag.read_text())
                     return super().plain(url, code)
             clock = FakeClock()
-            browser = Browser([CHECKBOX], clock, closes_at=1)
+            browser = Browser([CHECKBOX], clock, closes_at=4)
             subject = approver.Approver(browser, FakeSecrets(), PROCEDURE, log=lambda r: None, clock=clock,
                                         person_wait=60, person_flag=flag, sleep=browser.sleep)
             self.assertEqual(asyncio.run(subject.handle(DEFAULT))['state'], 'person_needed')
@@ -470,7 +482,7 @@ class HandOffTests(unittest.TestCase):
 
         def refused(notice):
             raise Refused()
-        browser = FakeBrowser([CHECKBOX], clock, closes_at=2)
+        browser = FakeBrowser([CHECKBOX], clock, closes_at=4)
         subject = approver.Approver(browser, FakeSecrets(), PROCEDURE, log=records.append, clock=clock,
                                     person_wait=600, notify=refused, sleep=browser.sleep)
         self.assertIn('took over', asyncio.run(subject.handle(DEFAULT))['message'])
@@ -512,6 +524,24 @@ class PlainBrowserTests(unittest.TestCase):
             self.assertEqual((page.stat().st_mode & 0o777, page.parent.stat().st_mode & 0o777), (0o600, 0o700))
             self.assertIn(CODE, page.read_text())
             self.assertNotIn(CODE, page.read_text().split('</title>')[0])  # not in the window title or history
+            import subprocess
+            self.assertEqual(popen.call_args.kwargs['stdout'], subprocess.DEVNULL)
+            self.assertNotEqual(popen.call_args.kwargs['stderr'], subprocess.PIPE)  # a file, never a pipe
+            plain.stop()
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_failure_reports_exit_and_stderr_tail(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory, unittest.mock.patch('subprocess.Popen') as popen:
+            popen.return_value.poll.return_value = 1
+            plain = approver.PlainChromium('/chromium', directory, 'https://auth.openai.com/', CODE)
+            self.assertEqual(plain.errors.stat().st_mode & 0o777, 0o600)
+            plain.errors.write_text('\n'.join(f'line {n}' for n in range(8)) + '\n' + 'x' * 500 + '\n')
+            failure = plain.failure()
+            self.assertEqual(failure['exit'], 1)
+            self.assertEqual(failure['stderr_tail'][:4], ['line 4', 'line 5', 'line 6', 'line 7'])
+            self.assertEqual(len(failure['stderr_tail'][4]), 200)
             plain.stop()
             self.assertEqual(list(Path(directory).iterdir()), [])
 

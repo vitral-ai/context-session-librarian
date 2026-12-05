@@ -31,6 +31,8 @@ REPLY_WITHIN, MAX_STEPS, PAGE_SETTLE = 280, 24, 15
 REREADS, REREAD_SECONDS = 3, 3
 # Cloudflare checks: handed to a person in a plain, unautomated Chromium (viewed over an SSH tunnel); never automated.
 PERSON_KINDS, PERSON_POLL = ('security_wait', 'captcha'), 5
+# A plain browser gone this soon did not start (a person cannot finish a check this fast): not 'closed'.
+PLAIN_MIN_UP = 15
 PROCEDURE = Path(__file__).resolve().parent / 'signin' / 'openai-codex-device.json'
 
 
@@ -177,6 +179,8 @@ class Approver:
                     'person_needed': f'OpenAI asked for a person check ({kind})'}
         if kind.endswith('_unanswered'):
             messages['person_needed'] = f'the person check was not completed in time ({kind[:-11]})'
+        elif kind.endswith('_browser_failed'):
+            messages['failed'] = f"the person's browser did not start ({kind[:-15]})"
         elif kind.endswith('_handed_off'):
             messages['person_needed'] = (f'a person took over in a plain browser ({kind[:-11]}); '
                                          'codex finishes if they approved the code')
@@ -267,6 +271,8 @@ class Approver:
         clearance into an automated browser. One hand-off and one notice per request, within person_wait.
         """
         outcome = await self.hand_off(page, code, request_id, kind)
+        if outcome == 'browser_failed':
+            return 'failed', f'{kind}_browser_failed'
         return 'person_needed', f'{kind}_handed_off' if outcome == 'closed' else f'{kind}_unanswered'
 
     async def hand_off(self, page, code, request_id, kind):
@@ -274,7 +280,8 @@ class Approver:
 
         Nothing attached to the plain browser: no Playwright, no debugging pipe, no automation flags, and its own
         profile. It also shows the device code in a tab, on the approver's display only (the code is in no notice
-        or log). Done when the person closes it ('closed') or at the end of person_wait ('timeout'). The automated
+        or log). Done when the person closes it ('closed'), when it exits within PLAIN_MIN_UP ('browser_failed': it
+        did not start, so no person had it), or at the end of person_wait ('timeout'). The automated
         browser is back afterwards in every case, for later requests. While the person works, the person flag file
         exists (a systemd path unit opens the view tunnel on it).
         """
@@ -286,17 +293,21 @@ class Approver:
         deadline = self.clock() + self.person_wait
         await page.close()
         await self.browser.detach()
-        plain, outcome = None, 'timeout'
+        plain, outcome, failure = None, 'timeout', None
         self.flag(True)
         try:
             plain = await asyncio.to_thread(self.browser.plain, url, code)
+            launched = self.clock()
             self.log({'event': 'codex_handoff', 'request_id': request_id, 'page': kind,
                       'host': urlsplit(url).hostname})
             await self.send_notice(request_id, kind)
             while self.clock() < deadline:
                 await self.sleep(PERSON_POLL)
                 if not plain.running():
-                    outcome = 'closed'
+                    if self.clock() - launched < PLAIN_MIN_UP:
+                        outcome, failure = 'browser_failed', plain.failure()
+                    else:
+                        outcome = 'closed'
                     break
         finally:
             try:
@@ -305,7 +316,10 @@ class Approver:
             finally:
                 self.flag(False)
                 await self.browser.attach()
-        self.log({'event': 'codex_handoff_end', 'request_id': request_id, 'page': kind, 'outcome': outcome})
+        record = {'event': 'codex_handoff_end', 'request_id': request_id, 'page': kind, 'outcome': outcome}
+        if failure:
+            record.update(failure)
+        self.log(record)
         return outcome
 
     def flag(self, waiting):
@@ -457,7 +471,7 @@ class PlainChromium:
 
         # mkdtemp: a new, unpredictable 0700 directory; O_EXCL | O_NOFOLLOW: never an existing file or a symlink.
         self.code_dir = Path(os.path.abspath(tempfile.mkdtemp(prefix='codex-code-', dir=profile)))
-        self.code_page = self.code_dir / 'device-code.html'
+        self.code_page, self.errors = self.code_dir / 'device-code.html', self.code_dir / 'chromium-stderr.log'
         try:
             descriptor = os.open(self.code_page, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             with os.fdopen(descriptor, 'w', encoding='utf-8') as handle:
@@ -465,17 +479,22 @@ class PlainChromium:
                 handle.write('<!DOCTYPE html><title>Codex device code</title>'
                              f'<p style="font: 48px monospace">{shown}</p>'
                              '<p>Enter this code on the OpenAI tab, approve, then close this browser.</p>')
-            self.process = subprocess.Popen(
-                [executable, f'--user-data-dir={profile}', '--no-first-run', '--no-default-browser-check',
-                 self.code_page.as_uri(), url],
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                start_new_session=True)
+            # Chromium's own messages go to a 0600 file (never a pipe it could fill), read only if it fails to start.
+            errors = os.open(self.errors, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            try:
+                self.process = subprocess.Popen(
+                    [executable, f'--user-data-dir={profile}', '--no-first-run', '--no-default-browser-check',
+                     self.code_page.as_uri(), url],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors, start_new_session=True)
+            finally:
+                os.close(errors)
         except BaseException:
             self.remove_code()
             raise
 
     def remove_code(self):
         self.code_page.unlink(missing_ok=True)
+        self.errors.unlink(missing_ok=True)
         try:
             self.code_dir.rmdir()
         except OSError:
@@ -483,6 +502,14 @@ class PlainChromium:
 
     def running(self):
         return self.process.poll() is None
+
+    def failure(self):
+        """Why it did not start: exit status and the last few lines Chromium printed (no page content)."""
+        try:
+            lines = self.errors.read_text(encoding='utf-8', errors='replace').splitlines()
+        except OSError:
+            lines = []
+        return {'exit': self.process.poll(), 'stderr_tail': [line[:200] for line in lines[-5:]]}
 
     def stop(self):
         """SIGTERM first, so Chromium writes its profile and unlocks it; kill only if it hangs. The code page goes."""
