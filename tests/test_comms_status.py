@@ -6,11 +6,11 @@ import shlex
 from tempfile import TemporaryDirectory
 import time
 import unittest
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
 
 from csl_comms_reissue import reissue
-from csl_comms_status import diagnosis, inventory, open_command, verified_resume
+from csl_comms_status import check_rows, credential_expiry, diagnosis, inventory, open_command, verified_resume
 from csl_nats_renewal import current_claims
 
 try:
@@ -40,9 +40,39 @@ class StatusTests(unittest.IsolatedAsyncioTestCase):
     def test_status_distinguishes_expiry_from_no_live_probe(self):
         self.assertEqual(diagnosis(self.row, {'state': 'replied'}, [])[:2], ('OK', '-'))
         self.assertEqual(diagnosis(dict(self.row, credential_state='expired'), {}, [])[:2],
-                         ('failed', 'expired creds'))
+                         ('failed', 'credentials expired'))
         self.assertEqual(diagnosis(self.row, {'step': 'adapter_down'}, [])[:2], ('failed', 'adapter down'))
         self.assertEqual(diagnosis(dict(self.row, credential_state='revoked'), {}, [])[:2], ('failed', 'revoked'))
+
+    def test_credential_countdown_distinguishes_installed_and_issued_expiry(self):
+        now = 1800000000
+        issued = datetime.fromtimestamp(now + 7 * 86400, timezone.utc).isoformat()
+        row = dict(self.row, latest_issued_expiry=issued)
+        self.assertEqual(credential_expiry(row, now), 'issued expires in 168.0h')
+        self.assertEqual(credential_expiry(dict(row, installed_credential_expiry=now + 5400), now),
+                         'expires in 1.5h')
+        self.assertEqual(credential_expiry(dict(row, installed_credential_expiry=now), now), 'expired')
+        self.assertEqual(credential_expiry(dict(row, credential_state='revoked'), now), '-')
+        self.assertEqual(credential_expiry(dict(row, latest_issued_expiry='unverified'), now), '-')
+
+    async def test_expired_local_credential_cannot_suppress_delivery_probe(self):
+        row = dict(self.row, sessions=[self.row['session']])
+        client = Mock()
+        settings = {'agents': {row['name']: {'session': row['session'], 'cli': 'codex',
+                                             'credentials': Path('/unused')}}}
+        expiry = int(time.time()) - 10
+        for tags, expected in ((['machine:threadripper'], None), (['machine:laptop'], expiry),
+                               (['machine:laptop', 'machine:threadripper'], None), (None, None)):
+            with self.subTest(tags=tags):
+                claim = {'name': row['name'], 'exp': expiry, 'nats': {'tags': tags}}
+                with (patch('csl_nats_renewal.current_claims', return_value=claim),
+                      patch('csl_nats_check.check', new_callable=AsyncMock) as check):
+                    check.return_value = {'agents': [{'state': 'replied'}]}
+                    ((result, probe),) = await check_rows(client, [row], settings)
+                check.assert_awaited_once_with(client, agent=row['name'], owner=True)
+                self.assertEqual(result.get('installed_credential_expiry'), expected)
+                self.assertEqual(result['credential_state'], 'current_issuance')
+                self.assertEqual(diagnosis(result, probe, [])[:2], ('OK', '-'))
 
     def test_resume_command_escapes_folder_and_pins_runtime(self):
         row = dict(self.row, cwd="/home/operator/a folder's name", runtime_socket='/foo/peer.sock')

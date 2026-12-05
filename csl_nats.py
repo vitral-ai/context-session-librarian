@@ -499,7 +499,7 @@ class Client:
         tls = ssl.create_default_context(cafile=str(Path(settings['cafile']).expanduser()))
         inbox = inbox_prefix or f"_INBOX.csl.{settings['tenant']}.{agent}"
         from csl_nats_renewal import credential_callbacks
-        credential, sign = credential_callbacks(endpoint['credentials'])
+        credential, sign = credential_callbacks(endpoint['credentials'], require_current=True)
         connection = await nats.connect(
             servers=[server] if server else settings['servers'], tls=tls, user_credentials=UserString(credential),
             inbox_prefix=inbox, connect_timeout=3, max_reconnect_attempts=2, allow_reconnect=server is None,

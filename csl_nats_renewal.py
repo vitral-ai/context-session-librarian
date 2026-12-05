@@ -17,6 +17,10 @@ JWT_START = '-----BEGIN NATS USER JWT-----'
 SEED_START = '-----BEGIN USER NKEY SEED-----'
 
 
+class CredentialsExpired(BridgeError):
+    pass
+
+
 def claims(token, *, require_expiry=True):
     try:
         if not isinstance(token, str) or not re.fullmatch(r'[\w-]+\.[\w-]+\.[\w-]+', token, re.ASCII):
@@ -42,7 +46,7 @@ def current_claims(path):
         raise BridgeError('Invalid NATS credentials file') from None
 
 
-def credential_callbacks(path):
+def credential_callbacks(path, *, require_current=False):
     import nkeys
     from csl_nats import private_file
 
@@ -62,6 +66,10 @@ def credential_callbacks(path):
             key.wipe()
     except Exception:
         raise BridgeError('Invalid NATS credentials file') from None
+
+    expiry = claim.get('exp')
+    if require_current and expiry is not None and expiry <= time.time():
+        raise CredentialsExpired('NATS credentials expired')
 
     def sign(nonce):
         key = nkeys.from_seed(seed)

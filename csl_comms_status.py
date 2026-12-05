@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import closing
+from datetime import datetime
 import json
 import shlex
 import sqlite3
@@ -11,7 +12,8 @@ from csl_agents_ops import printable, safe_cwd
 from csl_bridge_store import BridgeError, identifier
 
 REASONS = {
-    'expired': 'expired creds',
+    'expired': 'credentials expired',
+    'credentials_expired': 'credentials expired',
     'no_current_issuance': 'no current issuance',
     'agent_not_loaded': 'window closed',
     'adapter_down': 'adapter down',
@@ -54,7 +56,7 @@ def open_command(row):
 def diagnosis(row, probe, owner_options):
     """Combine trusted credential facts with native delivery checks."""
     credential = row.get('credential_state')
-    if credential in ('revoked', 'expired'):
+    if credential == 'revoked':
         reason = credential
     elif probe.get('state') == 'replied':
         return ('OK', '-', '-')
@@ -68,10 +70,32 @@ def diagnosis(row, probe, owner_options):
     return ('failed', REASONS.get(reason, 'delivery check failed'), fix)
 
 
+def credential_expiry(row, now):
+    if row['credential_state'] == 'revoked':
+        return '-'
+    expiry = row.get('installed_credential_expiry')
+    prefix = ''
+    if type(expiry) is not int:
+        try:
+            issued = datetime.fromisoformat(row['latest_issued_expiry'])
+            if issued.utcoffset() is None:
+                return '-'
+            expiry = issued.timestamp()
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            return '-'
+        prefix = 'issued '
+    remaining_hours = (expiry - now) / 3600
+    if remaining_hours <= 0:
+        return prefix + 'expired'
+    if remaining_hours < 0.1:
+        return prefix + 'expires in <0.1h'
+    return prefix + f'expires in {remaining_hours:.1f}h'
+
+
 def print_rows(rows):
-    header = ('AGENT', 'MACHINE', 'DELIVERY', 'REASON', 'FIX')
+    header = ('AGENT', 'MACHINE', 'DELIVERY', 'REASON', 'CREDENTIAL', 'FIX')
     clean = [header] + [tuple(map(printable, row)) for row in rows]
-    widths = [max(len(row[index]) for row in clean) for index in range(4)]
+    widths = [max(len(row[index]) for row in clean) for index in range(len(header) - 1)]
     for row in clean:
         left = '  '.join(value.ljust(width) for value, width in zip(row, widths))
         print(left + '  ' + row[-1])
@@ -189,14 +213,21 @@ async def check_rows(client, rows, settings):
         name = row['name']
         configured = settings['agents'].get(name)
         row = dict(row)
-        if configured and row['credential_state'] != 'revoked':
+        sessions = row.get('sessions')
+        if (configured and row['credential_state'] != 'revoked' and isinstance(sessions, list)
+                and configured.get('session') in sessions
+                and configured.get('cli', 'codex') == row['cli']):
             try:
                 claim = current_claims(configured['credentials'])
-                if claim['name'] == name and claim['exp'] <= time.time():
-                    row['credential_state'] = 'expired'
+                metadata = claim.get('nats')
+                tags = metadata.get('tags') if isinstance(metadata, dict) else None
+                machine_tags = ([tag for tag in tags if isinstance(tag, str) and tag.startswith('machine:')]
+                                if isinstance(tags, list) else [])
+                if claim['name'] == name and machine_tags == ['machine:' + row['machine']]:
+                    row['installed_credential_expiry'] = claim['exp']
             except (BridgeError, OSError, KeyError):
                 pass
-        if row['cli'] == 'none' or row['credential_state'] in ('expired', 'revoked'):
+        if row['cli'] == 'none' or row['credential_state'] == 'revoked':
             return row, {}
         async with slots:
             result = await check(client, agent=name, owner=True)
@@ -226,9 +257,13 @@ def status_command(args):
 
 
 def print_status(results, options):
-    print_rows([(row['name'], row['machine'], *(
-        ('-', 'no native receiver', '-') if row['cli'] == 'none' else diagnosis(row, probe, options)))
-        for row, probe in results])
+    now = time.time()
+    records = []
+    for row, probe in results:
+        delivery, reason, fix = (('-', 'no native receiver', '-') if row['cli'] == 'none'
+                                 else diagnosis(row, probe, options))
+        records.append((row['name'], row['machine'], delivery, reason, credential_expiry(row, now), fix))
+    print_rows(records)
 
 
 def fix_command(args):
