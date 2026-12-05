@@ -78,7 +78,7 @@ class FakePlain:
         self.browser.log.append(('plain_stop',))
 
     def failure(self):
-        return {'exit': 1, 'stderr_tail': ['No usable sandbox!']}
+        return {'reason': 'no_usable_sandbox', 'exit': 1}
 
 
 class FakeBrowser:
@@ -412,8 +412,7 @@ class HandOffTests(unittest.TestCase):
         self.assertEqual(result['state'], 'failed')
         self.assertIn("the person's browser did not start (captcha)", result['message'])
         end = next(r for r in records if r['event'] == 'codex_handoff_end')
-        self.assertEqual((end['outcome'], end['exit'], end['stderr_tail']),
-                         ('browser_failed', 1, ['No usable sandbox!']))
+        self.assertEqual((end['outcome'], end['reason'], end['exit']), ('browser_failed', 'no_usable_sandbox', 1))
         self.assertEqual(log[-3:], [('plain_stop',), ('attach',), ('close',)])
 
     def run_view(self, answers):
@@ -430,6 +429,35 @@ class HandOffTests(unittest.TestCase):
                                     person_wait=600, notify=notify, sleep=browser.sleep, view_check=check)
         result = asyncio.run(subject.handle(DEFAULT))
         return result, records, order
+
+    def test_browser_dead_at_launch_gets_no_notice(self):
+        result, log, notices, records = run_person([CHECKBOX], closes_at=0)
+        self.assertEqual(result['state'], 'failed')
+        self.assertEqual(notices, [])
+        self.assertEqual(next(r for r in records if r['event'] == 'codex_handoff_end')['outcome'], 'browser_failed')
+
+    def test_browser_dying_during_the_view_wait_gets_no_notice(self):
+        clock, records, order = FakeClock(), [], []
+        browser = FakeBrowser([CHECKBOX], clock, closes_at=3)  # dies on the third view poll (9 s)
+
+        def check():
+            order.append('check')
+            return False
+        subject = approver.Approver(browser, FakeSecrets(), PROCEDURE, log=records.append, clock=clock,
+                                    person_wait=600, notify=lambda notice: order.append('notice'),
+                                    sleep=browser.sleep, view_check=check)
+        result = asyncio.run(subject.handle(DEFAULT))
+        self.assertEqual(result['state'], 'failed')  # not 'a person took over': the kit does not wait 10 min
+        self.assertIn("the person's browser did not start", result['message'])
+        self.assertNotIn('notice', order)
+        self.assertEqual(order.count('check'), 4)  # stopped polling as soon as the browser was gone
+        view = next(r for r in records if r['event'] == 'codex_view_check')
+        self.assertEqual((view['ready'], view['browser_alive']), (False, False))
+        self.assertEqual(browser.log[-3:], [('plain_stop',), ('attach',), ('close',)])
+
+    def test_browser_closed_soon_after_the_notice_is_still_a_failed_start(self):
+        result, _, notices, _ = run_person([CHECKBOX], closes_at=2)  # 10 s after the notice
+        self.assertEqual((result['state'], len(notices)), ('failed', 1))
 
     def test_notice_waits_for_the_view_tunnel(self):
         result, records, order = self.run_view([False, False, True])
@@ -565,18 +593,22 @@ class PlainBrowserTests(unittest.TestCase):
             plain.stop()
             self.assertEqual(list(Path(directory).iterdir()), [])
 
-    def test_failure_reports_exit_and_stderr_tail(self):
+    def test_failure_logs_a_fixed_reason_never_stderr(self):
         import tempfile
 
         with tempfile.TemporaryDirectory() as directory, unittest.mock.patch('subprocess.Popen') as popen:
-            popen.return_value.poll.return_value = 1
             plain = approver.PlainChromium('/chromium', directory, 'https://auth.openai.com/', CODE)
             self.assertEqual(plain.errors.stat().st_mode & 0o777, 0o600)
-            plain.errors.write_text('\n'.join(f'line {n}' for n in range(8)) + '\n' + 'x' * 500 + '\n')
-            failure = plain.failure()
-            self.assertEqual(failure['exit'], 1)
-            self.assertEqual(failure['stderr_tail'][:4], ['line 4', 'line 5', 'line 6', 'line 7'])
-            self.assertEqual(len(failure['stderr_tail'][4]), 200)
+            for text, status, expected in (
+                    ('[1:1:FATAL:zygote_host_impl_linux.cc(145)] No usable sandbox! CANARY-auth-marker\n', 133,
+                     {'reason': 'no_usable_sandbox', 'exit': 133}),
+                    ('Authorization: Bearer CANARY-auth-marker\n', -11, {'reason': 'other', 'exit': None, 'signal': 11}),
+                    ('Missing X server or $DISPLAY\n', 1, {'reason': 'no_display', 'exit': 1})):
+                plain.errors.write_text(text)
+                popen.return_value.poll.return_value = status
+                failure = plain.failure()
+                self.assertEqual(failure, expected)
+                self.assertNotIn('CANARY', str(failure))
             plain.stop()
             self.assertEqual(list(Path(directory).iterdir()), [])
 
