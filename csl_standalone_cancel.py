@@ -1,8 +1,96 @@
 """Closed source checkpoint binding for stopped, unacquired cancellation."""
 from copy import deepcopy
+import re
+from urllib.parse import urlencode
 
 from csl_sync_state import SyncError
 import csl_standalone_writer as writer
+
+INTENT = {'schema_version', 'recovery_id', 'owner', 'recording_id', 'native_id', 'snapshot_id',
+          'request_id', 'request_sha256', 'source_device_id', 'target_device_id',
+          'source_generation', 'target_generation', 'workspace_manifest_id', 'workspace_generation'}
+EVIDENCE = {'source_stopped_proof_sha256', 'target_terminal_evidence_sha256',
+            'workspace_preparation_sha256'}
+
+
+def validate_intent(value):
+    try:
+        if (not isinstance(value, dict) or set(value) != INTENT or
+                type(value['schema_version']) is not int or value['schema_version'] != 1 or
+                not writer.matches(r'[0-9a-f]{24}', value['owner']) or
+                not writer.matches(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}', value['recording_id']) or
+                not writer.snapshot_id(value['snapshot_id']) or
+                any(not writer.canonical_uuid(value[k]) for k in
+                    ('recovery_id', 'request_id', 'native_id', 'source_device_id', 'target_device_id')) or
+                value['recovery_id'] == value['request_id'] or
+                value['source_device_id'] == value['target_device_id'] or
+                any(not writer.matches(r'[0-9a-f]{64}', value[k]) for k in
+                    ('request_sha256', 'workspace_manifest_id')) or
+                any(type(value[k]) is not int for k in
+                    ('source_generation', 'target_generation', 'workspace_generation')) or
+                not 0 < value['source_generation'] < 2**53 - 2 or
+                value['target_generation'] != value['source_generation'] + 1 or
+                not 0 <= value['workspace_generation'] < 2**53):
+            raise ValueError()
+        return deepcopy(value)
+    except (ValueError, TypeError, KeyError, AttributeError):
+        raise SyncError('invalid_standalone_cancel_request') from None
+
+
+def validate(value):
+    """Readback intentionally has neither watcher arguments nor effect authority."""
+    try:
+        action = value['action']
+        fields = {'schema_version', 'action', 'intent'}
+        if action == 'cancel':
+            fields |= {'authorization', 'source_stopped_proof', 'expected_watch_pid', 'expected_watch_birth'}
+        elif action != 'cancel-readback':
+            raise ValueError()
+        if (set(value) != fields or type(value['schema_version']) is not int or value['schema_version'] != 1):
+            raise ValueError()
+        intent = validate_intent(value['intent'])
+        if action == 'cancel':
+            # The token remains opaque. Registry owns signature/claim validation;
+            # no locally decoded token can authorize a fence transition.
+            token = value['authorization']
+            birth = value['expected_watch_birth']
+            if (not isinstance(token, str) or len(token) > 16 * 1024 or
+                    re.fullmatch(r'[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+', token) is None or
+                    type(value['expected_watch_pid']) is not int or
+                    not 1 <= value['expected_watch_pid'] <= 2147483647 or
+                    not isinstance(birth, list) or not 1 <= len(birth) <= 8 or
+                    any(type(v) not in (int, str) or isinstance(v, str) and len(v) > 128 for v in birth) or
+                    not isinstance(value['source_stopped_proof'], dict)):
+                raise ValueError()
+        from csl_sync_mutation import encoded
+        encoded(value)  # Enforce the existing combined Host wire bound.
+        return deepcopy(value) | {'intent': intent}
+    except (ValueError, TypeError, KeyError, AttributeError):
+        raise SyncError('invalid_standalone_cancel_request') from None
+
+
+def receipt(intent, value, proof_digest):
+    """Accept only the closed exact durable Registry cancellation receipt."""
+    expected = validate_intent(intent) | dict(cancel_sha256=writer.manifest_digest(intent),
+        state='canceled', restored_device_id=intent['source_device_id'],
+        restored_generation=intent['target_generation'] + 1,
+        source_stopped_proof_sha256=proof_digest)
+    if (not isinstance(value, dict) or set(value) != INTENT | EVIDENCE | {
+            'cancel_sha256', 'state', 'restored_device_id', 'restored_generation', 'evidence_kind'} or
+            any(type(value[k]) is not type(v) or value[k] != v for k, v in expected.items()) or
+            any(not writer.matches(r'[0-9a-f]{64}', value[k]) for k in EVIDENCE) or
+            value['evidence_kind'] not in ('target_terminal_v1', 'legacy_target_terminal_v1')):
+        raise SyncError('invalid_writer_response')
+    return deepcopy(value)
+
+
+def registry_path(intent, *, readback=False):
+    intent = validate_intent(intent)
+    path = '/sessions/' + intent['recording_id'] + '/writer/handoff/' + intent['request_id'] + '/cancel'
+    if readback:
+        path += '?' + urlencode(dict(request_sha256=intent['request_sha256'],
+            recovery_id=intent['recovery_id'], cancel_sha256=writer.manifest_digest(intent)))
+    return path
 
 
 def stopped_checkpoint(value, release):

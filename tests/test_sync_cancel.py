@@ -6,6 +6,7 @@ import unittest
 
 from test_sync_mutation import request
 from csl_sync_state import SyncError
+import csl_standalone_cancel as cancel
 from csl_standalone_cancel import stopped_checkpoint
 
 
@@ -21,6 +22,58 @@ class CancelCheckpointTests(unittest.TestCase):
                            snapshot_id=self.release['snapshot_id'],
                            package_manifest_sha256=self.release['manifest_sha256']),
             writer_generation=2, **copy.deepcopy(self.release['stopped_proof']))
+
+    def intent(self):
+        return dict(schema_version=1, recovery_id='88888888-8888-4888-8888-888888888888',
+            owner=self.release['account_id'], recording_id=self.release['registry_session_id'],
+            native_id=self.release['native_id'], snapshot_id=self.release['snapshot_id'],
+            request_id=self.release['request_id'], request_sha256=self.release['request_sha256'],
+            source_device_id=self.release['source_device_id'], target_device_id=self.release['target_device_id'],
+            source_generation=2, target_generation=3, workspace_manifest_id='e'*64, workspace_generation=0)
+
+    def test_readback_is_closed_without_watch_or_effect_fields(self):
+        q = dict(schema_version=1, action='cancel-readback', intent=self.intent())
+        self.assertEqual(cancel.validate(q), q)
+        for key, value in dict(expected_watch_pid=123, expected_watch_birth=['fixture'],
+                               authorization='a.b.c', source_stopped_proof=self.proof).items():
+            with self.subTest(key=key), self.assertRaises(SyncError):
+                cancel.validate(q | {key: value})
+        self.assertIn('/writer/handoff/'+self.release['request_id']+'/cancel?',
+                      cancel.registry_path(q['intent'], readback=True))
+        self.assertIn('cancel_sha256='+cancel.writer.manifest_digest(q['intent']),
+                      cancel.registry_path(q['intent'], readback=True))
+
+    def test_explicit_post_keeps_opaque_authorization_and_combined_bound(self):
+        q = dict(schema_version=1, action='cancel', intent=self.intent(),
+            authorization='opaque.payload.signature', source_stopped_proof=self.proof,
+            expected_watch_pid=123, expected_watch_birth=['fixture:123'])
+        self.assertEqual(cancel.validate(q), q)
+        for token in (None, '', 'not compact', 'a.b', 'a.b.c\n', 'a.'+'b'*16384+'.c'):
+            with self.subTest(token=type(token)), self.assertRaises(SyncError):
+                cancel.validate(q | dict(authorization=token))
+
+    def test_exact_receipt_binds_publication_zero_and_original_proof(self):
+        intent = self.intent()
+        digest = stopped_checkpoint(self.proof, self.release)[1]
+        value = intent | dict(cancel_sha256=cancel.writer.manifest_digest(intent),
+            state='canceled', restored_device_id=intent['source_device_id'], restored_generation=4,
+            source_stopped_proof_sha256=digest, target_terminal_evidence_sha256='f'*64,
+            workspace_preparation_sha256='0'*64, evidence_kind='legacy_target_terminal_v1')
+        self.assertEqual(cancel.receipt(intent, value, digest), value)
+        for key, replacement in dict(restored_generation=True, source_stopped_proof_sha256='1'*64,
+                workspace_generation=2, recovery_id=self.release['request_id'],
+                extra='no', evidence_kind='timeout').items():
+            with self.subTest(key=key), self.assertRaises(SyncError):
+                cancel.receipt(intent, value | {key: replacement}, digest)
+
+    def test_intent_rejects_unknown_keys_identity_and_generation_drift(self):
+        for change in ({'source_generation': True}, {'workspace_generation': True},
+                       {'workspace_generation': -1}, {'target_generation': 4},
+                       {'source_generation': 2**53-2, 'target_generation': 2**53-1},
+                       {'recovery_id': self.release['request_id']},
+                       {'source_device_id': self.release['target_device_id']}, {'extra': None}):
+            with self.subTest(change=change), self.assertRaises(SyncError):
+                cancel.validate_intent(self.intent() | change)
 
     def test_exact_full_checkpoint_hash_and_detached_native_subset(self):
         self.proof['recording']['snapshot_id'] = 'checkpoint-\u00e9'
