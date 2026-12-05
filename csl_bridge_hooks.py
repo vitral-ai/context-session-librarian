@@ -111,13 +111,13 @@ def surface_nats(home, tenant, agent, event, payload, limit, emit, nats_config=N
             if profile is None:
                 return
             records = live_session_records(profile, session)
-            if len(records) > 1:
-                here = parent_window(records)
+            if not records:
+                raise HeldWindow('CSL is waiting for a verified live window for this session.')
+            here = parent_window(records)
+            if len(records) > 1 or here is None:
                 elsewhere = ', '.join(locator_text(window_locator(record['pid']))
                                       for record in records if record['pid'] != here)
                 raise HeldWindow(f'This session is already open elsewhere: {elsewhere}. Close the duplicate window.')
-            if not records:
-                raise HeldWindow('CSL is waiting for a verified live window for this session.')
 
         def checked_emit(text):
             verify_window()

@@ -63,6 +63,7 @@ class ClaudeFallbackTests(unittest.TestCase):
         self.enterContext(patch('csl_nats_claude_fallback.config', return_value=self.settings))
         self.windows = self.enterContext(patch('csl_bridge_claude_notify.live_session_records',
                                                return_value=[{'pid': 728, 'procStart': '112'}]))
+        self.enterContext(patch('csl_native_window.parent_window', return_value=728))
         self.connect = self.enterContext(patch('csl_nats_claude_fallback.Client.connect_active',
                                                new=AsyncMock(return_value=self.client)))
 
@@ -147,6 +148,12 @@ class ClaudeFallbackTests(unittest.TestCase):
         self.assertNotIn(self.member['body'], self.outputs[0])
         self.assertTrue(self.inbox.waiting_for_window())
         self.frame.ack_sync.assert_not_awaited()
+
+    def test_hook_from_outside_the_only_discovered_window_does_not_pull(self):
+        with patch('csl_native_window.parent_window', return_value=None):
+            self.hook('SessionStart')
+        self.assertIn('already open elsewhere: PID 728', self.outputs[0])
+        self.connect.assert_not_awaited()
 
     def test_broker_failure_still_surfaces_local_rows_once(self):
         from csl_nats import delivery_fingerprint
