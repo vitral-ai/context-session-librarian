@@ -24,12 +24,17 @@ type inspection struct {
 	Findings []finding       `json:"findings,omitempty"`
 }
 
-func isInspection(action string) bool { return action == "inspect" || action == "doctor" }
+func isInspection(action string) bool {
+	return action == "inspect" || action == "doctor" || action == "comms-status"
+}
 
 // runInspection asks the agent's machine adapter for local facts (inspect) or
 // for safe fixes plus findings (doctor). It holds the control lock only to
 // read the record, never during the machine call.
 func (s *Service) runInspection(ctx context.Context, action string, body []byte) (any, error) {
+	if action == "comms-status" {
+		return s.commsStatus(ctx, body)
+	}
 	var request struct {
 		Action string `json:"action"`
 		Name   string `json:"name"`

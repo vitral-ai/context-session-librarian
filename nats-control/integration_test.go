@@ -3917,6 +3917,36 @@ func TestOperatorMode(t *testing.T) {
 			t.Fatalf("snapshot missed %d records", len(want))
 		}
 	})
+	t.Run("CommsStatus", func(t *testing.T) {
+		const name, machine = "status-expired-agent", "status-host"
+		admin(map[string]any{"action": "register", "name": name, "role": "worker", "cli": "codex", "machine": machine})
+		session := randomID()
+		if err := writeState(ctx, service.state, "session."+session, name, 0); err != nil {
+			t.Fatal(err)
+		}
+		request := map[string]string{"action": "comms-status", "machine": machine}
+		assertResponseCode(t, fixtureRequest(t, ctx, peer, "csl.vi.ctl.admin.worker-a", request), "forbidden")
+		read := func() commsStatusAgent {
+			t.Helper()
+			raw := fixtureRequest(t, ctx, owner, "csl.vi.ctl.admin.owner", request)
+			var result struct{ Agents []commsStatusAgent }
+			if err := json.Unmarshal(raw, &result); err != nil || len(result.Agents) != 1 {
+				t.Fatalf("unexpected machine status: %s, %v", raw, err)
+			}
+			return result.Agents[0]
+		}
+		row := read()
+		if row.Name != name || row.CredentialState != "current_issuance" || !row.ConsumerPresent ||
+			!slices.Equal(row.Sessions, []string{session}) {
+			t.Fatalf("unexpected status row: %+v", row)
+		}
+		if _, err := service.writeExpiring(ctx, "revoked."+name, revocation{Blocked: true}, 0, messageAge); err != nil {
+			t.Fatal(err)
+		}
+		if row := read(); row.CredentialState != "revoked" {
+			t.Fatalf("revoked agent missing from status: %+v", row)
+		}
+	})
 }
 
 type conversationReadGate struct {
