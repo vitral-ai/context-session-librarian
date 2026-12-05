@@ -152,6 +152,55 @@ else:
             with self.assertRaises(SyncError), existing_lock(locks/'absent.lock', native_root=root): pass
             self.assertFalse((locks/'absent.lock').exists())
 
+    @unittest.skipIf(os.name == 'nt', 'POSIX directory-handle race controls')
+    def test_native_lock_parent_replacement_never_bypasses_original_flock(self):
+        import csl_sync_observe as observe
+        for boundary in ('checked', 'anchored', 'held'):
+            with self.subTest(boundary=boundary), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                locks, other = root/'.csl-writers', root/'other'
+                locks.mkdir(mode=0o700)
+                other.mkdir(mode=0o700)
+                lock = locks/'native.lock'
+                lock.touch(mode=0o600)
+                (other/lock.name).touch(mode=0o600)
+                def replace():
+                    locks.rename(root/'original')
+                    locks.symlink_to(other, target_is_directory=True)
+                real_missing, real_open = observe.missing_lock, os.open
+                def checked(*args):
+                    result = real_missing(*args)
+                    replace()
+                    return result
+                def anchored(path, flags, **kwargs):
+                    result = real_open(path, flags, **kwargs)
+                    if path == '.csl-writers': replace()
+                    return result
+                if boundary == 'held':
+                    with self.assertRaises(SyncError):
+                        with observe.existing_lock(lock, native_root=root): replace()
+                else:
+                    with observe.existing_lock(lock):
+                        with patch.object(observe, 'missing_lock', side_effect=checked) if boundary == 'checked' else patch.object(observe.os, 'open', side_effect=anchored):
+                            with self.assertRaises((SyncError, OSError)):
+                                with observe.existing_lock(lock, native_root=root):
+                                    self.fail('entered unrelated lock namespace')
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows deny-delete directory handles')
+    def test_native_observation_holds_windows_directory_namespace(self):
+        from csl_sync_observe import existing_lock
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)/'native'
+            locks = root/'.csl-writers'
+            locks.mkdir(parents=True)
+            lock = locks/'native.lock'
+            lock.touch()
+            with existing_lock(lock, native_root=root):
+                for path in (root, locks):
+                    with self.assertRaises(OSError): path.rename(path.with_name(path.name+'-moved'))
+            locks.rename(root/'moved-locks')
+            self.assertTrue((root/'moved-locks'/lock.name).is_file())
+
     def test_concurrent_copy_change_is_not_accepted(self):
         with tempfile.TemporaryDirectory() as directory, closing(State(Path(directory) / 'profile')) as state:
             from csl_sync_observe import _read

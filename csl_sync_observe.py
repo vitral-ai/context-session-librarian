@@ -166,6 +166,17 @@ def missing_lock(root, lock):
     return False
 
 
+def _directory_identity(info):
+    return info.st_dev, info.st_ino
+
+
+def _check_directory(path, expected):
+    current = path.lstat()
+    if (reparse(path) or not stat.S_ISDIR(current.st_mode) or
+            _directory_identity(current) != _directory_identity(expected)):
+        raise SyncError('observation_unverified', retryable=True)
+
+
 def existing_lock(path, *, native_root=None):
     """Acquire only an existing private native lock; never create or chmod it."""
     from contextlib import contextmanager
@@ -174,26 +185,60 @@ def existing_lock(path, *, native_root=None):
     @contextmanager
     def locked():
         fd = None
+        directories = []
+        windows_directories = []
+        parents = []
         try:
             if native_root is not None and missing_lock(native_root, path):
                 raise SyncError('observation_unverified', retryable=True)
-            before = path.lstat()
+            if native_root is not None:
+                if path.parent != native_root / '.csl-writers':
+                    raise SyncError('observation_unverified', retryable=True)
+                for directory in (native_root, path.parent):
+                    before_directory = directory.lstat()
+                    _check_directory(directory, before_directory)
+                    if WINDOWS:
+                        from csl_sync_windows import hold_observed_directory
+                        handle = hold_observed_directory(directory)
+                        windows_directories.append(handle)
+                    else:
+                        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK
+                        handle = (os.open(directory, flags) if not directories else
+                                  os.open(directory.name, flags, dir_fd=directories[-1]))
+                        directories.append(handle)
+                        if _directory_identity(os.fstat(handle)) != _directory_identity(before_directory):
+                            raise SyncError('observation_unverified', retryable=True)
+                    _check_directory(directory, before_directory)
+                    parents.append((directory, before_directory))
+            before = (os.stat(path.name, dir_fd=directories[-1], follow_symlinks=False)
+                      if directories else path.lstat())
             if not stat.S_ISREG(before.st_mode) or reparse(path):
                 raise OSError()
             if WINDOWS:
                 from csl_sync_windows import open_lock
                 fd = open_lock(path, create=False)
             else:
-                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+                flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+                fd = (os.open(path.name, flags, dir_fd=directories[-1]) if directories else os.open(path, flags))
             info = os.fstat(fd)
             if (not private_file(path, info) or
                     (before.st_dev, before.st_ino) != (info.st_dev, info.st_ino)):
                 raise OSError()
             try_lock(fd)
+            for directory, expected in parents:
+                _check_directory(directory, expected)
             yield
+            for directory, expected in parents:
+                _check_directory(directory, expected)
         finally:
             if fd is not None:
                 os.close(fd)
+            for handle in reversed(directories):
+                os.close(handle)
+            if windows_directories:
+                from csl_sync_windows import close_handle
+                for handle in reversed(windows_directories):
+                    close_handle(handle)
     return locked()
 
 

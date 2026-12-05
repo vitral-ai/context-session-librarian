@@ -247,7 +247,7 @@ def observe(root, value):
             native = provider_home(request['provider'])
             lock = native / '.csl-writers' / (key + '.lock')
             missing = missing_lock(native, lock)
-            with nullcontext() if missing else existing_lock(lock):
+            with nullcontext() if missing else existing_lock(lock, native_root=native):
                 try:
                     if missing:
                         if not fresh_without_lock(state, request): return answer
