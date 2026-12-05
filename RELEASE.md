@@ -8,6 +8,33 @@ The version records below refer to their original published tags, which are unch
 
 ## Version records
 
+### v0.5.26 — proven standalone return to a retired checkpoint
+
+Standalone staging can return Codex or Claude to the same native checkpoint only
+when a saved release inventory proves the retired local files are unchanged and
+an authenticated handoff binds the exact owner, device, profile and request.
+Incoming append-only members must extend complete records; immutable companions
+must match. Unsupported rewrites, missing proof and divergent files are refused.
+Releases before this support did not save the required inventory and cannot
+establish return permission retroactively.
+
+The native lock protects a durable replacement plan and private archive of the
+old bytes. Companions publish before the primary, and exact-request recovery
+reestablishes file and directory durability before completion. A proven conflict
+after acquisition retains the acquired receipt and pending local fence; uncertain
+I/O remains unresolved. Neither case launches a provider or releases the source
+workspace pin. Oversized return proof does not block an ordinary forward release.
+
+Inherited comms changes add scoped invitations, a resumable join installer and
+invite-pinned private bootstrap, owner fleet inventory and directional channel
+checks, and credential reissue for existing registrations. Local credential
+expiry is reported separately from fleet delivery; join and inspection replies
+remain bound to their exact registered identity and persisted credential.
+
+Upgrade a retained install from its exact archive and check the full commit
+version plus binding/workspace/Resume help. Host integration and product witness
+remain separate from CSL artifact validation. v0.5.21 remains DO NOT USE.
+
 ### v0.5.25 — personal collector device approval
 
 `csl sync sign-in --device-code` supports approval in another device's browser

@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.5.26
+
+- Support a conservative standalone return to an unchanged retired Codex or
+  Claude checkpoint. Require the saved exact release inventory and authenticated
+  handoff history, complete-record transcript ancestry and unchanged companions.
+  Archive old bytes privately and publish companions before the primary under the
+  native lock, with durable exact-request crash recovery.
+- Keep proven post-acquire return conflicts durably fenced with their acquired
+  receipt; ambiguous I/O stays unresolved. Missing historical proof and changed
+  retired checkpoints refuse before acquisition. Older releases without saved
+  proof cannot authorize replacement; forward moves remain supported.
+- Include the inherited comms invitation and resumable join installer, pinned
+  private bootstrap, owner inventory/channel checks and credential reissue.
+  Report exact local credential expiry separately from fleet delivery, and fence
+  delegated inspection and directional receipts against identity changes.
+
 ## 0.5.25
 
 - Support personal collector sign-in with `--device-code`: display the verification
