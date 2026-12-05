@@ -148,12 +148,31 @@ async def inspect_target(client, row):
         result = await client.request('ctl.admin', {'action': 'inspect', 'name': row['name']}, timeout=8)
     except (ControlRejected, OSError, TimeoutError):
         return {}
-    if result.get('name') != row['name'] or result.get('machine') != row['machine']:
+    if (result.get('name') != row['name'] or result.get('machine') != row['machine']
+            or result.get('cli') != row['cli']):
         return {}
     details = result.get('inspect')
     if not isinstance(details, dict):
         return {}
     return {key: details.get(key) for key in ('session', 'cwd', 'runtime_socket', 'claude_config')}
+
+
+def verified_resume(row, local, remote):
+    """Choose one complete tuple; competing sources may only corroborate it."""
+    fields = ('session', 'cwd', 'runtime_socket' if row['cli'] == 'codex' else 'claude_config')
+    candidates = [source for source in (local, remote) if source.get('session')]
+    sessions = row.get('sessions')
+    if (not isinstance(sessions, list) or not candidates
+            or any(source['session'] not in sessions for source in candidates)):
+        return {}
+    if len(candidates) == 2 and any(
+        local.get(key) and remote.get(key) and local[key] != remote[key] for key in fields
+    ):
+        return {}
+    for source in candidates:
+        if all(source.get(key) for key in fields) and open_command({**row, **source}):
+            return {key: source[key] for key in fields}
+    return {}
 
 
 def owner_options(args):
@@ -183,11 +202,9 @@ async def check_rows(client, rows, settings):
             result = await check(client, agent=name, owner=True)
             probe = result['agents'][0]
             if probe.get('step') == 'agent_not_loaded':
-                facts = await asyncio.to_thread(local_facts, settings, row)
-                if not facts.get('cwd'):
-                    facts.update({key: value for key, value in (await inspect_target(client, row)).items()
-                                  if value is not None})
-                row.update(facts)
+                local, remote = await asyncio.gather(
+                    asyncio.to_thread(local_facts, settings, row), inspect_target(client, row))
+                row.update(verified_resume(row, local, remote))
         if probe.get('step') == 'adapter_down' and row['credential_state'] == 'no_current_issuance':
             probe = dict(probe, step='no_current_issuance')
         return row, probe

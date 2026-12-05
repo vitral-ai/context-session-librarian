@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 from csl_comms_reissue import reissue
-from csl_comms_status import diagnosis, inventory, open_command
+from csl_comms_status import diagnosis, inventory, open_command, verified_resume
 from csl_nats_renewal import current_claims
 
 try:
@@ -55,6 +55,18 @@ class StatusTests(unittest.IsolatedAsyncioTestCase):
         claude = open_command(dict(row, cli='claude', claude_config='/home/operator/custom profile'))
         self.assertIn('CLAUDE_CONFIG_DIR=/home/operator/custom profile', shlex.split(claude))
         self.assertIn('--dangerously-skip-permissions', shlex.split(claude))
+
+    def test_resume_refuses_conflicting_or_spliced_facts(self):
+        row = dict(self.row, sessions=[self.row['session']])
+        session = row['session']
+        local = {'session': session, 'runtime_socket': '/local/socket'}
+        remote = {'session': session, 'cwd': '/remote/folder'}
+        self.assertEqual(verified_resume(row, local, remote), {})
+        complete = dict(local, cwd='/local/folder')
+        self.assertEqual(verified_resume(row, complete, {}), complete)
+        self.assertEqual(verified_resume(row, complete, remote), {})
+        self.assertEqual(verified_resume(row, complete, dict(complete, session=str(uuid4()))), {})
+        self.assertEqual(verified_resume(dict(row, sessions=[]), complete, {}), {})
 
     def test_closed_claude_resume_uses_exact_owned_session_cwd(self):
         from csl_bridge_claude_notify import session_directory
