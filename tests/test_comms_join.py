@@ -80,9 +80,10 @@ class JoinTests(unittest.TestCase):
     def test_codex_adopts_exact_thread_or_creates_with_local_folder(self):
         runtime = Mock()
         runtime.call.return_value = {'thread': {'id': self.session}}
-        self.assertEqual(codex_session(runtime, self.session, '/workspace'), self.session)
+        self.assertEqual(codex_session(runtime, self.session, '/workspace', 'seb-secrets'), self.session)
         runtime.call.assert_called_once_with('thread/resume', {'threadId': self.session, 'excludeTurns': True})
-        self.assertEqual(codex_session(runtime, None, '/workspace'), self.session)
-        runtime.call.assert_called_with('thread/start', {
+        self.assertEqual(codex_session(runtime, None, '/workspace', 'seb-secrets'), self.session)
+        runtime.call.assert_any_call('thread/start', {
             'cwd': '/workspace', 'approvalPolicy': 'never', 'sandbox': 'danger-full-access',
         })
+        runtime.call.assert_called_with('thread/name/set', {'threadId': self.session, 'name': 'seb-secrets'})

@@ -132,7 +132,7 @@ def start_app_server(kit, local):
     kit.runtime_check()
 
 
-def codex_session(runtime, selected, cwd):
+def codex_session(runtime, selected, cwd, name):
     if selected:
         answer = runtime.call('thread/resume', {'threadId': selected, 'excludeTurns': True})
     else:
@@ -143,6 +143,10 @@ def codex_session(runtime, selected, cwd):
     session = identifier(thread['id'])
     if selected and session != selected:
         raise BootstrapError('The shared app-server loaded a different Codex session')
+    if not selected:
+        # An empty thread is loaded but has no rollout to resume from another
+        # connection. Naming the new thread persists it without a model turn.
+        runtime.call('thread/name/set', {'threadId': session, 'name': name})
     return session
 
 
@@ -160,7 +164,7 @@ def local_session(kit, local, plan, selected, runtime_stack):
         session, cwd = selected, str(Path.cwd())
     if plan['cli'] == 'codex':
         runtime = runtime_stack.enter_context(closing(Runtime(local['socket'])))
-        session = codex_session(runtime, session, cwd)
+        session = codex_session(runtime, session, cwd, plan['name'])
     elif session is None:
         session = str(uuid4())
     if not path.exists():
