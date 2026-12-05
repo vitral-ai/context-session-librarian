@@ -43,6 +43,11 @@ Inherited comms PRs merged into the protected parent:
 - #357: scoped join issuance, signed delivery acknowledgement and invited channels.
 - #358: exact installed-credential expiry diagnostics, separate from fleet delivery.
 
+Review evidence for these nine PRs is in the CSL review lane: cx-verify issued
+exact CLOSED dispositions, including final-head/merged carry-over, as confirmed
+by laptop-orchestrator in CSL message `11a4572e-6015-43a8-9e32-e9d104753db0`.
+Their absence from GitHub's review list does not indicate missing review.
+
 Installing CSL does not enroll agents, start the machine kit, or create channels.
 Channel changes require an explicit authorized owner operation or an explicitly
 redeemed invitation and its signed delivery acknowledgement. The private join
