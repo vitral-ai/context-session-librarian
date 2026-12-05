@@ -1,3 +1,5 @@
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
 import socket
 from tempfile import TemporaryDirectory
@@ -8,8 +10,8 @@ import uuid
 
 from csl_bridge_engine import claim_connector
 from csl_bridge_hooks import surface_nats
-from csl_bridge_store import Store, encode
-from csl_nats import ClaudeInbox, Ledger
+from csl_bridge_store import BridgeError, Store, encode
+from csl_nats import ClaudeInbox, Ledger, delivery_fingerprint
 
 
 class ClaudeFallbackTests(unittest.TestCase):
@@ -61,16 +63,20 @@ class ClaudeFallbackTests(unittest.TestCase):
                          'credentials': str(root / 'fixture.creds'), 'claude_config': str(root)}
         self.settings = {'connector_home': self.home, 'tenant': 'vi', 'agents': {'worker': self.endpoint}}
         self.enterContext(patch('csl_nats_claude_fallback.config', return_value=self.settings))
+        self.windows = self.enterContext(patch('csl_bridge_claude_notify.live_session_records',
+                                               return_value=[{'pid': 728, 'procStart': '112'}]))
+        self.enterContext(patch('csl_native_window.parent_window', return_value=728))
         self.connect = self.enterContext(patch('csl_nats_claude_fallback.Client.connect_active',
                                                new=AsyncMock(return_value=self.client)))
 
-    def hook(self, event='PostToolUse'):
+    def hook(self, event='PostToolUse', **payload):
         def emit(value):
             self.events.append(('render', None))
             self.outputs.append(value)
 
         surface_nats(self.mailbox, 'vi', 'worker', event,
-                     {'session_id': self.session, 'hook_event_name': event}, 10, emit, str(self.config))
+                     {'session_id': self.session, 'hook_event_name': event, **payload},
+                     10, emit, str(self.config))
 
     def test_broker_pull_uses_existing_mailbox_and_ack_ledger(self):
         self.hook()
@@ -104,8 +110,129 @@ class ClaudeFallbackTests(unittest.TestCase):
         with self.claude_store.transaction() as db:
             db.execute('UPDATE nats_claude_turns SET move_operation=NULL')
         self.endpoint['session'] = str(uuid.uuid4())
-        self.hook()
+        with self.assertRaisesRegex(BridgeError, 'adapter binding'):
+            self.hook()
         self.connect.assert_not_awaited()
+
+    def test_duplicate_window_warns_new_hook_and_retains_waiting_mail(self):
+        self.inbox.stage(self.member, delivery_fingerprint(self.member), config_path=self.config)
+        self.windows.return_value = [{'pid': 728, 'procStart': '112'}, {'pid': 729, 'procStart': '113'}]
+        with patch('csl_native_window.parent_window', return_value=729):
+            self.hook('SessionStart')
+        self.assertIn('already open elsewhere: PID 728', self.outputs[0])
+        self.assertNotIn(self.member['body'], self.outputs[0])
+        self.assertTrue(self.inbox.waiting_for_window())
+        self.connect.assert_not_awaited()
+        self.frame.ack_sync.assert_not_awaited()
+        self.windows.return_value = self.windows.return_value[:1]
+        self.connect.side_effect = OSError('unavailable')
+        self.hook()
+        self.hook()
+        self.assertEqual(sum(self.member['body'] in message for message in self.outputs), 1)
+        self.assertFalse(self.inbox.waiting_for_window())
+
+    def test_no_verified_window_neither_pulls_nor_surfaces(self):
+        self.inbox.stage(self.member, delivery_fingerprint(self.member), config_path=self.config)
+        self.windows.return_value = []
+        self.hook('SessionStart')
+        self.assertIn('waiting for a verified live window', self.outputs[0])
+        self.assertTrue(self.inbox.waiting_for_window())
+        self.connect.assert_not_awaited()
+        self.frame.ack_sync.assert_not_awaited()
+
+    def test_second_window_during_offline_pull_holds_staged_payload_before_emit(self):
+        first = [{'pid': 728, 'procStart': '112'}]
+        both = first + [{'pid': 729, 'procStart': '113'}]
+        self.windows.side_effect = [first, first, both]
+        with patch('csl_native_window.parent_window', return_value=729):
+            self.hook()
+        self.connect.assert_awaited_once()
+        self.assertIn('already open elsewhere: PID 728', self.outputs[0])
+        self.assertNotIn(self.member['body'], self.outputs[0])
+        self.assertTrue(self.inbox.waiting_for_window())
+        self.frame.ack_sync.assert_not_awaited()
+
+    def test_hook_from_outside_the_only_discovered_window_does_not_pull(self):
+        with patch('csl_native_window.parent_window', return_value=None):
+            self.hook('SessionStart')
+        self.assertIn('already open elsewhere: PID 728', self.outputs[0])
+        self.connect.assert_not_awaited()
+
+    def test_stop_from_turn_owner_recovers_idle_while_a_duplicate_holds_the_mail(self):
+        first = [{'pid': 728, 'procStart': '112'}]
+        both = first + [{'pid': 729, 'procStart': '113'}]
+        self.windows.side_effect = [first, first, both]
+        self.hook('UserPromptSubmit')
+        self.assertTrue(self.inbox.waiting_for_window())
+        self.assertNotIn(self.member['body'], self.outputs[0])
+        self.frame.ack_sync.assert_not_awaited()
+
+        self.windows.side_effect = None
+        self.windows.return_value = both
+        with patch('csl_native_window.parent_window', return_value=729):
+            self.hook('Stop')
+        self.assertEqual(self.claude_store.rows('SELECT running FROM nats_claude_turns')[0]['running'], 1)
+        self.hook('Stop')
+        self.assertEqual(self.claude_store.rows('SELECT running FROM nats_claude_turns')[0]['running'], 0)
+        self.assertTrue(self.inbox.waiting_for_window())
+        self.frame.ack_sync.assert_not_awaited()
+
+        self.windows.return_value = first
+        with patch('csl_bridge_claude_notify.wake', return_value='728:112') as wake:
+            self.inbox.wake_waiting(self.endpoint['claude_config'])
+        wake.assert_called_once_with(self.session, self.endpoint['claude_config'])
+        self.assertTrue(self.inbox.waiting_for_window())
+
+    def test_wake_reconciles_a_departed_exact_turn_owner_but_keeps_waiting_mail(self):
+        self.inbox.surface(str, Mock(), 1, event='UserPromptSubmit', window='boot:728:112')
+        self.inbox.stage(self.member, delivery_fingerprint(self.member), config_path=self.config)
+        with (patch('csl_native_window.window_departed', side_effect=[False, True]) as departed,
+              patch('csl_bridge_claude_notify.wake', return_value='729:113') as wake):
+            self.inbox.wake_waiting(self.endpoint['claude_config'])
+            wake.assert_not_called()
+            self.inbox.wake_waiting(self.endpoint['claude_config'])
+        self.assertEqual([call.args for call in departed.call_args_list], [('boot:728:112',)] * 2)
+        wake.assert_called_once_with(self.session, self.endpoint['claude_config'])
+        self.assertTrue(self.inbox.waiting_for_window())
+
+    def test_upgraded_unowned_turn_requires_reopen_after_duplicate_stop(self):
+        from csl_comms_status import diagnosis
+        from csl_nats_check import readiness
+
+        self.inbox.stage(self.member, delivery_fingerprint(self.member), config_path=self.config)
+        with self.claude_store.transaction() as db:
+            db.execute('ALTER TABLE nats_claude_turns DROP COLUMN running_window')
+            db.execute('UPDATE nats_claude_turns SET running=1')
+        sole = self.windows.return_value
+        self.windows.return_value = sole + [{'pid': 729, 'procStart': '113'}]
+        warning = StringIO()
+        with redirect_stderr(warning):
+            self.hook('Stop')
+        self.assertIn('Close all windows for this session, then reopen it once', warning.getvalue())
+        self.frame.ack_sync.assert_not_awaited()
+        self.assertFalse(self.outputs)
+
+        self.windows.return_value = sole
+        with patch('csl_bridge_claude_notify.wake') as wake:
+            self.inbox.wake_waiting(self.endpoint['claude_config'])
+        wake.assert_not_called()
+        self.assertTrue(self.inbox.waiting_for_window())
+        with (patch('csl_nats_hierarchy.has_instructions', return_value=True),
+              patch('csl_nats_hierarchy.read_instructions', return_value=('', None)),
+              patch('csl_bridge_claude_notify.endpoint', return_value=(sole[0], None, None))):
+            step = readiness(None, 'worker', self.endpoint, claude=self.inbox)
+            self.assertEqual(step, 'reopen_required')
+            _, reason, remedy = diagnosis({'name': 'worker'}, {'step': step}, [])
+            self.assertEqual(reason, 'Claude turn owner unknown')
+            self.assertIn('Close all windows for this registered session, then reopen it once', remedy)
+            self.connect.side_effect = OSError('offline')
+            self.hook('SessionStart', source='resume')
+            self.assertIsNone(readiness(None, 'worker', self.endpoint, claude=self.inbox))
+        self.assertEqual(len(self.outputs), 1)
+        self.assertIn(self.member['body'], self.outputs[0])
+        self.assertFalse(self.inbox.waiting_for_window())
+        self.assertEqual(self.claude_store.rows('SELECT running FROM nats_claude_turns')[0]['running'], 0)
+        self.frame.ack_sync.assert_not_awaited()
 
     def test_broker_failure_still_surfaces_local_rows_once(self):
         from csl_nats import delivery_fingerprint

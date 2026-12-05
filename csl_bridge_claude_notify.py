@@ -41,7 +41,13 @@ def start_ticks(pid):
     return Path('/proc', str(pid), 'stat').read_text().rsplit(')', 1)[1].split()[19]
 
 
-def endpoint(config, session, *, missing_ok=False):
+class NativeWindowError(BridgeError):
+    def __init__(self, state):
+        self.state = state
+        super().__init__(state.replace('_', ' '))
+
+
+def live_session_records(config, session):
     matches = []
     for path in (Path(config) / 'sessions').glob('*.json'):
         if not path.stem.isdecimal():
@@ -57,10 +63,15 @@ def endpoint(config, session, *, missing_ok=False):
             except FileNotFoundError:
                 continue
             matches.append(record)
+    return sorted(matches, key=lambda record: record['pid'])
+
+
+def endpoint(config, session, *, missing_ok=False):
+    matches = live_session_records(config, session)
     if not matches and missing_ok:
         return None
     if len(matches) != 1:
-        raise BridgeError('Expected exactly one live native session')
+        raise NativeWindowError('duplicate_session' if matches else 'no_live_window')
     record = matches[0]
     if record.get('peerProtocol') != 1:
         raise BridgeError('Unsupported native peer protocol')
@@ -116,6 +127,9 @@ def native_connection(session, config=None):
         connection.connect(str(path))
         pid, uid, _ = struct.unpack('3i', connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
         if (pid, uid) != (record['pid'], os.getuid()) or start_ticks(pid) != record['procStart']:
+            raise BridgeError('Native peer changed before delivery')
+        current = endpoint(config or Path.home() / '.claude', session)
+        if current != (record, path, token):
             raise BridgeError('Native peer changed before delivery')
         yield connection, token
 

@@ -263,6 +263,8 @@ class ClaudeInbox:
                     WHERE wake_pending=1''', (now, boot))
             if 'move_operation' not in columns:
                 db.execute('ALTER TABLE nats_claude_turns ADD COLUMN move_operation TEXT')
+            if 'running_window' not in columns:
+                db.execute('ALTER TABLE nats_claude_turns ADD COLUMN running_window TEXT')
             db.execute('''INSERT OR IGNORE INTO nats_claude_turns(tenant,agent,session,wake_pending,wake_sent_at,wake_boot)
                 VALUES (?,?,?,EXISTS(SELECT 1 FROM nats_claude_inbox
                     WHERE tenant=? AND agent=? AND session=? AND surfaced=0 AND body!='' AND woke!=0),?,?)''',
@@ -355,13 +357,19 @@ class ClaudeInbox:
 
     def wake_waiting(self, claude_config):
         from csl_bridge_claude_notify import wake, wake_incarnation
+        from csl_native_window import window_departed
         with self.store.transaction() as db:
             self.require_session(db)
-            turn = db.execute('''SELECT running,wake_pending,wake_incarnation,wake_sent_at,wake_boot,move_operation
+            turn = db.execute('''SELECT running,running_window,wake_pending,wake_incarnation,wake_sent_at,wake_boot,move_operation
                 FROM nats_claude_turns
                 WHERE tenant=? AND agent=? AND session=?''', self.route).fetchone()
-            if turn['running'] or turn['move_operation']:
+            if turn['move_operation']:
                 return
+            if turn['running']:
+                owner = turn['running_window']
+                if not owner or not window_departed(owner):
+                    return
+                self.finish_window_turn(db, owner)
             waiting = db.execute('''SELECT 1 FROM nats_claude_inbox
                 WHERE tenant=? AND agent=? AND session=? AND surfaced=0 AND body!='' LIMIT 1''', self.route).fetchone()
             boot, now = claude_wake_clock()
@@ -383,6 +391,20 @@ class ClaudeInbox:
                 WHERE tenant=? AND agent=? AND session=? AND surfaced=0 AND body!='' ''', self.route)
             db.execute('''UPDATE nats_claude_turns SET wake_pending=1,wake_incarnation=?,wake_sent_at=?,wake_boot=?
                 WHERE tenant=? AND agent=? AND session=?''', (incarnation, now, boot, *self.route))
+
+    def waiting_for_window(self):
+        return bool(self.store.rows('''SELECT 1 FROM nats_claude_inbox
+            WHERE tenant=? AND agent=? AND session=? AND surfaced=0 AND body!='' LIMIT 1''', self.route))
+
+    def reopen_required(self):
+        return bool(self.store.rows('''SELECT 1 FROM nats_claude_turns
+            WHERE (tenant,agent,session)=(?,?,?) AND running=1
+            AND running_window IS NULL AND move_operation IS NULL
+            AND EXISTS (SELECT 1 FROM agents WHERE name=agent AND thread=session)
+            AND EXISTS (SELECT 1 FROM nats_claude_inbox AS inbox
+                WHERE (inbox.tenant,inbox.agent,inbox.session)=
+                      (nats_claude_turns.tenant,nats_claude_turns.agent,nats_claude_turns.session)
+                AND surfaced=0 AND body!='')''', self.route))
 
     def woken_ids(self, envelope):
         members = envelope['items'] if envelope['kind'] == 'digest' else [envelope]
@@ -419,12 +441,26 @@ class ClaudeInbox:
                 WHERE tenant=? AND agent=? AND session=?''', self.route).fetchone()
             csl_nats_turns.observe(db, self.route, 'running' if row['running'] else 'idle', snapshot=True)
 
-    def surface(self, render, emit, limit, *, event=None, wake_prompt=False, session_reopened=False):
+    def finish_window_turn(self, db, window, *, allow_unowned=False):
+        transitioned = db.execute('''UPDATE nats_claude_turns SET running=0,running_window=NULL
+            WHERE tenant=? AND agent=? AND session=? AND running=1
+            AND (running_window=? OR (? AND running_window IS NULL))''',
+                                  (*self.route, window, allow_unowned)).rowcount
+        if transitioned:
+            csl_nats_turns.observe(db, self.route, 'idle')
+
+    def finish_held_window_turn(self, window):
+        if window is not None:
+            with self.store.transaction() as db:
+                self.require_session(db)
+                self.finish_window_turn(db, window)
+
+    def surface(self, render, emit, limit, *, event=None, wake_prompt=False, session_reopened=False, window=None):
         if event == 'UserPromptSubmit':
             with self.store.transaction() as db:
                 self.require_session(db)
-                db.execute('''UPDATE nats_claude_turns SET running=1
-                    WHERE tenant=? AND agent=? AND session=?''', self.route)
+                db.execute('''UPDATE nats_claude_turns SET running=1,running_window=?
+                    WHERE tenant=? AND agent=? AND session=?''', (window, *self.route))
                 csl_nats_turns.observe(db, self.route, 'running')
         with self.store.transaction() as db:
             self.require_session(db)
@@ -470,10 +506,7 @@ class ClaudeInbox:
                         WHERE tenant=? AND agent=? AND session=? AND surfaced=0 AND woke!=0))''',
                            (*self.route, session_reopened, *self.route))
             if session_reopened or (event == 'Stop' and output is None):
-                transitioned = db.execute('''UPDATE nats_claude_turns SET running=0
-                    WHERE tenant=? AND agent=? AND session=? AND running=1''', self.route).rowcount
-                if transitioned:
-                    csl_nats_turns.observe(db, self.route, 'idle')
+                self.finish_window_turn(db, window, allow_unowned=True)
             return output is not None
 
 
@@ -525,6 +558,7 @@ class Client:
                 client.ordered_complete = isinstance(hello, dict) and hello.get('ordered_complete') is True
                 client.message_kinds = isinstance(hello, dict) and hello.get('message_kinds') is True
                 client.turn_completion_v1 = isinstance(hello, dict) and hello.get('turn_completion_v1') is True
+                client.native_window_v1 = isinstance(hello, dict) and hello.get('native_window_v1') is True
                 return client
             except (Error, OSError):
                 if client:
@@ -1340,6 +1374,7 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
                        stop=None, ready=None, drain=None):
     from functools import partial
     from nats.errors import Error, TimeoutError as NatsTimeout
+    from csl_native_window import WindowReporter
     from csl_nats_renewal import renew_if_due
     from csl_nats_check import readiness
 
@@ -1363,7 +1398,8 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
     batch_size = 16 if claude else 1
     endpoint = settings['agents'][agent]
     credentials = endpoint['credentials']
-    check_probe = partial(readiness, connector, agent, endpoint)
+    windows = WindowReporter(endpoint['claude_config'], thread) if claude else None
+    check_probe = partial(readiness, connector, agent, endpoint, claude=claude)
     codex_pending = CodexPending() if claude is None else None
     if codex_pending:
         recover = partial(deliver, recover_only=True)
@@ -1465,8 +1501,12 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
                         LOG.warning('NATS inbox %s left unacknowledged (%s)', agent, type(error).__name__)
                 if claude and not stopping() and time.monotonic() >= next_wake:
                     try:
-                        await asyncio.to_thread(claude.wake_waiting, settings['agents'][agent]['claude_config'])
-                    except wake_errors as error:
+                        await windows.report(client, claude.waiting_for_window())
+                    except wake_errors + (BridgeError,) as error:
+                        LOG.debug('NATS Claude window report for %s deferred (%s)', agent, type(error).__name__)
+                    try:
+                        await asyncio.to_thread(claude.wake_waiting, endpoint['claude_config'])
+                    except wake_errors + (BridgeError,) as error:
                         LOG.debug('NATS Claude wake for %s unavailable (%s)', agent, type(error).__name__)
                     next_wake = time.monotonic() + 5
         except errors as error:

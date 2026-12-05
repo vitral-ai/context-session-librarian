@@ -16,6 +16,9 @@ REASONS = {
     'credentials_expired': 'credentials expired',
     'no_current_issuance': 'no current issuance',
     'agent_not_loaded': 'window closed',
+    'duplicate_session': 'duplicate session',
+    'no_live_window': 'no live window',
+    'reopen_required': 'Claude turn owner unknown',
     'adapter_down': 'adapter down',
     'revoked': 'revoked',
     'hierarchy_instructions_missing': 'hierarchy instructions missing',
@@ -63,11 +66,54 @@ def diagnosis(row, probe, owner_options):
     else:
         reason = probe.get('step') or credential or 'request_unconfirmed'
     fix = shlex.join(['csl', 'comms', 'fix', row['name'], *owner_options])
-    if reason == 'agent_not_loaded':
+    if reason in ('agent_not_loaded', 'no_live_window'):
         fix = open_command(row) or 'Open the registered session on this machine. Its folder or socket is unavailable.'
+    elif reason == 'duplicate_session':
+        fix = duplicate_remedy(row.get('verified_native_window'))
+    elif reason == 'reopen_required':
+        command = open_command(row)
+        fix = ('Close all windows for this registered session, then reopen it once. '
+               + (command or 'Use its configured folder and Claude profile.'))
     elif reason == 'revoked':
         fix = 'Owner approval and a new invite are required.'
     return ('failed', REASONS.get(reason, 'delivery check failed'), fix)
+
+
+def duplicate_remedy(evidence):
+    from csl_native_window import locator_text
+
+    if isinstance(evidence, dict) and isinstance(evidence.get('windows'), list):
+        windows = {window['pid']: label for window in evidence['windows'] if (label := locator_text(window))}
+        if len(windows) >= 2:
+            try:
+                observed = datetime.fromisoformat(evidence['observed_at'])
+                timestamp = f' at {observed.isoformat()}' if observed.utcoffset() is not None else ''
+            except (KeyError, ValueError, TypeError):
+                timestamp = ''
+            return (f'Check the current windows and keep one open. Last observed{timestamp}: '
+                    + ', '.join(windows.values()) + '.')
+    return 'Keep one window open for this session and close the duplicate.'
+
+
+def verified_window(row, step, local, remote):
+    """Apply legacy locators only when an exact current host binding corroborates them."""
+    sessions = row.get('sessions')
+    sessions = {value for value in sessions if isinstance(value, str)} if isinstance(sessions, list) else set()
+    binding = {source['session'] for source in (local, remote) if isinstance(source.get('session'), str)}
+    if len(binding) > 1:
+        return None
+    candidates = row.get('native_windows')
+    candidates = ([item for item in candidates if isinstance(item, dict) and item.get('legacy') is not True
+                   and isinstance(item.get('session'), str) and item['session'] in sessions]
+                  if isinstance(candidates, list) else [])
+    legacy = row.get('legacy_native_window')
+    if (len(binding) == 1 and isinstance(legacy, dict) and legacy.get('legacy') is True
+            and isinstance(legacy.get('session'), str) and legacy['session'] in binding
+            and legacy['session'] not in sessions):
+        candidates.append(legacy)
+    match = [item for item in candidates if item.get('state') == step
+             and (not binding or item['session'] in binding)]
+    return match[0] if len(match) == 1 else None
 
 
 def credential_expiry(row, now):
@@ -214,8 +260,8 @@ async def check_rows(client, rows, settings):
         configured = settings['agents'].get(name)
         row = dict(row)
         sessions = row.get('sessions')
-        if (configured and row['credential_state'] != 'revoked' and isinstance(sessions, list)
-                and configured.get('session') in sessions
+        local_machine_matches = False
+        if (configured and row['credential_state'] != 'revoked'
                 and configured.get('cli', 'codex') == row['cli']):
             try:
                 claim = current_claims(configured['credentials'])
@@ -224,7 +270,9 @@ async def check_rows(client, rows, settings):
                 machine_tags = ([tag for tag in tags if isinstance(tag, str) and tag.startswith('machine:')]
                                 if isinstance(tags, list) else [])
                 if claim['name'] == name and machine_tags == ['machine:' + row['machine']]:
-                    row['installed_credential_expiry'] = claim['exp']
+                    local_machine_matches = True
+                    if isinstance(sessions, list) and configured.get('session') in sessions:
+                        row['installed_credential_expiry'] = claim['exp']
             except (BridgeError, OSError, KeyError):
                 pass
         if row['cli'] == 'none' or row['credential_state'] == 'revoked':
@@ -232,10 +280,16 @@ async def check_rows(client, rows, settings):
         async with slots:
             result = await check(client, agent=name, owner=True)
             probe = result['agents'][0]
-            if probe.get('step') == 'agent_not_loaded':
+            step = probe.get('step')
+            if step in ('agent_not_loaded', 'no_live_window', 'duplicate_session', 'reopen_required'):
                 local, remote = await asyncio.gather(
                     asyncio.to_thread(local_facts, settings, row), inspect_target(client, row))
-                row.update(verified_resume(row, local, remote))
+                if step != 'duplicate_session':
+                    resume_local = {} if step == 'reopen_required' and not local_machine_matches else local
+                    row.update(verified_resume(row, resume_local, remote))
+                if step == 'duplicate_session':
+                    row['verified_native_window'] = verified_window(
+                        row, step, local if local_machine_matches else {}, remote)
         if probe.get('step') == 'adapter_down' and row['credential_state'] == 'no_current_issuance':
             probe = dict(probe, step='no_current_issuance')
         return row, probe

@@ -9,7 +9,7 @@ CHECK_BODY = 'CSL delivery check.'
 WAIT_SECONDS = 20
 
 
-def readiness(connector, agent, endpoint):
+def readiness(connector, agent, endpoint, *, claude=None):
     from csl_nats_hierarchy import has_instructions, instruction_path, read_instructions
 
     try:
@@ -19,11 +19,15 @@ def readiness(connector, agent, endpoint):
         return 'hierarchy_instructions_missing'
     session = endpoint['session']
     if endpoint.get('cli') == 'claude':
-        from csl_bridge_claude_notify import endpoint as live_endpoint
+        from csl_bridge_claude_notify import NativeWindowError, endpoint as live_endpoint
         try:
             live_endpoint(endpoint['claude_config'], session)
+        except NativeWindowError as error:
+            return error.state
         except (BridgeError, OSError):
             return 'agent_not_loaded'
+        if claude is not None and claude.reopen_required():
+            return 'reopen_required'
         return None
     if (connector.client_only or connector.agents.get(agent) != session
             or connector.store.agents().get(agent) != session
@@ -73,6 +77,10 @@ async def answer(client, ledger, message, envelope, subject, probe):
 
 
 async def confirm(client, check_id, step):
+    from csl_native_window import PROBLEMS
+
+    if (step in PROBLEMS or step == 'reopen_required') and getattr(client, 'native_window_v1', False) is not True:
+        step = 'agent_not_loaded'
     result = {'id': check_id, 'state': 'failed' if step else 'replied'}
     if step:
         result['step'] = step

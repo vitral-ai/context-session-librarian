@@ -42,18 +42,26 @@ def socket_is_live(home):
     return True
 
 
+def enrolled_hook(inbox, explicit):
+    tenant, agent, session = inbox.route
+    path = adapter_path(agent, explicit)
+    if path is None:
+        return None
+    settings = config(path, quarantine=True)
+    endpoint = settings['agents'].get(agent)
+    if (settings['tenant'] != tenant or not endpoint or endpoint.get('cli') != 'claude'
+            or endpoint['session'] != session or Path(endpoint['mailbox_home']).resolve() != inbox.store.home):
+        raise BridgeError('NATS hook does not match its adapter binding')
+    return path, settings, endpoint
+
+
 def surface_offline(inbox, limit, emit, explicit=None):
     """Return whether the hook boundary ran while holding the connector lock."""
-    tenant, agent, session = inbox.route
     try:
-        path = adapter_path(agent, explicit)
-        if path is None:
+        enrolled = enrolled_hook(inbox, explicit)
+        if not enrolled:
             return False
-        settings = config(path, quarantine=True)
-        endpoint = settings['agents'].get(agent)
-        if (settings['tenant'] != tenant or not endpoint or endpoint.get('cli') != 'claude'
-                or endpoint['session'] != session or Path(endpoint['mailbox_home']).resolve() != inbox.store.home):
-            return False
+        path, settings, endpoint = enrolled
         home = settings['connector_home']
         if socket_is_live(home) or inbox.move_paused():
             return False
@@ -87,7 +95,7 @@ async def pull_at_boundary(settings, endpoint, path, inbox, store, limit, emit, 
     ledger = Ledger(store, tenant, agent, session)
     pending = ClaudePending(inbox, retire=inbox.retire)
     stage = partial(inbox.stage, config_path=path)
-    check = partial(readiness, None, agent, endpoint)
+    check = partial(readiness, None, agent, endpoint, claude=inbox)
     client = None
     try:
         try:
