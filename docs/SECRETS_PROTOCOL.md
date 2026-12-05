@@ -130,11 +130,11 @@ and logs `codex_handoff`. It sends one
 `csl.<tenant>.ctl.secrets.<approver>`. csl-secrets accepts it only from the approver
 identity and for a pending `request_id`, relays
 `{"v": 1, "request_id", "state": "person_wait", "page", "account", "wait_seconds", "hint"}` to that request's
-inbox subject, and replies `{"ok": true}`. The kit prints the notice and sends an urgent CSL
-message (which alone, by Luis's decision, also carries the device code and its URL when it goes to
-comms-orchestrator, the only allowed recipient; any other `--notify` gets it without, so the person
-can approve in their own browser)
-to comms-orchestrator (`--notify` to change; phase D routes it to Luis's person channel) and keeps waiting for the
+inbox subject, and replies `{"ok": true}`. The relayed notice also carries `coordinators`:
+the target's coordinators from the registry (at most 4). The kit shows the device code, its
+URL, the deadline and what to do in the requesting agent's own conversation, and sends the same
+by urgent CSL only to those coordinators; nobody else gets the code (`--notify AGENT` gets the
+code-free text). With no coordinator in the registry, only the agent's own conversation has it. The kit then keeps waiting for the
 final reply. The person views the plain browser through an SSH tunnel and finishes the
 sign-in and the code approval there (a second tab, on that display only, shows the device
 code from a 0600 file removed afterwards), then closes the window. The approver only watches

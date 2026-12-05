@@ -824,15 +824,26 @@ class PersonNoticeTests(unittest.TestCase):
             self.assertIn(part, line)
         self.assertNotIn('\n', kit.person_notice_text({**self.NOTICE, 'hint': 'a\nb'}, 'rid'))
 
-    def test_csl_notice_carries_code_and_url_printed_line_does_not(self):
-        line = kit.person_notice_text(self.NOTICE, 'rid', 'AB12-CD345')
-        self.assertIn('or enter code AB12-CD345 at https://auth.openai.com/codex/device in your own browser', line)
+    def test_code_text_has_url_code_deadline_and_steps(self):
+        line = kit.person_notice_text(self.NOTICE, 'rid', 'AB12-CD345', '17:40Z')
+        self.assertIn('open https://auth.openai.com/codex/device in your own browser (or the approver view), '
+                      'enter code AB12-CD345 and approve with the plan account by 17:40Z', line)
         self.assertNotIn('AB12-CD345', kit.person_notice_text(self.NOTICE, 'rid'))
         self.assertNotIn('enter code', kit.person_notice_text(self.NOTICE, 'rid', 'not a code; rm -rf'))
 
-    def login_notice(self, notify=None):
+    def test_coordinators_come_only_from_the_notice_and_are_checked(self):
+        self.assertEqual(kit.notice_coordinators({'coordinators': ['comms-orchestrator', 'bad name', 'X-upper', 7,
+                                                                   'comms-orchestrator', 'a', 'b-1', 'c-2', 'd-3',
+                                                                   'e-4']}),
+                         ['comms-orchestrator', 'b-1', 'c-2', 'd-3'])
+        self.assertEqual(kit.notice_coordinators({'coordinators': 'comms-orchestrator'}), [])
+        self.assertEqual(kit.notice_coordinators({}), [])
+
+    def login_notice(self, notify=None, coordinators=('comms-orchestrator',)):
         sent, err = [], io.StringIO()
         notice = {**self.NOTICE}
+        if coordinators is not None:
+            notice['coordinators'] = list(coordinators)
 
         class Session:
             args = types.SimpleNamespace()
@@ -850,24 +861,31 @@ class PersonNoticeTests(unittest.TestCase):
             kit.login_codex(args, Session())
         return sent, err.getvalue()
 
-    def test_login_sends_the_code_to_the_coordinator_only(self):
-        sent, err = self.login_notice()
-        self.assertEqual(sent[0][0], 'comms-orchestrator')
-        self.assertIn('enter code AB12-CD345 at https://auth.openai.com/codex/device', sent[0][1])
+    def test_code_goes_to_own_conversation_and_registry_coordinators(self):
+        sent, err = self.login_notice(coordinators=['comms-orchestrator', 'team-lead'])
+        self.assertEqual([to for to, _ in sent], ['comms-orchestrator', 'team-lead'])
+        for _, line in sent:
+            self.assertIn('enter code AB12-CD345', line)
+            self.assertRegex(line, r'by \d\d:\d\dZ')
         waiting = [line for line in err.splitlines() if 'waiting.' in line]
-        self.assertTrue(waiting)
-        self.assertNotIn('AB12-CD345', waiting[0])
+        self.assertIn('enter code AB12-CD345', waiting[0])  # the agent's own conversation
 
-    def test_other_notify_recipient_gets_no_code(self):
+    def test_non_coordinator_recipient_gets_no_code(self):
         sent, _ = self.login_notice(notify='cx-someone-else')
-        self.assertEqual(sent[0][0], 'cx-someone-else')
-        self.assertNotIn('AB12-CD345', sent[0][1])
-        self.assertNotIn('codex/device', sent[0][1])
-        self.assertIn('complete it in the approver browser within 10 min', sent[0][1])
+        self.assertEqual([to for to, _ in sent], ['comms-orchestrator', 'cx-someone-else'])
+        other = dict(sent)['cx-someone-else']
+        self.assertNotIn('AB12-CD345', other)
+        self.assertNotIn('codex/device', other)
 
-    def test_explicit_coordinator_still_gets_the_code(self):
+    def test_notify_naming_a_coordinator_is_not_sent_twice(self):
         sent, _ = self.login_notice(notify='comms-orchestrator')
-        self.assertIn('AB12-CD345', sent[0][1])
+        self.assertEqual([to for to, _ in sent], ['comms-orchestrator'])
+
+    def test_no_registry_coordinator_means_nobody_else_gets_the_code(self):
+        for coordinators in ([], None):
+            sent, err = self.login_notice(coordinators=coordinators)
+            self.assertEqual(sent, [])
+            self.assertIn('names no coordinator', err)
 
     def test_urgent_csl_notice_to_the_coordinator(self):
         calls = []

@@ -495,25 +495,38 @@ PERSON_GRACE = 20
 HANDOFF_WAIT, HANDOFF_MARK = 600, 'a person took over'
 
 
-PERSON_NOTICE_TO = 'comms-orchestrator'
-# The only recipients whose notice carries the device code and URL (Luis's decision); any other --notify
-# recipient gets the code-free notice.
-PERSON_CODE_TO = frozenset({PERSON_NOTICE_TO})
+# Who gets the device code (Luis, 12-05): the requesting agent's own conversation (the kit's output) and its
+# coordinators, which csl-secrets resolves from the registry and puts in the person_wait notice. Nobody else:
+# a --notify recipient outside that list gets the code-free text.
+AGENT = re.compile(r'[a-z0-9][a-z0-9-]{1,62}')
+MAX_COORDINATORS = 4
 
 
-def person_notice_text(notice, request_id, code=None):
+def notice_coordinators(notice):
+    """The coordinators csl-secrets named for this agent (registry), validated; [] when none or malformed."""
+    names = notice.get('coordinators') if isinstance(notice, dict) else None
+    if not isinstance(names, list):
+        return []
+    valid = [name for name in names if isinstance(name, str) and AGENT.fullmatch(name)]
+    return list(dict.fromkeys(valid))[:MAX_COORDINATORS]
+
+
+def person_notice_text(notice, request_id, code=None, deadline=None):
     """One line for a person_wait notice; never a credential.
 
-    With code (Luis's call: the CSL notice to the coordinator only), it names the device code and URL so the person
-    can approve in their own browser too; the printed line and every log stay without it.
+    With code (only for the agent's own conversation and its coordinators), it adds the device code, URL, deadline
+    and what to do, so the person can approve in the approver view or their own browser.
     """
     wait = notice.get('wait_seconds') if isinstance(notice.get('wait_seconds'), int) else 0
-    where = 'in the approver browser'
-    if code and DEVICE_CODE.fullmatch(code):
-        where += f', or enter code {code} at {DEVICE_URL} in your own browser,'
     parts = [f"Codex login needs Luis: OpenAI shows a Cloudflare check ({service_message(notice.get('page'), '')})",
              f"account {service_message(notice.get('account'), '')}" if notice.get('account') else '',
-             f'request {request_id}', f'complete it {where} within {wait // 60} min']
+             f'request {request_id}']
+    if code and DEVICE_CODE.fullmatch(code):
+        by = f' by {deadline}' if deadline else f' within {wait // 60} min'
+        parts.append(f'open {DEVICE_URL} in your own browser (or the approver view), enter code {code} and approve '
+                     f'with the plan account{by}')
+    else:
+        parts.append(f'complete it in the approver browser within {wait // 60} min')
     hint = service_message(notice.get('hint'), '')
     if hint:
         parts.append(f'view: {hint}')
@@ -581,10 +594,20 @@ def login_codex(args, session):
         request_id = str(uuid.uuid4())
         print(f'csl secrets: asking the approver to approve {code} (request {request_id})', file=sys.stderr)
         def person_wait(notice):
-            print(f'csl secrets: {person_notice_text(notice, request_id)}; waiting.', file=sys.stderr, flush=True)
-            recipient = getattr(args, 'notify', None) or PERSON_NOTICE_TO
-            send_person_notice(session, recipient,
-                               person_notice_text(notice, request_id, code if recipient in PERSON_CODE_TO else None))
+            wait = notice.get('wait_seconds') if isinstance(notice.get('wait_seconds'), int) else 0
+            deadline = time.strftime('%H:%MZ', time.gmtime(time.time() + wait)) if wait > 0 else None
+            full = person_notice_text(notice, request_id, code, deadline)
+            # The agent's own conversation: show it all there.
+            print(f'csl secrets: {full}; waiting.', file=sys.stderr, flush=True)
+            coordinators = notice_coordinators(notice)
+            for coordinator in coordinators:
+                send_person_notice(session, coordinator, full)
+            extra = getattr(args, 'notify', None)
+            if extra and extra not in coordinators:
+                send_person_notice(session, extra, person_notice_text(notice, request_id))
+            if not coordinators:
+                print('csl secrets: the registry names no coordinator for this agent; tell them yourself.',
+                      file=sys.stderr, flush=True)
 
         reply = session.pending_request({'op': 'login.codex', 'code': code, 'request_id': request_id},
                                         request_id, APPROVAL_WAIT, on_interim=person_wait)
@@ -918,7 +941,8 @@ def add_commands(sub):
     parser.add_argument('--secret', help='The token secret; default: the one granted for this target.')
     parser.add_argument('--purpose', help='Pick the granted token whose name contains this (e.g. review).')
     parser.add_argument('--notify', metavar='AGENT',
-                        help=f'codex: who gets the urgent person-check notice (default {PERSON_NOTICE_TO}).')
+                        help="codex: also send this agent the person-check notice, without the device code (the code "
+                             "goes only to this agent's registry coordinators).")
     parser.set_defaults(command=[])
     from csl_secrets_person import add_commands as add_person
     add_person(actions)
