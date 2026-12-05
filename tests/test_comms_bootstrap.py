@@ -85,8 +85,10 @@ class BootstrapTests(unittest.TestCase):
     def test_relay_refusal_is_sanitized(self):
         for status, hint in ((403, 'verify the invite'), (409, 'original machine'), (410, 'new invite')):
             opener = Mock()
-            opener.open.side_effect = HTTPError('https://enroll.example', status, 'private-token', None, None)
+            body = BytesIO(b'private response')
+            opener.open.side_effect = HTTPError('https://enroll.example', status, 'private-token', None, body)
             with patch('csl_comms_bootstrap.build_opener', return_value=opener):
                 with self.assertRaisesRegex(BootstrapError, hint) as raised:
                     relay_request('https://enroll.example', {'token': 'private-token'})
             self.assertNotIn('private-token', str(raised.exception))
+            self.assertTrue(body.closed)

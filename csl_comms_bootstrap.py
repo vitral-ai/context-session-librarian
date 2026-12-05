@@ -4,6 +4,7 @@
 import argparse
 from datetime import datetime, timezone
 import hashlib
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -70,12 +71,13 @@ def relay_request(endpoint, request):
         with build_opener(NoRedirects()).open(frame, timeout=30) as response:
             body = response.read(MAX_REPLY + 1)
     except HTTPError as error:
+        error.close()
         hints = {401: 'Ask the owner for the exact invite', 403: 'Ask the owner to verify the invite',
                  409: 'Resume on the original machine with its saved keys',
                  410: 'Ask the owner for a new invite'}
         hint = hints.get(error.code, 'Retry the same join when the relay is reachable')
         raise BootstrapError(f'Enrollment relay refused the request. {hint}.') from None
-    except (OSError, URLError):
+    except (OSError, URLError, HTTPException):
         raise BootstrapError('Cannot reach the enrollment relay. Retry the same join.') from None
     if len(body) > MAX_REPLY:
         raise BootstrapError('Enrollment relay response was too large')
@@ -126,7 +128,10 @@ def download(release, archive):
                 remaining -= len(data)
             if remaining or response.read(1) or digest.hexdigest() != release['sha256']:
                 raise BootstrapError('Release checksum or size differs. Ask the owner to verify the release.')
-    except (OSError, URLError):
+    except HTTPError as error:
+        error.close()
+        raise BootstrapError('Could not download release. Retry the same join.') from None
+    except (OSError, URLError, HTTPException):
         raise BootstrapError('Could not download release. Retry the same join.') from None
 
 
