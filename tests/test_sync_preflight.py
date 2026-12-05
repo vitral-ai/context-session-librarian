@@ -31,6 +31,29 @@ def envelope():
 
 
 class PreflightTests(unittest.TestCase):
+    @unittest.skipIf(os.name == 'nt' or os.getuid() == 0, 'ordinary POSIX permissions and symlinks')
+    def test_fresh_observation_refuses_unreadable_tree_and_dangling_lock_parent(self):
+        from unittest.mock import Mock
+        q = dict(provider='claude', native_id=str(uuid.uuid4()))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = root/'projects'/'hidden'
+            project.mkdir(parents=True)
+            (project/(q['native_id']+'.jsonl')).write_text('{}\n')
+            project.chmod(0)
+            try:
+                with patch('csl_sync_providers.provider_home', return_value=root), \
+                        self.assertRaises(PermissionError):
+                    preflight.fresh_without_lock(Mock(), q)
+            finally:
+                project.chmod(0o700)
+            (root/'.csl-writers').symlink_to(root/'missing', target_is_directory=True)
+            with self.assertRaises(SyncError):
+                preflight.missing_lock(root, root/'.csl-writers'/'native.lock')
+            with patch('csl_sync_providers.provider_home', return_value=root), \
+                    patch('csl_standalone_return.inspect_retirement', side_effect=AssertionError('unlocked return inspection')):
+                self.assertFalse(preflight.fresh_without_lock(Mock(), q))
+
     @unittest.skipIf(os.name == 'nt', 'POSIX executable fixture; Windows uses installed Host')
     def test_observational_stopped_proof_uses_bounded_memory_capture(self):
         from test_sync_mutation import request

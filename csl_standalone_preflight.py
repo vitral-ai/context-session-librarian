@@ -3,7 +3,9 @@ from copy import deepcopy
 from contextlib import closing, nullcontext
 import hashlib
 import json
+import os
 from pathlib import Path
+import stat
 import time
 
 import csl_standalone_writer as writer
@@ -104,6 +106,56 @@ def eligibility(state, registry, q):
     return 'eligible_return', writer.manifest_digest(result['retired'])
 
 
+def missing_lock(root, lock):
+    """Prove absence without following a dangling/redirected ancestor."""
+    from csl_sync_fs import reparse
+    for path in (root, lock.parent, lock):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            if path == root: raise
+            return True
+        if reparse(path) or (path != lock and not stat.S_ISDIR(info.st_mode)):
+            raise SyncError('observation_unverified', retryable=True)
+    return False
+
+
+def fresh_without_lock(state, q):
+    """Error-propagating enumeration; never inspect retirement without a lock."""
+    from csl_sync_providers import provider_home, _resolve, ProviderError
+    from csl_sync_fs import reparse
+    from csl_sync_writer import check_fence
+    root = provider_home(q['provider'])
+    roots = [root/'projects'] if q['provider'] == 'claude' else [root/'sessions', root/'archived_sessions']
+    pending, count = [], 0
+    for path in roots:
+        try: info = path.lstat()
+        except FileNotFoundError: continue
+        if reparse(path) or not stat.S_ISDIR(info.st_mode):
+            raise SyncError('observation_unverified', retryable=True)
+        pending.append(path)
+    while pending:
+        directory = pending.pop()
+        # scandir raises traversal failures rather than hiding them like glob.
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                count += 1
+                if count > 100000: raise SyncError('observation_unverified', retryable=True)
+                path = Path(entry.path)
+                info = entry.stat(follow_symlinks=False)
+                if reparse(path): raise SyncError('observation_unverified', retryable=True)
+                if stat.S_ISDIR(info.st_mode): pending.append(path)
+                elif not stat.S_ISREG(info.st_mode):
+                    raise SyncError('observation_unverified', retryable=True)
+    try:
+        _resolve(q['provider'], q['native_id'], None)
+    except ProviderError as error:
+        if error.code != 'session_not_found': raise
+    else:
+        return False
+    return not check_fence(state, q['provider'], q['native_id']) and not state.session(q['provider'], q['native_id']).get('writer')
+
+
 def observe(root, value):
     from csl_sync_observe import ObservedState, ObservedTokens, existing_lock, watcher, current_watcher
     from csl_sync_http import HTTP, Registry
@@ -128,15 +180,16 @@ def observe(root, value):
             if Writer(state, registry).attest(request['expected_device_id']) != request['account_id']:
                 return answer
             key = hashlib.sha256(request['native_id'].encode()).hexdigest()
-            lock = provider_home(request['provider']) / '.csl-writers' / (key + '.lock')
-            missing = False
-            try:
-                lock.lstat()
-            except FileNotFoundError:
-                missing = True
+            native = provider_home(request['provider'])
+            lock = native / '.csl-writers' / (key + '.lock')
+            missing = missing_lock(native, lock)
             with nullcontext() if missing else existing_lock(lock):
                 try:
-                    status, proof = eligibility(state, registry, request)
+                    if missing:
+                        if not fresh_without_lock(state, request): return answer
+                        status, proof = 'eligible_fresh', None
+                    else:
+                        status, proof = eligibility(state, registry, request)
                 except SyncError as error:
                     if error.code not in ('native_destination_conflict', 'writer_fenced', 'invalid_writer_fence'):
                         raise
@@ -146,13 +199,7 @@ def observe(root, value):
                     # may not inspect a return without its existing lock, and
                     # any concurrently appearing lock makes this uncertain.
                     if status != 'eligible_fresh': return answer
-                    try:
-                        lock.lstat()
-                    except FileNotFoundError:
-                        pass
-                    else:
-                        return answer
-                    if eligibility(state, registry, request) != ('eligible_fresh', None):
+                    if not missing_lock(native, lock) or not fresh_without_lock(state, request):
                         return answer
                 current_watcher(state.root, identity)
                 if q['expires_at'] <= time.time(): return answer
