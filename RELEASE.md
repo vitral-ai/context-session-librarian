@@ -84,12 +84,19 @@ status/fix/reissue remain explicit operations.
 
 Additional inherited optional secrets changes are #360 (keep Codex waiting up
 to ten minutes after a person handoff), #361 (classify an immediately exited
-plain browser as a failed start, with private diagnostic capture), and #362
+plain browser as a failed start), and #362
 (optional bounded view-tunnel readiness check before the person notice). They
 are merged in protected main as `498b7594`, `67dd50fc` and `ae9fc644`.
+#364 repairs those paths with fixed-reason startup diagnostics (no raw Chromium
+stderr in structured logs) and browser-liveness checks before, during and after
+the view wait and before the person notice. Its protected merge is `ea4c0a85`
+from sec-review-approved `06046566`; exact cx-verify closure is required.
+#365 (`aa214695`) adds the device code and verification URL to the explicit
+kit-to-coordinator person notice, as requested by Luis, so approval can use the
+person's browser. The printed waiting notice omits the code.
 These changes run only in the explicitly invoked secrets kit or approver; the
-standard collector installation does not activate either tool. Their release
-readiness and exact source dispositions remain required before publication.
+standard collector installation does not activate either tool. Final exact
+release review and gates remain required before publication.
 
 Upgrade a retained install from its exact archive and check the full commit
 version plus binding/workspace/Resume help. Host integration and product witness

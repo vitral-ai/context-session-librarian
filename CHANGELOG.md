@@ -19,6 +19,9 @@
   after a person handoff, report an immediately failed plain-browser start, and
   optionally check view-tunnel readiness before notifying the person. These paths
   require an explicitly running kit/approver; ordinary collector installs are unchanged.
+- Include #364's fixed-reason startup diagnostics and browser-liveness checks
+  throughout view setup, plus #365's explicit kit-to-coordinator device-code/URL
+  person notice for approval in the person's browser.
 
 ## 0.5.25
 
