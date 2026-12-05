@@ -538,7 +538,12 @@ def stage(state, registry, q, journal, intent, previous):
             raise SyncError('writer_fenced')
         record_writer(state, q, 'publishing', q['source_generation'] + 1)
         if returning:
-            returns.publish(state, q, returning, plans)
+            try:
+                returns.publish(state, q, returning, plans)
+            except SyncError as error:
+                if error.code == 'native_destination_conflict':
+                    returns.conflict(state, q, returning)
+                raise
         else:
             for _, local, destination, digest in sorted(plans):
                 safe_destination(destination, provider_home(q['provider']))

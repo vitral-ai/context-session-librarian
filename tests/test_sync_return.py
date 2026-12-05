@@ -1,5 +1,6 @@
 """Return to an unchanged retired native checkpoint; never overwrite a fork."""
 import copy
+import errno
 import hashlib
 import io
 import json
@@ -455,6 +456,75 @@ class ReturnTests(unittest.TestCase):
         with patch('csl_sync_fs.flush_directory', side_effect=flush):
             self.assertEqual(writer.execute(self.state, self.q)['state'], 'staged')
         self.assertIn(self.target.parent, seen)
+
+    def test_comparison_eio_after_acquire_remains_unknown_then_recovers(self):
+        self.fixture()
+        original = returns.validate_plan
+        from csl_sync_fs import open_read
+        def read(path):
+            if Path(path) == self.target: raise OSError(errno.EIO, 'transient comparison read')
+            return open_read(path)
+        def validate(*args):
+            with patch('csl_sync_fs.open_read', side_effect=read):
+                return original(*args)
+        with patch.object(returns, 'validate_plan', side_effect=validate):
+            with self.assertRaisesRegex(OSError, 'transient comparison read'):
+                writer.execute(self.state, self.q)
+        self.assertFalse(returns.load(self.state, self.q)['conflict'])
+        with self.assertRaisesRegex(SyncError, 'writer_outcome_unknown'):
+            writer.return_failure(self.state, self.q)
+        self.assertEqual(writer.execute(self.state, self.q)['state'], 'staged')
+        self.assertEqual(len(self.posts()), 1)
+
+    def test_definitive_path_conflict_after_inventory_is_held(self):
+        self.fixture()
+        original = returns.publish
+        verify = returns.verify_current
+        from csl_resume import safe_destination
+        checked = False
+        def check(*args, **kwargs):
+            nonlocal checked
+            verify(*args, **kwargs); checked = True
+        def safe(path, root):
+            if checked and path == self.target: raise SyncError('native_destination_conflict')
+            return safe_destination(path, root)
+        def publish(*args):
+            with patch.object(returns, 'verify_current', side_effect=check), \
+                    patch('csl_resume.safe_destination', side_effect=safe):
+                return original(*args)
+        with patch.object(returns, 'publish', side_effect=publish):
+            with self.assertRaisesRegex(SyncError, 'native_return_conflict'):
+                writer.execute(self.state, self.q)
+        self.assertEqual(writer.return_failure(self.state, self.q)['acquired_receipt'], self.receipt)
+        self.assertEqual(self.target.read_bytes(), self.old_raw)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX directory durability fault')
+    def test_new_companion_ancestors_are_synced_on_exact_replay(self):
+        self.fixture('claude')
+        relative = 'session/tool-results/new.txt'
+        self.incoming.append(dict(file_key='f-' + hashlib.sha256(relative.encode()).hexdigest(),
+                                  relative_path=relative, role='tool_result', raw=b'new immutable result'))
+        self.seal()
+        destination = self.target.with_suffix('') / 'tool-results' / 'new.txt'
+        from csl_sync_fs import flush_directory
+        def interrupted(path):
+            flush_directory(path)
+            if path == destination.parent: raise OSError('before ancestor sync')
+        with patch('csl_sync_fs.flush_directory', side_effect=interrupted):
+            with self.assertRaisesRegex(OSError, 'before ancestor sync'):
+                writer.execute(self.state, self.q)
+        self.assertTrue(destination.exists())
+        self.assertEqual(self.target.read_bytes(), self.old_raw)
+        seen = []
+        def flush(path):
+            seen.append(path); flush_directory(path)
+        with patch('csl_sync_fs.flush_directory', side_effect=flush):
+            self.assertEqual(writer.execute(self.state, self.q)['state'], 'staged')
+        parent = destination.parent
+        while True:
+            self.assertIn(parent, seen)
+            if parent == self.native: break
+            parent = parent.parent
 
 
 if __name__=='__main__': unittest.main()

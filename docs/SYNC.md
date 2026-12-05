@@ -483,7 +483,10 @@ The Host must compare all fields with its sealed intent and retain this held
 acquisition without launching a keeper, finalizing workspace transfer, releasing
 the source pin or retrying under a new UUID. Ambiguous acquisition never emits
 this authority envelope. Original bytes remain in place or recoverable in the
-private archive if a conflict is discovered during publication recovery.
+private archive if a conflict is discovered during publication recovery. Readback
+only validates an already durable held result; an interrupted closure needs an
+explicit retry of the same stage request. Comparison I/O failures remain unknown
+rather than proving divergent bytes.
 
 ### Workspace spools with a running watcher
 

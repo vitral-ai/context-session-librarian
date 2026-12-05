@@ -149,9 +149,32 @@ def held(state, q, value):
     raise SyncError('native_return_conflict', retryable=False)
 
 
+def same_bytes(path, digest):
+    """A different digest is proof; a failed read is not."""
+    from csl_sync_fs import open_read
+    try:
+        with os.fdopen(open_read(path), 'rb') as source:
+            return hashlib.file_digest(source, 'sha256').hexdigest() == digest
+    except FileNotFoundError:
+        return False
+
+
+def sync_native_parents(path, root):
+    """Persist every directory entry created below the existing provider root.
+
+    Replay cannot tell which ancestor mkdir created before a crash, so it syncs
+    the whole bounded path on matching-byte replay as well.
+    """
+    from csl_sync_fs import flush_directory
+    path.relative_to(root)
+    while True:
+        flush_directory(path)
+        if path == root: break
+        path = path.parent
+
+
 def validate_plan(state, q, value, entry, plans):
     """Require complete-record prefix ancestry; refuse rewrites and missing files."""
-    from csl_resume import same_bytes
     from csl_sync_fs import open_read
     old_files = {f['relative_path']: f for f in value['retired']['files']}
     incoming = {f['relative_path']: f for f in entry['files']}
@@ -252,7 +275,7 @@ def verify_current(state, q, value, *, complete=False):
 
 def publish(state, q, value, plans):
     """Archive all retired bytes durably before the first atomic replacement."""
-    from csl_resume import safe_destination, same_bytes
+    from csl_resume import safe_destination
     from csl_sync_fs import open_read, durable_replace, flush_directory, protect_fd
     from csl_sync_providers import provider_home
     from csl_transfer import publish_session_file
@@ -275,7 +298,7 @@ def publish(state, q, value, plans):
         item = next(p for p in value['plan'] if p['path'] == str(destination))
         if destination.exists():
             if same_bytes(destination, digest):
-                flush_directory(destination.parent)
+                sync_native_parents(destination.parent, root)
                 continue
             if item['old'] is None or not same_bytes(destination, item['old']['sha256']):
                 conflict(state, q, value)
@@ -295,7 +318,7 @@ def publish(state, q, value, plans):
             else:
                 if not same_bytes(destination, item['old']['sha256']): conflict(state, q, value)
                 durable_replace(temporary, destination)
-            flush_directory(destination.parent)
+            sync_native_parents(destination.parent, root)
             if not same_bytes(destination, digest): conflict(state, q, value)
         finally:
             Path(temporary).unlink(missing_ok=True)
