@@ -75,6 +75,14 @@ must echo it on its reply and on every notice; a reply for another attempt
 gives `failed`, and a notice that does not match a still-open attempt is
 refused, so a late notice never reaches a later login that reuses a caller
 request id.
+The relayed notice also carries `coordinators`: the target's coordinators from
+its registry record (at most 4, never the target; `[]` if none), the only names
+besides the target that the kit may give the device code to. On the first
+notice of an attempt the service emails `person_alert_email` (default
+luis.rueda@bizglo.com): agent, reason, request id and deadline, never the code,
+a link or the hint. Mail goes through Azure Communication Services Email
+(`alert_acs_endpoint`, `alert_sender`) with the service's managed identity, so
+no sender credential is stored; without `alert_acs_endpoint` there is no email.
 
 ## Identity kinds
 
