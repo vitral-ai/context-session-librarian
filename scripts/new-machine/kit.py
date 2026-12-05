@@ -33,6 +33,7 @@ MACHINE = ROOT / "machine.json"
 CREDS = ROOT / "machine.creds"
 SEED = ROOT / "machine.seed"
 PLAN = ROOT / "plan.json"
+JOIN_CONFIG = ROOT / "join-kit.json"
 SYSTEM_CA_BUNDLES = (Path("/etc/pki/tls/certs/ca-bundle.crt"), Path("/etc/ssl/certs/ca-certificates.crt"))
 DEPENDENCIES = ("nats-py==2.17.0", "nkeys==0.2.1", "PyNaCl==1.6.2")
 
@@ -80,7 +81,8 @@ def csl(*args, **kwargs):
 def load_plan():
     private(ROOT, directory=True)
     plan = json.loads(private(PLAN).read_text())
-    config = json.loads((KIT / "machine.json").read_text())
+    manifest = KIT / "machine.json"
+    config = json.loads((manifest if manifest.is_file() else private(JOIN_CONFIG)).read_text())
     if plan["kit"] != config:
         raise KitError("The installed machine belongs to a different kit")
     return plan
@@ -176,17 +178,20 @@ runpy.run_path({str(RELEASE / "csl")!r}, run_name="__main__")
 """
 
 
-def prepare():
+def prepare(*, archive=None, join_config=None):
     if os.path.lexists(ROOT):
-        load_plan()
-        print(public_key())
+        plan = load_plan()
+        if join_config is not None and plan["kit"] != join_config:
+            raise KitError("The installed machine belongs to a different invite")
+        if join_config is None:
+            print(public_key())
         return
     if not sys.platform.startswith("linux"):
         raise KitError("The machine kit requires Linux and systemd user services")
     codex = shutil.which("codex")
     if not codex:
         raise KitError("Install Codex and make it available on PATH")
-    config = json.loads((KIT / "machine.json").read_text())
+    config = join_config if join_config is not None else json.loads((KIT / "machine.json").read_text())
     if config["client"] == "claude" and not shutil.which("claude"):
         raise KitError("Install Claude Code and make it available on PATH")
     codex_home = Path(os.environ.get("CODEX_HOME", HOME / ".codex")).expanduser().absolute()
@@ -209,7 +214,7 @@ def prepare():
     ROOT.mkdir(mode=0o700)
     try:
         RELEASE.mkdir()
-        with tarfile.open(KIT / "csl.tar.gz") as package:
+        with tarfile.open(archive or KIT / "csl.tar.gz") as package:
             package.extractall(RELEASE, filter="data")
         subprocess.run([sys.executable, "-m", "venv", ROOT / "venv"], check=True, timeout=90)
         subprocess.run(
@@ -240,8 +245,11 @@ def prepare():
         write(ROOT / "launcher.py", launcher_source().encode())
         write(ROOT / "bin/csl", ("#!/bin/sh\nexec " +
                                shlex.join([str(PYTHON), str(ROOT / "launcher.py")]) + ' "$@"\n').encode(), 0o700)
+        if join_config is not None:
+            write_json(JOIN_CONFIG, config)
         write_json(PLAN, plan)
-        print(public_key())
+        if join_config is None:
+            print(public_key())
     except BaseException:
         shutil.rmtree(ROOT)
         raise

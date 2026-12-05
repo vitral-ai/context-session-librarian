@@ -145,7 +145,7 @@ def extract(archive, destination):
         raise BootstrapError('Could not extract the verified release archive') from None
 
 
-def bootstrap(origin, code):
+def bootstrap(origin, code, *, session=None):
     invite_id, token = split_code(code)
     endpoint = join_endpoint(origin, invite_id)
     prepared = relay_request(endpoint, {'action': 'prepare', 'token': token})
@@ -169,7 +169,7 @@ def bootstrap(origin, code):
         if not phase.is_file():
             raise BootstrapError('The invite points to a release without the join installer')
         return subprocess.run([sys.executable, phase, '--prepared'], input=json.dumps({
-            'origin': origin, 'code': code, 'prepared': prepared, 'archive': str(archive),
+            'origin': origin, 'code': code, 'prepared': prepared, 'archive': str(archive), 'session': session,
         }), text=True, check=False).returncode
 
 
@@ -177,10 +177,11 @@ def main(argv=None):
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--relay', required=True, help='Trusted HTTPS enrollment relay origin.')
+    parser.add_argument('--session', help='Adopt an existing native session UUID.')
     args = parser.parse_args(argv)
     try:
         # The opaque invite belongs on stdin, never in a child command line.
-        return bootstrap(args.relay, sys.stdin.readline(128).strip())
+        return bootstrap(args.relay, sys.stdin.readline(128).strip(), session=args.session)
     except BootstrapError as error:
         print(str(error), file=sys.stderr)
         return 1

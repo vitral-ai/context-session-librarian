@@ -15,6 +15,14 @@ def add_commands(sub):
     channel.add_argument('--remove', action='store_true')
     add_owner_options(channel)
     channel.set_defaults(func=channel_command)
+    from csl_comms_invite import add_invite
+    add_invite(actions)
+    join = actions.add_parser('join', help='Redeem an invite supplied on stdin.')
+    join.add_argument('--relay', required=True)
+    join.add_argument('--session', help='Adopt an existing native session UUID.')
+    join.set_defaults(func=join_command)
+    uninstall = actions.add_parser('uninstall', help='Remove the locally installed communication kit.')
+    uninstall.set_defaults(func=uninstall_command)
 
 
 def add_owner_options(parser):
@@ -74,3 +82,20 @@ def channel_command(args):
     print('delivery: ' + ', '.join(f'{name} {"OK" if name in ready else "failed"}' for name in (a, b)))
     if len(ready) != 2:
         raise SystemExit(3)
+
+
+def join_command(args):
+    from csl_comms_bootstrap import main
+
+    options = ['--relay', args.relay]
+    if args.session:
+        options += ['--session', args.session]
+    if code := main(options):
+        raise SystemExit(code)
+
+
+def uninstall_command(args):
+    from csl_comms_join import main
+
+    if code := main(['--uninstall']):
+        raise SystemExit(code)
