@@ -3486,6 +3486,29 @@ func TestOperatorMode(t *testing.T) {
 		}
 		check(b, a, id, "not_found")
 		call(left, "ctl.check."+a, checkRequest{ID: id}, "not_found")
+		unpublished, ackLost := randomID(), randomID()
+		record, _, err := readState[messageRecord](ctx, service.state, "message."+id)
+		if err != nil || !record.ReadyAt.After(time.Now().Add(messageAge)) {
+			t.Fatalf("channel check missing old-writer ready fence: %v, %v", record.ReadyAt, err)
+		}
+		info, err := service.stream.Info(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		record.Sequence, record.PublishFrom = 0, info.State.LastSeq+1
+		for _, fixtureID := range []string{unpublished, ackLost} {
+			record.Envelope.ID = fixtureID
+			if _, err := service.writeExpiring(ctx, "message."+fixtureID, record, 0, messageAge); err != nil {
+				t.Fatal(err)
+			}
+			if err := service.ensureMessageState(ctx, record); err != nil {
+				t.Fatal(err)
+			}
+		}
+		brokerSequence, err := service.publish(ctx, record.Envelope)
+		if err != nil {
+			t.Fatal(err)
+		}
 		admin(map[string]any{"action": "pairs", "pair_action": "deny", "a": a, "b": b})
 		for _, direction := range [][2]string{{a, b}, {b, a}} {
 			var result struct {
@@ -3498,6 +3521,23 @@ func TestOperatorMode(t *testing.T) {
 				t.Fatalf("channel denial readback: %s (%v)", raw, err)
 			}
 			check(direction[0], direction[1], randomID(), "forbidden")
+		}
+		admin(map[string]any{"action": "pairs", "pair_action": "allow", "a": a, "b": b})
+		check(a, b, unpublished, "not_found")
+		if err := service.deliveryTick(ctx); err != nil {
+			t.Fatal(err)
+		}
+		lostRecord, _, err := readState[messageRecord](ctx, service.state, "message."+ackLost)
+		if err != nil || lostRecord.Sequence != brokerSequence {
+			t.Fatalf("lost publish ACK did not recover original sequence: %+v, %v", lostRecord.Sequence, err)
+		}
+		unpublishedRecord, _, err := readState[messageRecord](ctx, service.state, "message."+unpublished)
+		if err != nil || unpublishedRecord.Sequence != 0 {
+			t.Fatalf("unpublished check crossed pair revision change: %+v, %v", unpublishedRecord.Sequence, err)
+		}
+		state, _, err := readState[messageState](ctx, service.state, "msg."+unpublished)
+		if err != nil || state.State != "dropped" {
+			t.Fatalf("invalidated unpublished check state: %q, %v", state.State, err)
 		}
 	})
 

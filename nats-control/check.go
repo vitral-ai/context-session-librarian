@@ -121,6 +121,11 @@ func (s *Service) performCheck(ctx context.Context, caller string, agent Agent, 
 		env := serviceEnvelope(req.ID, req.To, "check", "CSL delivery check.", now)
 		record = messageRecord{Envelope: env, AcceptedAt: now, ReadyAt: now,
 			CheckCaller: caller, CheckPairRevision: req.pairRevision}
+		if req.pairRevision != 0 {
+			// Older writers skip future-ready records. Only a writer that
+			// understands the exact pair fence may recover this publication.
+			record.ReadyAt = time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC)
+		}
 		revision, err = s.writeExpiring(ctx, key, record, 0, messageAge)
 		if err != nil {
 			return nil, err

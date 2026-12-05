@@ -760,7 +760,8 @@ func (s *Service) deliveryTick(ctx context.Context) error {
 	var dueRecipients []string
 	for _, entry := range entries {
 		env := entry.record.Envelope
-		if entry.record.Sequence != 0 || !entry.record.HeldUntil.IsZero() || entry.record.ReadyAt.After(now) {
+		if entry.record.Sequence != 0 || !entry.record.HeldUntil.IsZero() ||
+			(entry.record.CheckPairRevision == 0 && entry.record.ReadyAt.After(now)) {
 			continue
 		}
 		if sequence, exists := batched[env.ID]; exists {
@@ -836,7 +837,7 @@ func (s *Service) deliveryTick(ctx context.Context) error {
 				return err
 			}
 		}
-		if entry.record.ReadyAt.Equal(entry.record.AcceptedAt) {
+		if entry.record.CheckPairRevision != 0 || entry.record.ReadyAt.Equal(entry.record.AcceptedAt) {
 			if env.Kind == "system" || entry.record.CheckCaller != "" || entry.record.TeamWait || !entry.record.TeamSlot.IsZero() {
 				if err := s.recordServiceMessage(ctx, env); err != nil {
 					return err
