@@ -29,6 +29,13 @@ runbook, with checksummed source archives, locally generated machine keys and
 user-service setup for approved agent/coordinator pairs. Live issuance remains
 subject to owner approval and the separately deployed requester ACLs.
 
+Inherited #346/#348 update the optional Codex approver's person handoff to a
+separate plain-browser profile. Profile identity and nesting are checked before
+launch; the device-code page is created exclusively with mode 0600 in a fresh
+private directory, without following symlinks. The secrets kit allows a short
+completion grace after person handoff. #347 renews NATS receiver credentials
+before attaching the inbox.
+
 Upgrade from the exact archive with the original retained prefix. Check the exact
 installed version and binding/workspace/Resume help. v0.5.21 remains superseded;
 Host integration, Spanish installation annex and rollout are coordinated separately.
