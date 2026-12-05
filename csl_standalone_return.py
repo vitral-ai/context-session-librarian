@@ -65,8 +65,12 @@ def capture(state, q, manifest):
         if error.code != 'writer_checkpoint_limit': raise
 
 
-def prepare(state, registry, q, target):
-    """Admit an unchanged, provably retired target; never adopt an arbitrary file."""
+def inspect_retirement(state, registry, q, target):
+    """Observe retirement eligibility under the native lock; persist nothing.
+
+    The caller supplies read-only state/Registry adapters for a preflight. This
+    validates local retirement, not incoming package ancestry or new authority.
+    """
     from csl_standalone_writer import binding, handoff, manifest_entry, probe, validate, canonical_uuid
     from csl_sync_writer import check_fence, profile_binding
     local = state.session(q['provider'], q['native_id'])
@@ -105,8 +109,13 @@ def prepare(state, registry, q, target):
     if receipt['state'] != 'acquired':
         raise SyncError('native_destination_conflict')
     probe(state, prior)
-    value = dict(schema_version=1, binding=binding(q), retired=proof,
-                 prior_receipt=receipt, target=str(target), acquired=None, plan=None, conflict=False)
+    return dict(schema_version=1, binding=binding(q), retired=proof,
+                prior_receipt=receipt, target=str(target), acquired=None, plan=None, conflict=False)
+
+
+def prepare(state, registry, q, target):
+    """Persist the admitted return plan before any acquisition."""
+    value = inspect_retirement(state, registry, q, target)
     save(return_path(state, q), value)
     return value
 
