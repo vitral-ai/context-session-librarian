@@ -56,6 +56,7 @@ func run() (string, error) {
 	unprovisioned := flag.String("unprovisioned-machines", "", "comma-separated machines without provisioning, where the owner delegate may issue credentials")
 	rebindMachines := flag.String("rebind-machines", "", "comma-separated destination machine handlers verified for rebind")
 	provisionCreds := flag.String("provision-credentials", "", "scoped machine provisioning RPC credential")
+	commsJoinCreds := flag.String("comms-join-credentials", "", "scoped control responder credential for the private comms join relay")
 	ownerDelegate := flag.String("owner-delegate", "", "registered orchestrator on the scoped delegated admin subject")
 	disableDeliveryExpiry := flag.Bool("disable-delivery-expiry", false, "keep handoff RPCs active while deferring published-message expiry")
 	telemetryHelper := flag.String("machine-telemetry-helper", "", "absolute path to the node-local machine metrics publisher")
@@ -226,6 +227,26 @@ func run() (string, error) {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if *commsJoinCreds != "" {
+		if config.VerifyPairs == nil || config.EraseTenant != "" || *commsJoinCreds == *creds || *commsJoinCreds == *provisionCreds {
+			return *tenant, errors.New("comms join requires its own credential and pair verification")
+		}
+		if err := verifyCredentialAccount(*commsJoinCreds, *account); err != nil {
+			return *tenant, err
+		}
+		joinOpts := []nats.Option{nats.Name("csl-control-comms-join"), nats.UserCredentials(*commsJoinCreds),
+			nats.Timeout(5 * time.Second), nats.IgnoreDiscoveredServers()}
+		if *ca != "" {
+			joinOpts = append(joinOpts, nats.RootCAs(*ca))
+		}
+		join, err := nats.Connect(*broker, joinOpts...)
+		if err != nil {
+			return *tenant, errors.New("unable to configure the private comms join responder")
+		}
+		defer join.Close()
+		config.CommsJoinConn = join
+		config.EnableCommsEnrollment = true
+	}
 	service, err := control.Open(ctx, conn, config)
 	if err != nil {
 		return *tenant, err

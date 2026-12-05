@@ -54,18 +54,19 @@ type Envelope struct {
 }
 
 type messageRecord struct {
-	Envelope         Envelope         `json:"envelope"`
-	Fingerprint      string           `json:"fingerprint,omitempty"`
-	AcceptedAt       time.Time        `json:"accepted_at"`
-	ReadyAt          time.Time        `json:"ready_at"`
-	Sequence         uint64           `json:"sequence,omitempty"`
-	PublishFrom      uint64           `json:"publish_from,omitempty"`
-	HeldUntil        time.Time        `json:"held_until,omitzero"`
-	HeldApproval     *approvalRequest `json:"held_approval,omitempty"`
-	OnboardKey       string           `json:"onboard_key,omitempty"`
-	OnboardAbandoned bool             `json:"onboard_abandoned,omitempty"`
-	CheckCaller      string           `json:"check_caller,omitempty"`
-	TeamSlot         time.Time        `json:"team_slot,omitzero"`
+	Envelope          Envelope         `json:"envelope"`
+	Fingerprint       string           `json:"fingerprint,omitempty"`
+	AcceptedAt        time.Time        `json:"accepted_at"`
+	ReadyAt           time.Time        `json:"ready_at"`
+	Sequence          uint64           `json:"sequence,omitempty"`
+	PublishFrom       uint64           `json:"publish_from,omitempty"`
+	HeldUntil         time.Time        `json:"held_until,omitzero"`
+	HeldApproval      *approvalRequest `json:"held_approval,omitempty"`
+	OnboardKey        string           `json:"onboard_key,omitempty"`
+	OnboardAbandoned  bool             `json:"onboard_abandoned,omitempty"`
+	CheckCaller       string           `json:"check_caller,omitempty"`
+	CheckPairRevision uint64           `json:"check_pair_revision,omitempty"`
+	TeamSlot          time.Time        `json:"team_slot,omitzero"`
 
 	TeamOffline   map[string]time.Time `json:"team_offline,omitempty"`
 	TeamStillOnly bool                 `json:"team_still_only,omitempty"`

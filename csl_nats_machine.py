@@ -861,7 +861,7 @@ class Machine:
 
     def inspect(self, name):
         """Local facts about one agent: no secrets, no message content."""
-        from csl_bridge_claude_notify import endpoint as live_endpoint, owned_json
+        from csl_bridge_claude_notify import endpoint as live_endpoint, owned_json, session_directory
 
         raw = read_private(self.receivers.path)
         configured = raw['agents'].get(name)
@@ -874,6 +874,7 @@ class Machine:
         if configured.get('cli') == 'claude':
             profile = Path(configured['claude_config']).expanduser()
             home = Path(configured['mailbox_home']).expanduser()
+            result['claude_config'] = str(profile)
             try:
                 live = live_endpoint(profile, session, missing_ok=True)
             except (BridgeError, OSError, ValueError):
@@ -881,6 +882,8 @@ class Machine:
             if live:
                 record = live[0]
                 result.update(process='live', cwd=record.get('cwd') if isinstance(record.get('cwd'), str) else None)
+            if not result['cwd']:
+                result['cwd'] = session_directory(profile, session)
             others = []
             for path in (profile / 'sessions').glob('*.json'):
                 try:
@@ -896,6 +899,9 @@ class Machine:
             value = claude_settings(profile / 'settings.json').get('crossSessionInbound')
             result['cross_session'] = value if isinstance(value, str) else None
         else:
+            runtime_path = getattr(self.connector, 'runtime_path', None)
+            if runtime_path:
+                result['runtime_socket'] = str(runtime_path)
             try:
                 thread = self.connector.ready().call('thread/read', {'threadId': session, 'includeTurns': False},
                                                      timeout=1)['thread']

@@ -24,6 +24,8 @@ def add_commands(sub):
     join.set_defaults(func=join_command)
     uninstall = actions.add_parser('uninstall', help='Remove the locally installed communication kit.')
     uninstall.set_defaults(func=uninstall_command)
+    from csl_comms_status import add_status_and_fix
+    add_status_and_fix(actions)
 
 
 def add_owner_options(parser):

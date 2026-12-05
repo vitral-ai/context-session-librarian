@@ -2,6 +2,7 @@ package control
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -57,6 +58,15 @@ type adminRequest struct {
 }
 
 func (s *Service) admin(ctx context.Context, body []byte) (response any, err error) {
+	var header struct{ Action string }
+	if json.Unmarshal(body, &header) == nil {
+		switch header.Action {
+		case "comms-invite":
+			return s.createCommsInvite(ctx, body, "owner")
+		case "comms-reissue":
+			return s.reissueCommsCredential(ctx, body)
+		}
+	}
 	return s.adminAs(ctx, body, "owner")
 }
 
@@ -70,6 +80,8 @@ func (s *Service) adminAs(ctx context.Context, body []byte, actor string) (respo
 			"action", request.Action, "agent", request.Name, "target_tenant", request.Tenant, "notices_to", request.NoticesTo, "success", err == nil, "at", s.clock().UTC())
 	}()
 	switch request.Action {
+	case "comms-channel-check":
+		return s.commsChannelCheck(ctx, request.From, request.To, request.ID)
 	case "check":
 		return s.performCheck(ctx, "owner", Agent{}, checkRequest{ID: request.ID, To: request.To, Machine: request.Machine})
 	case "drain":

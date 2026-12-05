@@ -95,11 +95,19 @@ func TestOperatorMode(t *testing.T) {
 		KeyValue: service.state, started: make(chan struct{}, 2), release: make(chan struct{}),
 		filters: []string{"message.*"},
 	}
+	service.config.CommsJoinConn = fixtureConnect(t, url, "fixture-join-control",
+		fixtureCredentials(t, account, "fixture-join-control",
+			[]string{"_INBOX.csl.vi.csl-control.comms.join.*.>"},
+			[]string{"csl.vi.comms.join.*"}))
 	deliveryGate := &conversationReadGate{
 		KeyValue: readGate, started: make(chan struct{}, 1), release: make(chan struct{}),
 		filters: []string{"message.*", "msg.*"},
 	}
-	service.state = deliveryGate
+	statusGate := &conversationReadGate{
+		KeyValue: deliveryGate, started: make(chan struct{}, 1), release: make(chan struct{}),
+		filters: []string{"agent.*", "revoked.*", "credential.*.*", "session.*"},
+	}
+	service.state = statusGate
 	if _, err := service.Subscribe(); err != nil {
 		t.Fatal(err)
 	}
@@ -2732,6 +2740,82 @@ func TestOperatorMode(t *testing.T) {
 		if raw := check(map[string]any{"action": "status"}, ""); !strings.Contains(string(raw), "delegated-worker-a") {
 			t.Fatalf("delegated status does not list the fleet: %s", raw)
 		}
+		t.Run("CommsStatusIdentityFence", func(t *testing.T) {
+			request := map[string]any{"action": "comms-status"}
+			check(request, "")
+			for _, change := range []string{"rebind", "revoke"} {
+				t.Run(change, func(t *testing.T) {
+					payload, err := json.Marshal(request)
+					if err != nil {
+						t.Fatal(err)
+					}
+					statusGate.enabled.Store(true)
+					defer statusGate.enabled.Store(false)
+					readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+					defer cancel()
+					type reply struct {
+						message *nats.Msg
+						err     error
+					}
+					done := make(chan reply, 1)
+					go func() {
+						message, err := delegate.RequestWithContext(readCtx, subject, payload)
+						done <- reply{message, err}
+					}()
+					select {
+					case <-statusGate.started:
+					case <-readCtx.Done():
+						t.Fatal("delegated status did not reach its scan")
+					}
+
+					const caller = "comms-orchestrator"
+					var restore func() error
+					func() {
+						service.mu.Lock()
+						defer service.mu.Unlock()
+						if change == "revoke" {
+							key := "revoked." + caller
+							_, err := service.writeExpiring(ctx, key, revocation{Blocked: true}, 0, messageAge)
+							if err != nil {
+								t.Fatal(err)
+							}
+							restore = func() error { return service.state.Delete(ctx, key) }
+							return
+						}
+						key := "agent." + caller
+						original, revision, err := readState[Agent](ctx, service.state, key)
+						if err != nil {
+							t.Fatal(err)
+						}
+						changed := original
+						changed.RebindID = randomID()
+						if err := writeState(ctx, service.state, key, changed, revision); err != nil {
+							t.Fatal(err)
+						}
+						restore = func() error {
+							_, revision, err := readState[Agent](ctx, service.state, key)
+							if err != nil {
+								return err
+							}
+							return writeState(ctx, service.state, key, original, revision)
+						}
+					}()
+					defer func() {
+						service.mu.Lock()
+						defer service.mu.Unlock()
+						if err := restore(); err != nil {
+							t.Error(err)
+						}
+					}()
+					statusGate.release <- struct{}{}
+					result := <-done
+					if result.err != nil {
+						t.Fatal(result.err)
+					}
+					assertResponseCode(t, result.message.Data, "forbidden")
+				})
+			}
+		})
 		t.Run("RoleInPlace", func(t *testing.T) {
 			const lead, member = "role-change-lead", "role-change-member"
 			leadConn := register(lead, "worker")
@@ -3450,6 +3534,97 @@ func TestOperatorMode(t *testing.T) {
 		}
 	})
 
+	t.Run("CommsChannelCheck", func(t *testing.T) {
+		service.mu.Lock()
+		originalVerify := service.config.VerifyPairs
+		service.config.VerifyPairs = func(context.Context, []PairReadback) error { return nil }
+		service.mu.Unlock()
+		defer func() {
+			service.mu.Lock()
+			service.config.VerifyPairs = originalVerify
+			service.mu.Unlock()
+		}()
+		const a, b = "check-channel-a", "check-channel-b"
+		left, right := register(a, "worker"), register(b, "worker")
+		check := func(from, to, id, code string) []byte {
+			return call(owner, "ctl.admin.owner", adminRequest{Action: "comms-channel-check", From: from, To: to, ID: id}, code)
+		}
+		id, reverse := randomID(), randomID()
+		check(a, b, id, "forbidden")
+		check(b, a, reverse, "forbidden")
+		admin(map[string]any{"action": "pairs", "pair_action": "allow", "a": a, "b": b})
+		for _, probe := range []struct {
+			from, to, id string
+			conn         *nats.Conn
+		}{{a, b, id, right}, {b, a, reverse, left}} {
+			check(probe.from, probe.to, probe.id, "")
+			for _, stage := range []string{"delivered", "acked"} {
+				call(probe.conn, "ctl.receipt."+probe.to, sendResult{probe.id, stage}, "")
+			}
+			call(probe.conn, "ctl.check_result."+probe.to, map[string]string{"id": probe.id, "state": "replied"}, "")
+			var receipt checkReceipt
+			raw := check(probe.from, probe.to, probe.id, "")
+			if err := json.Unmarshal(raw, &receipt); err != nil || receipt.State != "replied" {
+				t.Fatalf("channel receipt: %s (%v)", raw, err)
+			}
+		}
+		check(b, a, id, "not_found")
+		call(left, "ctl.check."+a, checkRequest{ID: id}, "not_found")
+		unpublished, ackLost := randomID(), randomID()
+		record, _, err := readState[messageRecord](ctx, service.state, "message."+id)
+		if err != nil || !record.ReadyAt.After(time.Now().Add(messageAge)) {
+			t.Fatalf("channel check missing old-writer ready fence: %v, %v", record.ReadyAt, err)
+		}
+		info, err := service.stream.Info(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		record.Sequence, record.PublishFrom = 0, info.State.LastSeq+1
+		for _, fixtureID := range []string{unpublished, ackLost} {
+			record.Envelope.ID = fixtureID
+			if _, err := service.writeExpiring(ctx, "message."+fixtureID, record, 0, messageAge); err != nil {
+				t.Fatal(err)
+			}
+			if err := service.ensureMessageState(ctx, record); err != nil {
+				t.Fatal(err)
+			}
+		}
+		brokerSequence, err := service.publish(ctx, record.Envelope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		admin(map[string]any{"action": "pairs", "pair_action": "deny", "a": a, "b": b})
+		for _, direction := range [][2]string{{a, b}, {b, a}} {
+			var result struct {
+				From, To         string
+				Allowed, Pending bool
+			}
+			raw := check(direction[0], direction[1], "", "")
+			if err := json.Unmarshal(raw, &result); err != nil || result.From != direction[0] ||
+				result.To != direction[1] || result.Allowed || result.Pending {
+				t.Fatalf("channel denial readback: %s (%v)", raw, err)
+			}
+			check(direction[0], direction[1], randomID(), "forbidden")
+		}
+		admin(map[string]any{"action": "pairs", "pair_action": "allow", "a": a, "b": b})
+		check(a, b, unpublished, "not_found")
+		if err := service.deliveryTick(ctx); err != nil {
+			t.Fatal(err)
+		}
+		lostRecord, _, err := readState[messageRecord](ctx, service.state, "message."+ackLost)
+		if err != nil || lostRecord.Sequence != brokerSequence {
+			t.Fatalf("lost publish ACK did not recover original sequence: %+v, %v", lostRecord.Sequence, err)
+		}
+		unpublishedRecord, _, err := readState[messageRecord](ctx, service.state, "message."+unpublished)
+		if err != nil || unpublishedRecord.Sequence != 0 {
+			t.Fatalf("unpublished check crossed pair revision change: %+v, %v", unpublishedRecord.Sequence, err)
+		}
+		state, _, err := readState[messageState](ctx, service.state, "msg."+unpublished)
+		if err != nil || state.State != "dropped" {
+			t.Fatalf("invalidated unpublished check state: %q, %v", state.State, err)
+		}
+	})
+
 	t.Run("DeliveryCheck", func(t *testing.T) {
 		coordinator := register("check-orch", "orchestrator")
 		worker := register("check-worker", "worker")
@@ -3850,6 +4025,106 @@ func TestOperatorMode(t *testing.T) {
 		}
 	})
 
+	t.Run("CommsReissue", func(t *testing.T) {
+		service.mu.Lock()
+		originalClock := service.clock
+		service.clock = time.Now
+		service.mu.Unlock()
+		defer func() {
+			service.mu.Lock()
+			service.clock = originalClock
+			service.mu.Unlock()
+		}()
+		const name = "expired-credential-fixture"
+		body := admin(map[string]any{"action": "register", "name": name, "role": "worker", "cli": "codex", "machine": "fixture"})
+		var old credentials
+		if err := json.Unmarshal(body, &old); err != nil {
+			t.Fatal(err)
+		}
+		claims, err := jwt.DecodeUserClaims(old.JWT)
+		if err != nil {
+			t.Fatal(err)
+		}
+		current, revision, err := readState[Agent](ctx, service.state, "agent."+name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		consumer, err := service.stream.Consumer(ctx, "agent-"+name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		before, err := consumer.Info(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		local, err := nkeys.CreateUser()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer local.Wipe()
+		public, err := local.PublicKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := commsReissueRequest{Action: "comms-reissue", ID: randomID(), Name: name,
+			Machine: "fixture", PublicKey: public, ExpiredJWT: old.JWT}
+		payload := strings.Join([]string{"csl-comms-reissue-v1", "vi", req.ID, name, req.Machine, claims.Subject, public}, "\n")
+		signed, err := local.Sign([]byte(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Proof = base64.StdEncoding.EncodeToString(signed)
+		subject := "csl.vi.ctl.admin.owner"
+		assertResponseCode(t, fixtureRequest(t, ctx, owner, subject, req), "forbidden")
+		service.mu.Lock()
+		service.clock = func() time.Time { return old.ExpiresAt.Add(time.Second) }
+		service.mu.Unlock()
+		bad := req
+		bad.Proof = ""
+		assertResponseCode(t, fixtureRequest(t, ctx, owner, subject, bad), "forbidden")
+		assertResponseCode(t, fixtureRequest(t, ctx, peer, "csl.vi.ctl.admin.worker-a", req), "forbidden")
+		var issued struct {
+			JWT       string
+			ExpiresAt time.Time `json:"expires_at"`
+		}
+		var firstJWT string
+		for attempt := range 2 {
+			result := fixtureRequest(t, ctx, owner, subject, req)
+			assertResponseCode(t, result, "")
+			if err := json.Unmarshal(result, &issued); err != nil || issued.JWT == "" ||
+				!issued.ExpiresAt.Equal(old.ExpiresAt.Add(credentialLifetime+time.Second)) {
+				t.Fatal("reissue did not return the scoped JWT and anchored expiration")
+			}
+			if bytes.Contains(result, []byte(`"seed"`)) {
+				t.Fatal("reissue returned a seed")
+			}
+			updated, err := jwt.DecodeUserClaims(issued.JWT)
+			if err != nil || updated.Subject != public || updated.Name != name {
+				t.Fatal("reissue JWT identity mismatch")
+			}
+			stamp, _, err := readState[time.Time](ctx, service.state, "credential_issued."+name+"."+public)
+			if err != nil || stamp.Unix() != updated.IssuedAt {
+				t.Fatal("issuance marker does not match the signed IAT")
+			}
+			if attempt == 0 {
+				firstJWT = issued.JWT
+				// Model a crash after writing the issuance marker and before
+				// writing the credential expiration marker.
+				if err := service.state.Delete(ctx, "credential."+name+"."+public); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(time.Second)
+			} else if issued.JWT != firstJWT {
+				t.Fatal("reissue replay replaced the signed JWT")
+			}
+		}
+		_, afterRevision, err := readState[Agent](ctx, service.state, "agent."+name)
+		after, consumerErr := consumer.Info(ctx)
+		if err != nil || afterRevision != revision || consumerErr != nil || !after.Created.Equal(before.Created) ||
+			current.Machine != req.Machine {
+			t.Fatal("reissue changed registration or durable creation")
+		}
+	})
 	t.Run("MessageSnapshot", func(t *testing.T) {
 		const count = 512
 		want := make(map[string]uint64, count)
@@ -3915,6 +4190,238 @@ func TestOperatorMode(t *testing.T) {
 		}
 		if len(want) != 0 {
 			t.Fatalf("snapshot missed %d records", len(want))
+		}
+	})
+	t.Run("CommsInvite", func(t *testing.T) {
+		service.mu.Lock()
+		previousClock := service.clock
+		service.clock = time.Now
+		service.mu.Unlock()
+		defer func() {
+			service.mu.Lock()
+			service.clock = previousClock
+			service.mu.Unlock()
+		}()
+		register("invite-peer", "worker")
+		id := randomID()
+		token := strings.Repeat("32", 32)
+		tokenHash := fmt.Sprintf("%x", sha256.Sum256(bytes.Repeat([]byte{0x32}, 32)))
+		request := commsInviteRequest{
+			Action: "comms-invite", TokenSHA256: tokenHash,
+			commsInvitePlan: commsInvitePlan{ID: id, Machine: "fixture-new", Name: "invite-worker",
+				CLI: "codex", Channels: []string{"invite-peer"}, Coordinator: "sender", ReleaseSHA256: strings.Repeat("a", 64)},
+		}
+		invite := fixtureRequest(t, ctx, owner, "csl.vi.ctl.admin.owner", request)
+		var initial commsInviteReply
+		if err := json.Unmarshal(invite, &initial); err != nil || initial.State != "prepared" ||
+			initial.Name != request.Name || !slices.Equal(initial.Channels, request.Channels) ||
+			initial.ReleaseSHA256 != request.ReleaseSHA256 || time.Until(initial.ExpiresAt) < 29*time.Minute {
+			t.Fatalf("invalid invitation: %s (%v)", invite, err)
+		}
+		if replay := fixtureRequest(t, ctx, owner, "csl.vi.ctl.admin.owner", request); !bytes.Equal(invite, replay) {
+			t.Fatalf("owner replay changed the invite: %s", replay)
+		}
+		changed := request
+		changed.Machine = "different-machine"
+		assertResponseCode(t, fixtureRequest(t, ctx, owner, "csl.vi.ctl.admin.owner", changed), "forbidden")
+		assertResponseCode(t, fixtureRequest(t, ctx, peer, "csl.vi.ctl.admin.worker-a", request), "forbidden")
+		subject := "csl.vi.comms.join." + id
+		inboxName := "csl-control.comms.join." + id
+		relay := fixtureConnect(t, url, inboxName, fixtureCredentials(t, account, "fixture-join-relay",
+			[]string{subject}, []string{"_INBOX.csl.vi." + inboxName + ".>"}))
+		prepare := commsJoinRequest{Action: "prepare", Token: token}
+		if reply := fixtureRequest(t, ctx, relay, subject, prepare); !bytes.Equal(invite, reply) {
+			t.Fatalf("prepare changed the invite: %s", reply)
+		}
+		assertResponseCode(t, fixtureRequest(t, ctx, relay, subject,
+			commsJoinRequest{Action: "prepare", Token: strings.Repeat("00", 32)}), "forbidden")
+		assertResponseCode(t, fixtureRequest(t, ctx, relay, subject,
+			map[string]any{"action": "prepare", "token": token, "channels": []string{"invite-peer"}}), "invalid")
+		machineKey, err := nkeys.CreateUser()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer machineKey.Wipe()
+		agentKey, err := nkeys.CreateUser()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer agentKey.Wipe()
+		claim := func(inviteID, session string) commsJoinRequest {
+			t.Helper()
+			machine, _ := machineKey.PublicKey()
+			agent, _ := agentKey.PublicKey()
+			payload := []byte(strings.Join([]string{"csl-comms-join-v1", inviteID, session, machine, agent}, "\n"))
+			ms, err := machineKey.Sign(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			as, err := agentKey.Sign(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return commsJoinRequest{Action: "claim", Token: token,
+				commsJoinBinding: commsJoinBinding{session, machine, agent},
+				MachineProof:     base64.StdEncoding.EncodeToString(ms), AgentProof: base64.StdEncoding.EncodeToString(as)}
+		}
+		first := claim(id, randomID())
+		bad := first
+		bad.AgentProof = bad.MachineProof
+		assertResponseCode(t, fixtureRequest(t, ctx, relay, subject, bad), "forbidden")
+		claimed := fixtureRequest(t, ctx, relay, subject, first)
+		var final commsInviteReply
+		if err := json.Unmarshal(claimed, &final); err != nil || final.State != "claimed" || !final.ExpiresAt.Equal(initial.ExpiresAt) {
+			t.Fatalf("claim response: %s (%v)", claimed, err)
+		}
+		if replay := fixtureRequest(t, ctx, relay, subject, first); !bytes.Equal(claimed, replay) {
+			t.Fatalf("claim replay changed result: %s", replay)
+		}
+		assertResponseCode(t, fixtureRequest(t, ctx, relay, subject, claim(id, randomID())), "forbidden")
+		service.mu.Lock()
+		originalVerify := service.config.VerifyPairs
+		service.config.VerifyPairs = func(context.Context, []PairReadback) error { return nil }
+		service.config.EnableCommsEnrollment = true
+		service.mu.Unlock()
+		defer func() {
+			service.mu.Lock()
+			service.config.EnableCommsEnrollment = false
+			service.config.VerifyPairs = originalVerify
+			service.mu.Unlock()
+			for _, key := range []string{"agent." + request.Name, "pair.invite-peer." + request.Name, "pair." + request.Name + ".invite-peer"} {
+				if err := service.state.Delete(ctx, key); err != nil {
+					t.Error(err)
+				}
+			}
+		}()
+		read := func(expected string) commsEnrollmentResult {
+			t.Helper()
+			raw := fixtureRequest(t, ctx, relay, subject, first)
+			assertResponseCode(t, raw, "")
+			var result commsEnrollmentResult
+			if err := json.Unmarshal(raw, &result); err != nil || result.State != expected ||
+				result.commsJoinBinding != first.commsJoinBinding || result.TestID == "" {
+				t.Fatalf("invalid enrollment result state or binding, err=%v", err)
+			}
+			return result
+		}
+		issued := read("enrolling")
+		machine, err := jwt.DecodeUserClaims(issued.MachineJWT)
+		if err != nil || machine.Subject != first.MachineKey || len(machine.Pub.Allow) != 0 ||
+			!slices.Equal(machine.Sub.Allow, []string{"csl.vi.adapter.fixture-new.provision"}) ||
+			machine.Resp == nil || machine.Resp.MaxMsgs != 1 {
+			t.Fatal("machine JWT did not have exact responder scope")
+		}
+		if replay := read("enrolling"); replay.AgentJWT != issued.AgentJWT || replay.MachineJWT != issued.MachineJWT ||
+			replay.TestID != issued.TestID {
+			t.Fatal("exact enrollment retry changed the credentials or witness")
+		}
+		seed, err := agentKey.Seed()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer clear(seed)
+		joined := fixtureConnect(t, url, request.Name, credentials{JWT: issued.AgentJWT, Seed: string(seed)})
+		receiptSubject := "csl.vi.ctl.receipt." + request.Name
+		assertResponseCode(t, fixtureRequest(t, ctx, joined, receiptSubject,
+			map[string]string{"id": issued.TestID, "state": "delivered"}), "")
+		assertResponseCode(t, fixtureRequest(t, ctx, joined, receiptSubject,
+			map[string]string{"id": issued.TestID, "state": "acked"}), "forbidden")
+		signature, err := agentKey.Sign([]byte("csl-onboard:" + issued.TestID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertResponseCode(t, fixtureRequest(t, ctx, joined, receiptSubject,
+			map[string]string{"id": issued.TestID, "state": "acked", "proof": base64.StdEncoding.EncodeToString(signature)}), "")
+		read("connected")
+		read("connected")
+		for _, endpoints := range [][2]string{{request.Name, "invite-peer"}, {"invite-peer", request.Name}, {request.Name, "sender"}} {
+			allowed, _, _, err := service.pairAllowed(ctx, endpoints[0], endpoints[1])
+			if err != nil || allowed != (endpoints[1] != "sender") {
+				t.Fatalf("channel scope mismatch for %v: %t, %v", endpoints, allowed, err)
+			}
+		}
+		create := func(inviteID, machine, name string) string {
+			t.Helper()
+			other := request
+			other.ID, other.Machine, other.Name = inviteID, machine, name
+			assertResponseCode(t, fixtureRequest(t, ctx, owner, "csl.vi.ctl.admin.owner", other), "")
+			return "csl.vi.comms.join." + inviteID
+		}
+		relayFor := func(inviteID, target string) *nats.Conn {
+			t.Helper()
+			name := "csl-control.comms.join." + inviteID
+			return fixtureConnect(t, url, name, fixtureCredentials(t, account, "fixture-retry-relay",
+				[]string{target}, []string{"_INBOX.csl.vi." + name + ".>"}))
+		}
+		const recoveryMachine = "fixture-join-recovery"
+		oldID := randomID()
+		oldSubject := create(oldID, recoveryMachine, "invite-recovery-old")
+		oldRelay := relayFor(oldID, oldSubject)
+		assertResponseCode(t, fixtureRequest(t, ctx, oldRelay, oldSubject, claim(oldID, first.Session)), "forbidden")
+		reservation, revision, err := readState[commsMachineReservation](ctx, service.state, "comms-machine."+recoveryMachine)
+		if err != nil || reservation.Committed || reservation.InviteID != oldID {
+			t.Fatalf("expected only an uncommitted reservation: %v", err)
+		}
+		if _, _, err := readState[Agent](ctx, service.state, "agent.invite-recovery-old"); !errors.Is(err, jetstream.ErrKeyNotFound) {
+			t.Fatalf("refused claim left an agent registration: %v", err)
+		}
+		newID := randomID()
+		newSubject := create(newID, recoveryMachine, "invite-recovery-new")
+		newRelay := relayFor(newID, newSubject)
+		newClaim := claim(newID, randomID())
+		assertResponseCode(t, fixtureRequest(t, ctx, newRelay, newSubject, newClaim), "forbidden")
+		service.mu.Lock()
+		originalClock := service.clock
+		service.clock = func() time.Time { return reservation.ExpiresAt }
+		service.mu.Unlock()
+		defer func() {
+			service.mu.Lock()
+			service.clock = originalClock
+			service.mu.Unlock()
+		}()
+		assertResponseCode(t, fixtureRequest(t, ctx, relay, subject, first), "forbidden")
+		assertResponseCode(t, fixtureRequest(t, ctx, oldRelay, oldSubject, claim(oldID, first.Session)), "forbidden")
+		freshID := randomID()
+		freshSubject := create(freshID, recoveryMachine, "invite-recovery-fresh")
+		freshRelay := relayFor(freshID, freshSubject)
+		assertResponseCode(t, fixtureRequest(t, ctx, freshRelay, freshSubject, claim(freshID, randomID())), "")
+		recovered, currentRevision, err := readState[commsMachineReservation](ctx, service.state, "comms-machine."+recoveryMachine)
+		if err != nil || !recovered.Committed || recovered.InviteID != freshID || currentRevision <= revision {
+			t.Fatalf("fresh invite did not commit the exact replacement: %v", err)
+		}
+		conflictID := randomID()
+		conflictSubject := create(conflictID, request.Machine, "invite-existing-machine")
+		conflictRelay := relayFor(conflictID, conflictSubject)
+		assertResponseCode(t, fixtureRequest(t, ctx, conflictRelay, conflictSubject, claim(conflictID, randomID())), "forbidden")
+	})
+	t.Run("CommsStatus", func(t *testing.T) {
+		const name, machine = "status-expired-agent", "status-host"
+		admin(map[string]any{"action": "register", "name": name, "role": "worker", "cli": "codex", "machine": machine})
+		session := randomID()
+		if err := writeState(ctx, service.state, "session."+session, name, 0); err != nil {
+			t.Fatal(err)
+		}
+		request := map[string]string{"action": "comms-status", "machine": machine}
+		assertResponseCode(t, fixtureRequest(t, ctx, peer, "csl.vi.ctl.admin.worker-a", request), "forbidden")
+		read := func() commsStatusAgent {
+			t.Helper()
+			raw := fixtureRequest(t, ctx, owner, "csl.vi.ctl.admin.owner", request)
+			var result struct{ Agents []commsStatusAgent }
+			if err := json.Unmarshal(raw, &result); err != nil || len(result.Agents) != 1 {
+				t.Fatalf("unexpected machine status: %s, %v", raw, err)
+			}
+			return result.Agents[0]
+		}
+		row := read()
+		if row.Name != name || row.CredentialState != "current_issuance" || !row.ConsumerPresent ||
+			!slices.Equal(row.Sessions, []string{session}) {
+			t.Fatalf("unexpected status row: %+v", row)
+		}
+		if _, err := service.writeExpiring(ctx, "revoked."+name, revocation{Blocked: true}, 0, messageAge); err != nil {
+			t.Fatal(err)
+		}
+		if row := read(); row.CredentialState != "revoked" {
+			t.Fatalf("revoked agent missing from status: %+v", row)
 		}
 	})
 }
