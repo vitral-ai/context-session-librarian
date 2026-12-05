@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from test_sync_mutation import request
 from csl_sync_state import SyncError, State, private_json
@@ -114,6 +114,53 @@ class CancelCheckpointTests(unittest.TestCase):
             with self.assertRaises(SyncError):
                 cancel.completed_release(state, self.intent())
 
+    def test_lost_cancel_ack_recovers_exact_receipt_without_second_post_or_fence_write(self):
+        with tempfile.TemporaryDirectory() as directory, closing(State(Path(directory) / 'profile')) as state:
+            state.set('device_id', self.release['source_device_id'])
+            state.set('settings', {'endpoint': 'https://registry.invalid/session-registry/v1'})
+            release = cancel.writer.binding(self.release)
+            private_json(state.root / 'standalone-writer' / (release['request_id']+'-release.json'),
+                         dict(binding=release, state='complete'), durable=True)
+            q = dict(schema_version=1, action='cancel', intent=self.intent(),
+                authorization='opaque.payload.signature', source_stopped_proof=self.proof,
+                expected_watch_pid=123, expected_watch_birth=['fixture'])
+            digest = stopped_checkpoint(self.proof, release)[1]
+            rc = self.intent() | dict(cancel_sha256=cancel.writer.manifest_digest(self.intent()),
+                state='canceled', restored_device_id=self.release['source_device_id'], restored_generation=4,
+                source_stopped_proof_sha256=digest, target_terminal_evidence_sha256='f'*64,
+                workspace_preparation_sha256='0'*64, evidence_kind='target_terminal_v1')
+            registry = Mock()
+            def lost_ack(method, path, **options):
+                saved = cancel.read_private_json(cancel.recovery_path(state, self.intent()))
+                self.assertEqual(saved['binding']['source_stopped_proof_sha256'], digest)
+                self.assertIsNone(saved['receipt'])
+                self.assertNotIn('authorization', saved['binding'])
+                if method == 'GET':
+                    raise SyncError('not_found', status=404)
+                self.assertEqual(options['headers'], {'X-Vitral-Session-Writer': '2'})
+                self.assertEqual(options['key'], self.intent()['recovery_id'])
+                self.assertEqual(options['body'], {'intent': self.intent(), 'authorization': q['authorization']})
+                raise SyncError('network_error', retryable=True)
+            registry.call.side_effect = lost_ack
+            with patch.object(state, 'save_session', side_effect=AssertionError('fence changed')), \
+                    patch.object(cancel.writer, 'record_writer', side_effect=AssertionError('fence changed')):
+                with self.assertRaises(SyncError):
+                    cancel._exchange(state, registry, q, release)
+                self.assertEqual([v.args[0] for v in registry.call.call_args_list], ['GET', 'POST'])
+                registry.reset_mock()
+                registry.call.side_effect = None
+                registry.call.return_value = rc
+                recovered = cancel._exchange(state, registry, q | dict(authorization='fresh.proof.signature'), release)
+                self.assertEqual(recovered['receipt'], rc)
+                self.assertEqual(recovered['state'], 'pending')  # Registry success is not local reconciliation.
+                self.assertEqual(registry.call.call_count, 1)
+                self.assertEqual(registry.call.call_args.args[0], 'GET')
+                other = copy.deepcopy(q)
+                other['intent']['recovery_id'] = '99999999-9999-4999-8999-999999999999'
+                registry.reset_mock()
+                with self.assertRaises(SyncError):
+                    cancel._exchange(state, registry, other, release)
+                registry.call.assert_not_called()
     def test_exact_full_checkpoint_hash_and_detached_native_subset(self):
         self.proof['recording']['snapshot_id'] = 'checkpoint-\u00e9'
         self.release['snapshot_id'] = 'checkpoint-\u00e9'

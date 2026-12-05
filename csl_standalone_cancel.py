@@ -3,7 +3,7 @@ from copy import deepcopy
 import re
 from urllib.parse import urlencode
 
-from csl_sync_state import SyncError, read_private_json
+from csl_sync_state import SyncError, private_json, read_private_json
 import csl_standalone_writer as writer
 
 INTENT = {'schema_version', 'recovery_id', 'owner', 'recording_id', 'native_id', 'snapshot_id',
@@ -149,6 +149,52 @@ def validate_recovery(state, intent, value):
         return deepcopy(value)
     except (ValueError, KeyError, TypeError, AttributeError):
         raise SyncError('writer_fenced') from None
+
+
+def recovery_path(state, intent):
+    intent = validate_intent(intent)
+    # One slot per original handoff prevents another recovery UUID replacing a
+    # pending cancellation after an ambiguous POST.
+    return state.root / 'standalone-cancel' / (intent['request_id'] + '.json')
+
+
+def _exchange(state, registry, q, release):
+    """Persist intent before effects; caller owns source/native admission.
+
+    This does not reconcile a local fence. A durable Registry receipt alone
+    cannot make the source locally ready, including after a lost reply.
+    """
+    q = validate(q)
+    if q['action'] != 'cancel' or completed_release(state, q['intent']) != release:
+        raise SyncError('writer_fenced')
+    intent = q['intent']
+    path = recovery_path(state, intent)
+    binding = recovery_binding(state, intent, release, q['source_stopped_proof'])
+    saved = read_private_json(path)
+    if saved is None:
+        saved = dict(binding=binding, receipt=None, state='pending')
+        private_json(path, saved, durable=True)
+    else:
+        saved = validate_recovery(state, intent, saved)
+        if saved['binding'] != binding:
+            raise SyncError('writer_request_conflict')
+    if saved['receipt'] is not None:
+        return saved
+    # Always look up the exact original attempt first. Only a scoped missing
+    # receipt admits a same-recovery POST; uncertainty preserves the journal.
+    try:
+        value = registry.call('GET', registry_path(intent, readback=True))
+    except SyncError as error:
+        if error.status != 404:
+            raise
+        value = registry.call('POST', registry_path(intent),
+            body=dict(intent=intent, authorization=q['authorization']),
+            key=intent['recovery_id'],
+            headers={'X-Vitral-Session-Writer': str(intent['source_generation'])})
+    value = receipt(intent, value, binding['source_stopped_proof_sha256'])
+    saved = saved | dict(receipt=value)
+    private_json(path, saved, durable=True)
+    return saved
 
 
 def stopped_checkpoint(value, release):
