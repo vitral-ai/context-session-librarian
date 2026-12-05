@@ -103,7 +103,11 @@ func TestOperatorMode(t *testing.T) {
 		KeyValue: readGate, started: make(chan struct{}, 1), release: make(chan struct{}),
 		filters: []string{"message.*", "msg.*"},
 	}
-	service.state = deliveryGate
+	statusGate := &conversationReadGate{
+		KeyValue: deliveryGate, started: make(chan struct{}, 1), release: make(chan struct{}),
+		filters: []string{"agent.*", "revoked.*", "credential.*.*", "session.*"},
+	}
+	service.state = statusGate
 	if _, err := service.Subscribe(); err != nil {
 		t.Fatal(err)
 	}
@@ -2736,6 +2740,82 @@ func TestOperatorMode(t *testing.T) {
 		if raw := check(map[string]any{"action": "status"}, ""); !strings.Contains(string(raw), "delegated-worker-a") {
 			t.Fatalf("delegated status does not list the fleet: %s", raw)
 		}
+		t.Run("CommsStatusIdentityFence", func(t *testing.T) {
+			request := map[string]any{"action": "comms-status"}
+			check(request, "")
+			for _, change := range []string{"rebind", "revoke"} {
+				t.Run(change, func(t *testing.T) {
+					payload, err := json.Marshal(request)
+					if err != nil {
+						t.Fatal(err)
+					}
+					statusGate.enabled.Store(true)
+					defer statusGate.enabled.Store(false)
+					readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+					defer cancel()
+					type reply struct {
+						message *nats.Msg
+						err     error
+					}
+					done := make(chan reply, 1)
+					go func() {
+						message, err := delegate.RequestWithContext(readCtx, subject, payload)
+						done <- reply{message, err}
+					}()
+					select {
+					case <-statusGate.started:
+					case <-readCtx.Done():
+						t.Fatal("delegated status did not reach its scan")
+					}
+
+					const caller = "comms-orchestrator"
+					var restore func() error
+					func() {
+						service.mu.Lock()
+						defer service.mu.Unlock()
+						if change == "revoke" {
+							key := "revoked." + caller
+							_, err := service.writeExpiring(ctx, key, revocation{Blocked: true}, 0, messageAge)
+							if err != nil {
+								t.Fatal(err)
+							}
+							restore = func() error { return service.state.Delete(ctx, key) }
+							return
+						}
+						key := "agent." + caller
+						original, revision, err := readState[Agent](ctx, service.state, key)
+						if err != nil {
+							t.Fatal(err)
+						}
+						changed := original
+						changed.RebindID = randomID()
+						if err := writeState(ctx, service.state, key, changed, revision); err != nil {
+							t.Fatal(err)
+						}
+						restore = func() error {
+							_, revision, err := readState[Agent](ctx, service.state, key)
+							if err != nil {
+								return err
+							}
+							return writeState(ctx, service.state, key, original, revision)
+						}
+					}()
+					defer func() {
+						service.mu.Lock()
+						defer service.mu.Unlock()
+						if err := restore(); err != nil {
+							t.Error(err)
+						}
+					}()
+					statusGate.release <- struct{}{}
+					result := <-done
+					if result.err != nil {
+						t.Fatal(result.err)
+					}
+					assertResponseCode(t, result.message.Data, "forbidden")
+				})
+			}
+		})
 		t.Run("RoleInPlace", func(t *testing.T) {
 			const lead, member = "role-change-lead", "role-change-member"
 			leadConn := register(lead, "worker")
@@ -4313,6 +4393,36 @@ func TestOperatorMode(t *testing.T) {
 		conflictSubject := create(conflictID, request.Machine, "invite-existing-machine")
 		conflictRelay := relayFor(conflictID, conflictSubject)
 		assertResponseCode(t, fixtureRequest(t, ctx, conflictRelay, conflictSubject, claim(conflictID, randomID())), "forbidden")
+	})
+	t.Run("CommsStatus", func(t *testing.T) {
+		const name, machine = "status-expired-agent", "status-host"
+		admin(map[string]any{"action": "register", "name": name, "role": "worker", "cli": "codex", "machine": machine})
+		session := randomID()
+		if err := writeState(ctx, service.state, "session."+session, name, 0); err != nil {
+			t.Fatal(err)
+		}
+		request := map[string]string{"action": "comms-status", "machine": machine}
+		assertResponseCode(t, fixtureRequest(t, ctx, peer, "csl.vi.ctl.admin.worker-a", request), "forbidden")
+		read := func() commsStatusAgent {
+			t.Helper()
+			raw := fixtureRequest(t, ctx, owner, "csl.vi.ctl.admin.owner", request)
+			var result struct{ Agents []commsStatusAgent }
+			if err := json.Unmarshal(raw, &result); err != nil || len(result.Agents) != 1 {
+				t.Fatalf("unexpected machine status: %s, %v", raw, err)
+			}
+			return result.Agents[0]
+		}
+		row := read()
+		if row.Name != name || row.CredentialState != "current_issuance" || !row.ConsumerPresent ||
+			!slices.Equal(row.Sessions, []string{session}) {
+			t.Fatalf("unexpected status row: %+v", row)
+		}
+		if _, err := service.writeExpiring(ctx, "revoked."+name, revocation{Blocked: true}, 0, messageAge); err != nil {
+			t.Fatal(err)
+		}
+		if row := read(); row.CredentialState != "revoked" {
+			t.Fatalf("revoked agent missing from status: %+v", row)
+		}
 	})
 }
 
