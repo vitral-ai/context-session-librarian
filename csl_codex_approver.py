@@ -18,6 +18,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import sys
 import time
 
@@ -33,6 +34,8 @@ REREADS, REREAD_SECONDS = 3, 3
 PERSON_KINDS, PERSON_POLL = ('security_wait', 'captcha'), 5
 # A plain browser gone this soon did not start (a person cannot finish a check this fast): not 'closed'.
 PLAIN_MIN_UP = 15
+# Before the person notice: how long to wait for the view tunnel (--view-check) once the person flag is up.
+VIEW_CHECK_WAIT, VIEW_CHECK_EVERY = 30, 3
 PROCEDURE = Path(__file__).resolve().parent / 'signin' / 'openai-codex-device.json'
 
 
@@ -142,10 +145,10 @@ class Approver:
     """Drives one approval at a time through a Browser (see PlaywrightBrowser) and the L6 procedure."""
 
     def __init__(self, browser, secrets, procedure, *, log=None, evidence=None, clock=time.monotonic,
-                 person_wait=0, notify=None, person_flag=None, sleep=asyncio.sleep):
+                 person_wait=0, notify=None, person_flag=None, sleep=asyncio.sleep, view_check=None):
         self.browser, self.secrets, self.procedure = browser, secrets, procedure
         self.person_wait, self.notify, self.person_flag = person_wait, notify, person_flag
-        self.sleep = sleep
+        self.sleep, self.view_check = sleep, view_check
         self.log = log or (lambda record: print(json.dumps(record, sort_keys=True), file=sys.stderr, flush=True))
         self.evidence, self.clock = evidence, clock
         self.lock, self.attempt_id = asyncio.Lock(), None
@@ -300,6 +303,7 @@ class Approver:
             launched = self.clock()
             self.log({'event': 'codex_handoff', 'request_id': request_id, 'page': kind,
                       'host': urlsplit(url).hostname})
+            await self.wait_for_view(request_id)
             await self.send_notice(request_id, kind)
             while self.clock() < deadline:
                 await self.sleep(PERSON_POLL)
@@ -321,6 +325,23 @@ class Approver:
             record.update(failure)
         self.log(record)
         return outcome
+
+    async def wait_for_view(self, request_id):
+        """Before the notice: wait (bounded) until the view tunnel is held, per --view-check; the result is logged.
+
+        The notice goes out either way (the person may still reach the view); a failed check is visible in the
+        journal instead of a silent dead link.
+        """
+        if not self.view_check:
+            return
+        started, ready = self.clock(), False
+        while True:
+            ready = await asyncio.to_thread(self.view_check)
+            if ready or self.clock() - started >= VIEW_CHECK_WAIT:
+                break
+            await self.sleep(VIEW_CHECK_EVERY)
+        self.log({'event': 'codex_view_check', 'request_id': request_id, 'ready': ready,
+                  'seconds': round(self.clock() - started)})
 
     def flag(self, waiting):
         """Create or remove the person flag file; a failure is logged, never fatal."""
@@ -590,6 +611,19 @@ class PlaywrightBrowser:
         await self.playwright.stop()
 
 
+def command_check(argv, timeout=10):
+    """A view check from --view-check: True when the command exits 0 within timeout (no shell, output dropped)."""
+    import subprocess
+
+    def check():
+        try:
+            return subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL, timeout=timeout).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+    return check
+
+
 def all_selectors(procedure):
     return sorted({selector for page in procedure['pages'] for selector in page.get('selector_any', [])})
 
@@ -615,7 +649,8 @@ async def serve(args):
     client = await Client.connect(settings, name, server=settings['servers'][0])
     secrets = PlanSecrets(args.nats_config, name)
     approver = Approver(browser, secrets, procedure, evidence=args.evidence,
-                        person_wait=args.person_wait, notify=secrets.notice, person_flag=args.person_flag)
+                        person_wait=args.person_wait, notify=secrets.notice, person_flag=args.person_flag,
+                        view_check=command_check(shlex.split(args.view_check)) if args.view_check else None)
     approver.flag(False)  # a flag left by a crash must not hold the view tunnel open
 
     async def on_request(message):
@@ -665,6 +700,9 @@ def add_commands(actions):
     approver.add_argument('--person-flag', type=Path, metavar='PATH',
                           help='File that exists only while a person check waits (e.g. /run/csl-codex-approver/'
                                'person-wait, for a systemd path unit).')
+    approver.add_argument('--view-check', metavar='COMMAND',
+                          help='Run after the person flag is up (no shell; split like a shell line): exit 0 once the '
+                               'view tunnel is held. Polled up to 30 s before the notice; the result is logged.')
     approver.add_argument('--person-profile', type=Path, metavar='DIR',
                           help="The person's plain-browser profile, never --profile; default: <profile>-person.")
     approver.set_defaults(func=execute)
