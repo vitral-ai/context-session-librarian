@@ -10,6 +10,7 @@ import time
 
 import csl_standalone_writer as writer
 from csl_sync_state import SyncError
+from csl_sync_fs import observational_reads
 
 MACHINE = {'host_id', 'environment_id', 'device_id', 'setup_sha256', 'writer_generation'}
 RECORDING = {'registry_session_id', 'snapshot_id', 'package_manifest_sha256'}
@@ -153,6 +154,7 @@ def fresh_without_lock(state, q):
     return not check_fence(state, q['provider'], q['native_id']) and not state.session(q['provider'], q['native_id']).get('writer')
 
 
+@observational_reads()
 def observe(root, value):
     from csl_sync_observe import ObservedState, ObservedTokens, existing_lock, watcher, current_watcher
     from csl_sync_http import HTTP, Registry

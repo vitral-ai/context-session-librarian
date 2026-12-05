@@ -5,12 +5,13 @@ import sqlite3
 import stat
 import struct
 
-from csl_sync_fs import extended_path, open_read, private_file, reparse
+from csl_sync_fs import extended_path, open_read, private_file, reparse, observational_reads
 from csl_sync_state import State, SyncError
 
 LIMIT = 64 * 1024 * 1024
 
 
+@observational_reads()
 def _read(path, *, optional=False):
     try:
         with os.fdopen(open_read(path), 'rb') as source:
@@ -135,6 +136,7 @@ class ObservedTokens:
     def __init__(self, root):
         self.root = root
 
+    @observational_reads()
     def access_token(self, force_refresh=False):
         import time
         from csl_sync_state import read_private_json

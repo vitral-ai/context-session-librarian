@@ -6,6 +6,17 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 
 _work = ContextVar('collector_work', default=None)
+_observational_reads = ContextVar('collector_observational_reads', default=False)
+
+
+@contextmanager
+def observational_reads():
+    """Keep observational reads of special files from waiting for a writer."""
+    token = _observational_reads.set(True)
+    try:
+        yield
+    finally:
+        _observational_reads.reset(token)
 
 
 class PassYield(Exception):
@@ -77,6 +88,28 @@ else:
 
     def open_lock(path):
         return os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+
+
+_ordinary_open_read = open_read
+
+
+def open_read(path):
+    if not _observational_reads.get():
+        return _ordinary_open_read(path)
+    before = os.lstat(path)
+    if not stat.S_ISREG(before.st_mode) or reparse(path):
+        raise OSError('unsafe observational file')
+    fd = (_ordinary_open_read(path) if WINDOWS else
+          os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW))
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or
+                (before.st_dev, before.st_ino) != (info.st_dev, info.st_ino)):
+            raise OSError('observational file changed')
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def open_stream(path):

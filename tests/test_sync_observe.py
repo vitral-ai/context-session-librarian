@@ -1,6 +1,9 @@
 """Observational state must see committed WAL without changing live files."""
 from contextlib import closing
 from pathlib import Path
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -10,6 +13,61 @@ from csl_sync_observe import ObservedState, committed_image
 
 
 class ObservationTests(unittest.TestCase):
+    @unittest.skipIf(os.name == 'nt', 'POSIX FIFO boundary')
+    def test_observational_fifo_files_refuse_within_subprocess_bound(self):
+        # Use a real FIFO with no writer, not a mocked read. The child timeout
+        # also catches regressions that would otherwise hang the test runner.
+        script = '''
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from csl_sync_observe import _read, ObservedTokens
+from csl_sync_fs import observational_reads
+from csl_sync_state import read_private_json, SyncError
+path = Path(sys.argv[2])
+try:
+    if path.name == 'credentials.json':
+        ObservedTokens(path.parent).access_token()
+    elif path.name.startswith('state.sqlite'):
+        _read(path, optional=path.name.endswith('-wal'))
+    else:
+        with observational_reads():
+            read_private_json(path)
+except (OSError, SyncError):
+    pass
+else:
+    raise AssertionError('FIFO accepted')
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ('state.sqlite', 'state.sqlite-wal', 'credentials.json',
+                         'old-release.json', 'recovery.json', 'retirement.json', 'fence.json'):
+                with self.subTest(name=name):
+                    path = root/name
+                    os.mkfifo(path, 0o600)
+                    subprocess.run([sys.executable, '-I', '-B', '-c', script,
+                                    str(Path(__file__).resolve().parent.parent), str(path)],
+                                   check=True, timeout=3, capture_output=True)
+                    self.assertTrue(__import__('stat').S_ISFIFO(path.lstat().st_mode))
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX nonblocking replacement')
+    def test_observational_open_handles_fifo_replacement_and_optional_absence(self):
+        from csl_sync_observe import _read
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'file'
+            self.assertEqual(_read(path, optional=True), (None, None))
+            path.write_bytes(b'{}')
+            path.chmod(0o600)
+            real_open = os.open
+            def replace(path, flags):
+                self.assertTrue(flags & os.O_NONBLOCK)
+                self.assertTrue(flags & os.O_NOFOLLOW)
+                path.unlink()
+                os.mkfifo(path, 0o600)
+                return real_open(path, flags)
+            with patch('csl_sync_fs.os.open', side_effect=replace), self.assertRaises(OSError):
+                _read(path)
+
     def test_passive_checkpoint_reuses_wal_with_stale_tail(self):
         with tempfile.TemporaryDirectory() as directory, closing(State(Path(directory)/'profile')) as state:
             for number in range(12): state.set('cycle', number)

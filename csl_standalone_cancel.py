@@ -5,6 +5,7 @@ import re
 from urllib.parse import urlencode
 
 from csl_sync_state import SyncError, private_json, read_private_json
+from csl_sync_fs import observational_reads
 import csl_standalone_writer as writer
 
 INTENT = {'schema_version', 'recovery_id', 'owner', 'recording_id', 'native_id', 'snapshot_id',
@@ -277,6 +278,7 @@ def reconcile(state, registry, intent, *, observe=False):
     return saved['receipt']
 
 
+@observational_reads()
 def observe(root, q):
     """Pure cancellation readback; a pending local fence is never repaired here."""
     from contextlib import closing
