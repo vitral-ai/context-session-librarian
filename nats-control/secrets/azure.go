@@ -10,6 +10,21 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/security/keyvault/azsecrets"
 )
 
+// ServiceCredential is the service's user-assigned managed identity with
+// clientID; with devFallback and no clientID, DefaultAzureCredential (DEV only).
+func ServiceCredential(clientID string, devFallback bool) (azcore.TokenCredential, error) {
+	switch {
+	case clientID != "":
+		return azidentity.NewManagedIdentityCredential(&azidentity.ManagedIdentityCredentialOptions{
+			ID: azidentity.ClientID(clientID),
+		})
+	case devFallback:
+		return azidentity.NewDefaultAzureCredential(nil)
+	default:
+		return nil, errors.New("managed identity client ID is required (dev fallback is off)")
+	}
+}
+
 // AzureVault reads and writes Key Vault secrets with the service's identity.
 type AzureVault struct {
 	client *azsecrets.Client
@@ -18,18 +33,7 @@ type AzureVault struct {
 // NewAzureVault uses the user-assigned managed identity with clientID. With
 // devFallback set and no clientID it uses DefaultAzureCredential (DEV only).
 func NewAzureVault(vaultURL, clientID string, devFallback bool) (*AzureVault, error) {
-	var credential azcore.TokenCredential
-	var err error
-	switch {
-	case clientID != "":
-		credential, err = azidentity.NewManagedIdentityCredential(&azidentity.ManagedIdentityCredentialOptions{
-			ID: azidentity.ClientID(clientID),
-		})
-	case devFallback:
-		credential, err = azidentity.NewDefaultAzureCredential(nil)
-	default:
-		return nil, errors.New("managed identity client ID is required (dev fallback is off)")
-	}
+	credential, err := ServiceCredential(clientID, devFallback)
 	if err != nil {
 		return nil, err
 	}

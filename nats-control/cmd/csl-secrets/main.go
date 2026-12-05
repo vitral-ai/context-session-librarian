@@ -19,6 +19,10 @@ import (
 	"github.com/vitral-ai/context-session-librarian/nats-control/secrets"
 )
 
+// defaultPersonAlertEmail receives "agent is blocked" alerts unless
+// person_alert_email says otherwise.
+const defaultPersonAlertEmail = "luis.rueda@bizglo.com"
+
 type config struct {
 	Tenant                string `json:"tenant"`
 	NATSURL               string `json:"nats_url"`
@@ -36,6 +40,9 @@ type config struct {
 	ApproverTimeout       string `json:"approver_timeout"`
 	CodexPersonHint       string `json:"codex_person_hint"`
 	CodexApprover         string `json:"codex_approver"`
+	PersonAlertEmail      string `json:"person_alert_email"`
+	AlertACSEndpoint      string `json:"alert_acs_endpoint"`
+	AlertSender           string `json:"alert_sender"`
 	ReindexInterval       string `json:"reindex_interval"`
 	AuditTTL              string `json:"audit_ttl"`
 	MaxInFlight           int    `json:"max_in_flight"`
@@ -52,7 +59,7 @@ func main() {
 }
 
 func loadConfig(path string) (config, error) {
-	cfg := config{Tenant: "vi", StateBucket: "CSL_STATE", SecretsBucket: "CSL_SECRETS"}
+	cfg := config{Tenant: "vi", StateBucket: "CSL_STATE", SecretsBucket: "CSL_SECRETS", PersonAlertEmail: defaultPersonAlertEmail}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return cfg, err
@@ -135,8 +142,22 @@ func run(path string, logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	var alerter secrets.Alerter
+	if cfg.AlertACSEndpoint != "" {
+		credential, err := secrets.ServiceCredential(cfg.ManagedIdentityClient, cfg.DevCredentialFallback)
+		if err != nil {
+			return err
+		}
+		mailer, err := secrets.NewACSMailer(cfg.AlertACSEndpoint, cfg.AlertSender, cfg.PersonAlertEmail, credential)
+		if err != nil {
+			return err
+		}
+		alerter = mailer
+	} else {
+		logger.Warn("person alert email is off: alert_acs_endpoint is not set")
+	}
 	service, err := secrets.New(state, store, vault, secrets.Options{
-		Tenant: cfg.Tenant, PersonIdentity: cfg.PersonIdentity, Logger: logger,
+		Tenant: cfg.Tenant, PersonIdentity: cfg.PersonIdentity, Logger: logger, Alerter: alerter,
 		CodexLoginCollection: cfg.CodexLoginCollection, ApproverTimeout: approverTimeout, CodexPersonHint: cfg.CodexPersonHint, CodexApprover: cfg.CodexApprover,
 		ReindexInterval: reindex, AuditTTL: auditTTL, MaxInFlight: cfg.MaxInFlight,
 	})

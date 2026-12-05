@@ -757,9 +757,18 @@ func TestServiceTagKeepsLegacyTags(t *testing.T) {
 	h.assertAuditClean()
 }
 
+type fakeAlerter struct{ sent chan [2]string }
+
+func (a fakeAlerter) Alert(_ context.Context, subject, body string) error {
+	a.sent <- [2]string{subject, body}
+	return nil
+}
+
 func TestServiceLoginCodexPersonNotice(t *testing.T) {
 	h := newHarness(t)
 	h.service.opts.CodexPersonHint = "ssh -L 9222:localhost:9222 approver"
+	alerts := fakeAlerter{sent: make(chan [2]string, 4)}
+	h.service.opts.Alerter = alerts
 	h.putState("agent.codex-approver", map[string]any{"role": "worker", "cli": "none", "machine": "approver", "kind": "machine"})
 	h.setup()
 	if _, err := h.service.Subscribe(h.conn); err != nil {
@@ -785,6 +794,7 @@ func TestServiceLoginCodexPersonNotice(t *testing.T) {
 			{"codex-approver", map[string]any{"request_id": id, "attempt_id": request.Attempt, "page": "Bad Page!", "wait_seconds": 60}},
 			{"codex-approver", map[string]any{"request_id": id, "page": "cloudflare", "wait_seconds": 60}},
 			{"codex-approver", map[string]any{"request_id": id, "attempt_id": request.Attempt, "page": "cloudflare", "account": "dev7@example.test", "wait_seconds": 600}},
+			{"codex-approver", map[string]any{"request_id": id, "attempt_id": request.Attempt, "page": "cloudflare", "account": "dev7@example.test", "wait_seconds": 300}},
 		} {
 			reply := notice(try.caller, try.fields)
 			code, _ := reply["error"].(string)
@@ -806,20 +816,43 @@ func TestServiceLoginCodexPersonNotice(t *testing.T) {
 	}
 	_ = h.conn.Flush()
 	h.expect("runner", map[string]any{"op": "login.codex", "code": "ABCD-12345", "request_id": "req-p001"}, "")
-	if got := <-replies; !slices.Equal(got, []string{ReasonWrongMode, ReasonBadRequest, ReasonBadRequest, ReasonBadRequest, ""}) {
+	if got := <-replies; !slices.Equal(got, []string{ReasonWrongMode, ReasonBadRequest, ReasonBadRequest, ReasonBadRequest, "", ""}) {
 		t.Fatalf("notice replies: %v", got)
 	}
-	msg, err := sub.NextMsg(5 * time.Second)
-	if err != nil {
-		t.Fatal(err)
+	var msg *nats.Msg
+	for _, wait := range []int{600, 300} {
+		msg, err = sub.NextMsg(5 * time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var forwarded PersonNotice
+		if err := json.Unmarshal(msg.Data, &forwarded); err != nil {
+			t.Fatal(err)
+		}
+		// Only the target's registry coordinators are named; "other" never is.
+		if forwarded.State != "person_wait" || forwarded.Page != "cloudflare" || forwarded.Account != "dev7@example.test" ||
+			forwarded.WaitSeconds != wait || forwarded.Hint != h.service.opts.CodexPersonHint ||
+			!slices.Equal(forwarded.Coordinators, []string{"lead", "coord"}) {
+			t.Fatalf("notice: %+v", forwarded)
+		}
 	}
-	var forwarded PersonNotice
-	if err := json.Unmarshal(msg.Data, &forwarded); err != nil {
-		t.Fatal(err)
+	// One email per attempt, naming agent, reason, request id and deadline;
+	// never the code, its hash, the hint, the account or a link.
+	alert := <-alerts.sent
+	want := "Agent runner is blocked: Codex login needs a person (cloudflare check).\nRequest id: req-p001\n" +
+		"Deadline: " + h.now.Add(600*time.Second).Format("2006-01-02 15:04 UTC") + "\nGo to that agent's session for the code.\n"
+	if alert[0] != "CSL: agent runner is blocked" || alert[1] != want {
+		t.Fatalf("alert: %q", alert)
 	}
-	if forwarded.State != "person_wait" || forwarded.Page != "cloudflare" || forwarded.Account != "dev7@example.test" ||
-		forwarded.WaitSeconds != 600 || forwarded.Hint != h.service.opts.CodexPersonHint {
-		t.Fatalf("notice: %+v", forwarded)
+	for _, leak := range []string{"ABCD-12345", codeRef("ABCD-12345"), "ssh", "dev7", "http"} {
+		if strings.Contains(alert[0]+alert[1], leak) {
+			t.Fatalf("alert leaks %q", leak)
+		}
+	}
+	select {
+	case extra := <-alerts.sent:
+		t.Fatalf("second alert for one attempt: %q", extra)
+	case <-time.After(100 * time.Millisecond):
 	}
 	close(release)
 	msg, err = sub.NextMsg(5 * time.Second)
@@ -933,4 +966,19 @@ func TestServiceLoginCodexRequestIDIsolation(t *testing.T) {
 		t.Fatalf("other missed its result: %v", err)
 	}
 	h.assertAuditClean()
+}
+
+func TestNoticeCoordinatorsFromRegistry(t *testing.T) {
+	h := newHarness(t)
+	h.putState("agent.wide", map[string]any{"role": "worker", "cli": "codex", "machine": "fixture",
+		"coordinators": []string{"wide", "Bad Name", "a1", "a1", "b2", "c3", "d4", "e5"}})
+	for target, want := range map[string][]string{"wide": {"a1", "b2", "c3", "d4"}, "runner": {"lead", "coord"}, "other": {}} {
+		got, err := h.service.noticeCoordinators(h.ctx, target)
+		if err != nil || !slices.Equal(got, want) || got == nil {
+			t.Fatalf("%s: %v %v", target, got, err)
+		}
+	}
+	if _, err := h.service.noticeCoordinators(h.ctx, "gone"); err == nil {
+		t.Fatal("revoked target resolved")
+	}
 }

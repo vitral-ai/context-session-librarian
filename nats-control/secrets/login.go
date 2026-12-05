@@ -5,12 +5,15 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
 	"unicode"
+
+	control "github.com/vitral-ai/context-session-librarian/nats-control"
 )
 
 const maxPendingLogins = 4
@@ -41,6 +44,7 @@ type approverRequest struct {
 type pendingLogin struct {
 	caller    string
 	requestID string
+	alerted   bool // the person alert went out for this attempt
 }
 
 var attemptID = regexp.MustCompile(`^[0-9a-f]{32}$`)
@@ -181,6 +185,30 @@ type PersonNotice struct {
 	Account     string `json:"account,omitempty"`
 	WaitSeconds int    `json:"wait_seconds"`
 	Hint        string `json:"hint,omitempty"`
+	// Coordinators are the target's coordinators from its registry record:
+	// the only names besides the target that the kit may give the code to.
+	Coordinators []string `json:"coordinators"`
+}
+
+const maxNoticeCoordinators = 4
+
+// noticeCoordinators resolves the target's coordinators from the registry:
+// at most four valid agent names, never the target itself; empty if none.
+func (s *Service) noticeCoordinators(ctx context.Context, target string) ([]string, error) {
+	agent, err := control.ActiveIdentity(ctx, s.state, target)
+	if err != nil {
+		return nil, err
+	}
+	names := []string{}
+	for _, name := range agent.Coordinators {
+		if len(names) == maxNoticeCoordinators {
+			break
+		}
+		if control.AgentNameValid(name) && name != target && !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	return names, nil
 }
 
 // loginNotice relays the approver's person-check notice to the target of a
@@ -204,13 +232,58 @@ func (s *Service) loginNotice(ctx context.Context, caller string, request Reques
 	}
 	target := open.caller
 	out.target = request.RequestID + " " + request.Page + " for " + target
+	coordinators, err := s.noticeCoordinators(ctx, target)
+	switch {
+	case errors.Is(err, control.ErrUnknownIdentity), errors.Is(err, control.ErrRevokedIdentity):
+		return refuse(ReasonBadRequest, "the login's target is no longer enrolled")
+	case err != nil:
+		return s.unavailable("state", err)
+	}
 	notice := PersonNotice{V: ProtocolVersion, RequestID: request.RequestID, State: "person_wait", Page: request.Page,
-		Account: request.Account, WaitSeconds: request.WaitSeconds, Hint: s.opts.CodexPersonHint}
+		Account: request.Account, WaitSeconds: request.WaitSeconds, Hint: s.opts.CodexPersonHint, Coordinators: coordinators}
 	payload, _ := json.Marshal(notice)
 	if err := s.conn.Publish("_INBOX.csl."+s.opts.Tenant+"."+target+".secrets."+request.RequestID, payload); err != nil {
 		return s.unavailable("notice delivery", err)
 	}
+	if s.claimAlert(request.Attempt) {
+		deadline := s.opts.Clock().UTC().Add(time.Duration(request.WaitSeconds) * time.Second)
+		go s.sendPersonAlert(target, request.RequestID, request.Page, deadline)
+	}
 	return OK{V: ProtocolVersion, OK: true}
+}
+
+// claimAlert reports whether this attempt still owes the person its one alert.
+func (s *Service) claimAlert(attempt string) bool {
+	if s.opts.Alerter == nil {
+		return false
+	}
+	s.pendMu.Lock()
+	defer s.pendMu.Unlock()
+	open, ok := s.pending[attempt]
+	if !ok || open.alerted {
+		return false
+	}
+	open.alerted = true
+	s.pending[attempt] = open
+	return true
+}
+
+// sendPersonAlert emails the person that an agent is blocked. It names the
+// agent, reason, request id and deadline only: never the code, a link or the hint.
+func (s *Service) sendPersonAlert(target, requestID, page string, deadline time.Time) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	subject := "CSL: agent " + target + " is blocked"
+	body := "Agent " + target + " is blocked: Codex login needs a person (" + page + " check).\n" +
+		"Request id: " + requestID + "\n" +
+		"Deadline: " + deadline.Format("2006-01-02 15:04 UTC") + "\n" +
+		"Go to that agent's session for the code.\n"
+	err := s.opts.Alerter.Alert(ctx, subject, body)
+	if err != nil {
+		s.opts.Logger.Error("secrets person alert failed", "tenant", s.opts.Tenant, "caller", target, "request_id", requestID, "error", err)
+		return
+	}
+	s.opts.Logger.Info("secrets person alert sent", "tenant", s.opts.Tenant, "caller", target, "request_id", requestID)
 }
 
 // releasePending closes one attempt; attempt ids are never reused.

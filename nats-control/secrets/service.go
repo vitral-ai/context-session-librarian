@@ -54,6 +54,14 @@ type Options struct {
 	CodexPersonHint string
 	// CodexApprover is the identity allowed to send login.codex.notice.
 	CodexApprover string
+	// Alerter emails the person when an agent waits on a person check. Nil
+	// means no email; the CSL notice path is unchanged.
+	Alerter Alerter
+}
+
+// Alerter sends one short plain-text alert to the configured person.
+type Alerter interface {
+	Alert(ctx context.Context, subject, body string) error
 }
 
 // Service answers csl.<tenant>.ctl.secrets.<caller>.
