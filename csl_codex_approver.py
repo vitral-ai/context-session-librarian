@@ -32,8 +32,12 @@ REPLY_WITHIN, MAX_STEPS, PAGE_SETTLE = 280, 24, 15
 REREADS, REREAD_SECONDS = 3, 3
 # Cloudflare checks: handed to a person in a plain, unautomated Chromium (viewed over an SSH tunnel); never automated.
 PERSON_KINDS, PERSON_POLL = ('security_wait', 'captcha'), 5
-# A plain browser gone this soon did not start (a person cannot finish a check this fast): not 'closed'.
+# A plain browser gone this soon after the notice did not start for the person (no one finishes a check this fast).
 PLAIN_MIN_UP = 15
+# Why a plain browser failed to start, from its stderr: only these fixed reasons are logged, never the raw text.
+PLAIN_FAILURES = (('No usable sandbox', 'no_usable_sandbox'), ('Missing X server', 'no_display'),
+                  ('cannot open display', 'no_display'), ('ProcessSingleton', 'profile_in_use'),
+                  ('error while loading shared libraries', 'missing_library'))
 # Before the person notice: how long to wait for the view tunnel (--view-check) once the person flag is up.
 VIEW_CHECK_WAIT, VIEW_CHECK_EVERY = 30, 3
 PROCEDURE = Path(__file__).resolve().parent / 'signin' / 'openai-codex-device.json'
@@ -300,19 +304,22 @@ class Approver:
         self.flag(True)
         try:
             plain = await asyncio.to_thread(self.browser.plain, url, code)
-            launched = self.clock()
             self.log({'event': 'codex_handoff', 'request_id': request_id, 'page': kind,
                       'host': urlsplit(url).hostname})
-            await self.wait_for_view(request_id)
-            await self.send_notice(request_id, kind)
-            while self.clock() < deadline:
-                await self.sleep(PERSON_POLL)
-                if not plain.running():
-                    if self.clock() - launched < PLAIN_MIN_UP:
-                        outcome, failure = 'browser_failed', plain.failure()
-                    else:
-                        outcome = 'closed'
-                    break
+            # A browser dead before the notice never reached a person: a failed start, no notice, no long wait.
+            if not plain.running() or not await self.wait_for_view(request_id, plain) or not plain.running():
+                outcome, failure = 'browser_failed', plain.failure()
+            else:
+                await self.send_notice(request_id, kind)
+                noticed = self.clock()
+                while self.clock() < deadline:
+                    await self.sleep(PERSON_POLL)
+                    if not plain.running():
+                        if self.clock() - noticed < PLAIN_MIN_UP:
+                            outcome, failure = 'browser_failed', plain.failure()
+                        else:
+                            outcome = 'closed'
+                        break
         finally:
             try:
                 if plain is not None:
@@ -326,22 +333,24 @@ class Approver:
         self.log(record)
         return outcome
 
-    async def wait_for_view(self, request_id):
+    async def wait_for_view(self, request_id, plain):
         """Before the notice: wait (bounded) until the view tunnel is held, per --view-check; the result is logged.
 
-        The notice goes out either way (the person may still reach the view); a failed check is visible in the
-        journal instead of a silent dead link.
+        False only when the plain browser died meanwhile (checked on every poll). A view that never comes up still
+        gets the notice (the person may reach it); the failed check is in the journal instead of a silent dead link.
         """
         if not self.view_check:
-            return
-        started, ready = self.clock(), False
+            return True
+        started, ready, alive = self.clock(), False, True
         while True:
             ready = await asyncio.to_thread(self.view_check)
-            if ready or self.clock() - started >= VIEW_CHECK_WAIT:
+            alive = plain.running()
+            if ready or not alive or self.clock() - started >= VIEW_CHECK_WAIT:
                 break
             await self.sleep(VIEW_CHECK_EVERY)
-        self.log({'event': 'codex_view_check', 'request_id': request_id, 'ready': ready,
+        self.log({'event': 'codex_view_check', 'request_id': request_id, 'ready': ready, 'browser_alive': alive,
                   'seconds': round(self.clock() - started)})
+        return alive
 
     def flag(self, waiting):
         """Create or remove the person flag file; a failure is logged, never fatal."""
@@ -525,12 +534,18 @@ class PlainChromium:
         return self.process.poll() is None
 
     def failure(self):
-        """Why it did not start: exit status and the last few lines Chromium printed (no page content)."""
+        """Why it did not start: exit code or signal and one fixed reason (PLAIN_FAILURES); never Chromium's text."""
         try:
-            lines = self.errors.read_text(encoding='utf-8', errors='replace').splitlines()
+            with open(self.errors, 'rb') as handle:
+                text = handle.read(256 * 1024).decode('utf-8', errors='replace')
         except OSError:
-            lines = []
-        return {'exit': self.process.poll(), 'stderr_tail': [line[:200] for line in lines[-5:]]}
+            text = ''
+        reason = next((name for marker, name in PLAIN_FAILURES if marker in text), 'other')
+        status = self.process.poll()
+        result = {'reason': reason, 'exit': status if status is None or status >= 0 else None}
+        if status is not None and status < 0:
+            result['signal'] = -status
+        return result
 
     def stop(self):
         """SIGTERM first, so Chromium writes its profile and unlocks it; kill only if it hangs. The code page goes."""
