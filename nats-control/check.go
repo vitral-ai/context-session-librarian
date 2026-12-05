@@ -223,7 +223,7 @@ func (s *Service) checkResult(ctx context.Context, caller string, body []byte) (
 	}
 	isFailureStep := req.Step == "agent_not_loaded" || req.Step == "adapter_down" ||
 		req.Step == "no_reply" || req.Step == "hierarchy_instructions_missing" ||
-		req.Step == windowDuplicate || req.Step == windowMissing
+		req.Step == windowDuplicate || req.Step == windowMissing || req.Step == "reopen_required"
 	if !messageID.MatchString(req.ID) ||
 		!((req.State == "replied" && req.Step == "") || (req.State == "failed" && isFailureStep)) {
 		return nil, invalid("invalid delivery check outcome")

@@ -3670,7 +3670,7 @@ func TestOperatorMode(t *testing.T) {
 		if err != nil || same.Sequence != record.Sequence {
 			t.Fatalf("check retry published a second envelope: %#v, %v", same, err)
 		}
-		for _, step := range []string{"agent_not_loaded", "hierarchy_instructions_missing", windowDuplicate, windowMissing} {
+		for _, step := range []string{"agent_not_loaded", "hierarchy_instructions_missing", windowDuplicate, windowMissing, "reopen_required"} {
 			failed := randomID()
 			call(coordinator, "ctl.check.check-orch", checkRequest{ID: failed, To: "check-worker"}, "")
 			call(worker, "ctl.receipt.check-worker", sendResult{failed, "delivered"}, "")
