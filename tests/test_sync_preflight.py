@@ -1,6 +1,9 @@
 """Closed advisory probes, with no acquisition or durable intent creation."""
 import copy
+import json
+import os
 from pathlib import Path
+import sys
 import tempfile
 import time
 import unittest
@@ -28,6 +31,33 @@ def envelope():
 
 
 class PreflightTests(unittest.TestCase):
+    @unittest.skipIf(os.name == 'nt', 'POSIX executable fixture; Windows uses installed Host')
+    def test_observational_stopped_proof_uses_bounded_memory_capture(self):
+        from test_sync_mutation import request
+        from csl_sync_mutation import MAX_WIRE
+        q = request()
+        receipt = {k: q[k] for k in ('host_id', 'environment_id', 'provider', 'native_id')}
+        receipt.update(schema_version=1, collector=dict(account_id=q['account_id'],
+            device_id=q['expected_device_id'], setup_sha256=q['setup_sha256']), **q['stopped_proof'])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root/'vitral-host'
+            for raw, succeeds in ((json.dumps(receipt), True),
+                    (json.dumps(receipt | {'native_id': str(uuid.uuid4())}), False),
+                    ('x'*(MAX_WIRE+1), False)):
+                binary.write_text('#!'+sys.executable+'\nimport sys\nsys.stdout.write('+repr(raw)+')\n')
+                binary.chmod(0o700)
+                before = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in root.iterdir()}
+                with patch.object(writer, 'installed_host', return_value=(root, binary)), \
+                        patch.object(writer.tempfile, 'TemporaryFile', side_effect=AssertionError('disk capture')):
+                    if succeeds:
+                        writer.probe(None, q, observational=True)
+                    else:
+                        with self.assertRaises(SyncError) as error:
+                            writer.probe(None, q, observational=True)
+                        self.assertEqual(error.exception.code, 'resume_stop_proof_required')
+                self.assertEqual({p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in root.iterdir()}, before)
+
     def test_closed_digest_and_no_watch_or_cwd_fields(self):
         value = envelope()
         self.assertEqual(preflight.validate(value), value)
