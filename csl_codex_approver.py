@@ -444,31 +444,42 @@ class PlaywrightPage:
 class PlainChromium:
     """A plain Chromium for a person: no automation flags, no debugging pipe, nothing attached to it.
 
-    Opens the check's page and a local tab showing the device code (a 0600 file in the person profile, removed on
-    stop: the code never goes on the command line, into a notice or a log). The approver only watches it from
+    Opens the check's page and a local tab showing the device code (a 0600 file, created exclusively in a fresh
+    0700 directory inside the person profile, both removed on stop: the code never goes on the command line, into
+    a notice or a log). The approver only watches it from
     outside: is the process running.
     """
 
     def __init__(self, executable, profile, url, code):
         import html
         import subprocess
+        import tempfile
 
-        self.code_page = Path(profile) / 'codex-device-code.html'
-        descriptor = os.open(self.code_page, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(descriptor, 'w', encoding='utf-8') as handle:
-            shown = html.escape(code)
-            handle.write('<!DOCTYPE html><title>Codex device code</title>'
-                         f'<p style="font: 48px monospace">{shown}</p>'
-                         '<p>Enter this code on the OpenAI tab, approve, then close this browser.</p>')
+        # mkdtemp: a new, unpredictable 0700 directory; O_EXCL | O_NOFOLLOW: never an existing file or a symlink.
+        self.code_dir = Path(tempfile.mkdtemp(prefix='codex-code-', dir=profile))
+        self.code_page = self.code_dir / 'device-code.html'
         try:
+            descriptor = os.open(self.code_page, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(descriptor, 'w', encoding='utf-8') as handle:
+                shown = html.escape(code)
+                handle.write('<!DOCTYPE html><title>Codex device code</title>'
+                             f'<p style="font: 48px monospace">{shown}</p>'
+                             '<p>Enter this code on the OpenAI tab, approve, then close this browser.</p>')
             self.process = subprocess.Popen(
                 [executable, f'--user-data-dir={profile}', '--no-first-run', '--no-default-browser-check',
-                 self.code_page.resolve().as_uri(), url],
+                 self.code_page.as_uri(), url],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 start_new_session=True)
         except BaseException:
-            self.code_page.unlink(missing_ok=True)
+            self.remove_code()
             raise
+
+    def remove_code(self):
+        self.code_page.unlink(missing_ok=True)
+        try:
+            self.code_dir.rmdir()
+        except OSError:
+            pass
 
     def running(self):
         return self.process.poll() is None
@@ -486,7 +497,22 @@ class PlainChromium:
                     self.process.kill()
                     self.process.wait(timeout=5)
         finally:
-            self.code_page.unlink(missing_ok=True)
+            self.remove_code()
+
+
+def distinct_profiles(profile, person_profile):
+    """Refuse a person profile that is, aliases, contains or sits in the automated profile.
+
+    Compares resolved paths and, for directories that exist, device and inode (a bind mount or hard alias), so a
+    person-earned clearance or sign-in can never reach the automated browser.
+    """
+    automated, person = Path(os.path.realpath(profile)), Path(os.path.realpath(person_profile))
+    same = automated == person or automated in person.parents or person in automated.parents
+    if not same and automated.exists() and person.exists():
+        first, second = automated.stat(), person.stat()
+        same = (first.st_dev, first.st_ino) == (second.st_dev, second.st_ino)
+    if same:
+        raise BridgeError('--person-profile must be a separate directory from --profile')
 
 
 class PlaywrightBrowser:
@@ -497,6 +523,7 @@ class PlaywrightBrowser:
         # The person's plain browser always gets its own profile: whatever the person earns there (a Cloudflare
         # clearance, a sign-in) never reaches the automated browser.
         self.person_profile = person_profile or Path(f'{profile}-person')
+        distinct_profiles(self.profile, self.person_profile)
         self.playwright = self.context = None
 
     async def start(self):
@@ -508,6 +535,7 @@ class PlaywrightBrowser:
 
     async def attach(self):
         if self.context is None:
+            distinct_profiles(self.profile, self.person_profile)
             self.context = await self.playwright.chromium.launch_persistent_context(
                 str(self.profile), headless=self.headless, executable_path=self.executable)
 
@@ -519,6 +547,7 @@ class PlaywrightBrowser:
 
     def plain(self, url, code):
         Path(self.person_profile).mkdir(mode=0o700, parents=True, exist_ok=True)
+        distinct_profiles(self.profile, self.person_profile)
         return PlainChromium(self.executable, self.person_profile, url, code)
 
     async def open(self, url):
