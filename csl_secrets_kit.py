@@ -496,6 +496,9 @@ HANDOFF_WAIT, HANDOFF_MARK = 600, 'a person took over'
 
 
 PERSON_NOTICE_TO = 'comms-orchestrator'
+# The only recipients whose notice carries the device code and URL (Luis's decision); any other --notify
+# recipient gets the code-free notice.
+PERSON_CODE_TO = frozenset({PERSON_NOTICE_TO})
 
 
 def person_notice_text(notice, request_id, code=None):
@@ -579,8 +582,9 @@ def login_codex(args, session):
         print(f'csl secrets: asking the approver to approve {code} (request {request_id})', file=sys.stderr)
         def person_wait(notice):
             print(f'csl secrets: {person_notice_text(notice, request_id)}; waiting.', file=sys.stderr, flush=True)
-            send_person_notice(session, getattr(args, 'notify', None) or PERSON_NOTICE_TO,
-                               person_notice_text(notice, request_id, code))
+            recipient = getattr(args, 'notify', None) or PERSON_NOTICE_TO
+            send_person_notice(session, recipient,
+                               person_notice_text(notice, request_id, code if recipient in PERSON_CODE_TO else None))
 
         reply = session.pending_request({'op': 'login.codex', 'code': code, 'request_id': request_id},
                                         request_id, APPROVAL_WAIT, on_interim=person_wait)

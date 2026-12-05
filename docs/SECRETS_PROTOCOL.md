@@ -131,7 +131,8 @@ and logs `codex_handoff`. It sends one
 identity and for a pending `request_id`, relays
 `{"v": 1, "request_id", "state": "person_wait", "page", "account", "wait_seconds", "hint"}` to that request's
 inbox subject, and replies `{"ok": true}`. The kit prints the notice and sends an urgent CSL
-message (which alone, by Luis's decision, also carries the device code and its URL, so the person
+message (which alone, by Luis's decision, also carries the device code and its URL when it goes to
+comms-orchestrator, the only allowed recipient; any other `--notify` gets it without, so the person
 can approve in their own browser)
 to comms-orchestrator (`--notify` to change; phase D routes it to Luis's person channel) and keeps waiting for the
 final reply. The person views the plain browser through an SSH tunnel and finishes the
