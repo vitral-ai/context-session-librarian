@@ -59,8 +59,13 @@ type adminRequest struct {
 
 func (s *Service) admin(ctx context.Context, body []byte) (response any, err error) {
 	var header struct{ Action string }
-	if json.Unmarshal(body, &header) == nil && header.Action == "comms-invite" {
-		return s.createCommsInvite(ctx, body, "owner")
+	if json.Unmarshal(body, &header) == nil {
+		switch header.Action {
+		case "comms-invite":
+			return s.createCommsInvite(ctx, body, "owner")
+		case "comms-reissue":
+			return s.reissueCommsCredential(ctx, body)
+		}
 	}
 	return s.adminAs(ctx, body, "owner")
 }

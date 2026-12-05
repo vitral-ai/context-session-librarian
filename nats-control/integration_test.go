@@ -3945,6 +3945,106 @@ func TestOperatorMode(t *testing.T) {
 		}
 	})
 
+	t.Run("CommsReissue", func(t *testing.T) {
+		service.mu.Lock()
+		originalClock := service.clock
+		service.clock = time.Now
+		service.mu.Unlock()
+		defer func() {
+			service.mu.Lock()
+			service.clock = originalClock
+			service.mu.Unlock()
+		}()
+		const name = "expired-credential-fixture"
+		body := admin(map[string]any{"action": "register", "name": name, "role": "worker", "cli": "codex", "machine": "fixture"})
+		var old credentials
+		if err := json.Unmarshal(body, &old); err != nil {
+			t.Fatal(err)
+		}
+		claims, err := jwt.DecodeUserClaims(old.JWT)
+		if err != nil {
+			t.Fatal(err)
+		}
+		current, revision, err := readState[Agent](ctx, service.state, "agent."+name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		consumer, err := service.stream.Consumer(ctx, "agent-"+name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		before, err := consumer.Info(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		local, err := nkeys.CreateUser()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer local.Wipe()
+		public, err := local.PublicKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := commsReissueRequest{Action: "comms-reissue", ID: randomID(), Name: name,
+			Machine: "fixture", PublicKey: public, ExpiredJWT: old.JWT}
+		payload := strings.Join([]string{"csl-comms-reissue-v1", "vi", req.ID, name, req.Machine, claims.Subject, public}, "\n")
+		signed, err := local.Sign([]byte(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Proof = base64.StdEncoding.EncodeToString(signed)
+		subject := "csl.vi.ctl.admin.owner"
+		assertResponseCode(t, fixtureRequest(t, ctx, owner, subject, req), "forbidden")
+		service.mu.Lock()
+		service.clock = func() time.Time { return old.ExpiresAt.Add(time.Second) }
+		service.mu.Unlock()
+		bad := req
+		bad.Proof = ""
+		assertResponseCode(t, fixtureRequest(t, ctx, owner, subject, bad), "forbidden")
+		assertResponseCode(t, fixtureRequest(t, ctx, peer, "csl.vi.ctl.admin.worker-a", req), "forbidden")
+		var issued struct {
+			JWT       string
+			ExpiresAt time.Time `json:"expires_at"`
+		}
+		var firstJWT string
+		for attempt := range 2 {
+			result := fixtureRequest(t, ctx, owner, subject, req)
+			assertResponseCode(t, result, "")
+			if err := json.Unmarshal(result, &issued); err != nil || issued.JWT == "" ||
+				!issued.ExpiresAt.Equal(old.ExpiresAt.Add(credentialLifetime+time.Second)) {
+				t.Fatal("reissue did not return the scoped JWT and anchored expiration")
+			}
+			if bytes.Contains(result, []byte(`"seed"`)) {
+				t.Fatal("reissue returned a seed")
+			}
+			updated, err := jwt.DecodeUserClaims(issued.JWT)
+			if err != nil || updated.Subject != public || updated.Name != name {
+				t.Fatal("reissue JWT identity mismatch")
+			}
+			stamp, _, err := readState[time.Time](ctx, service.state, "credential_issued."+name+"."+public)
+			if err != nil || stamp.Unix() != updated.IssuedAt {
+				t.Fatal("issuance marker does not match the signed IAT")
+			}
+			if attempt == 0 {
+				firstJWT = issued.JWT
+				// Model a crash after writing the issuance marker and before
+				// writing the credential expiration marker.
+				if err := service.state.Delete(ctx, "credential."+name+"."+public); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(time.Second)
+			} else if issued.JWT != firstJWT {
+				t.Fatal("reissue replay replaced the signed JWT")
+			}
+		}
+		_, afterRevision, err := readState[Agent](ctx, service.state, "agent."+name)
+		after, consumerErr := consumer.Info(ctx)
+		if err != nil || afterRevision != revision || consumerErr != nil || !after.Created.Equal(before.Created) ||
+			current.Machine != req.Machine {
+			t.Fatal("reissue changed registration or durable creation")
+		}
+	})
 	t.Run("MessageSnapshot", func(t *testing.T) {
 		const count = 512
 		want := make(map[string]uint64, count)
