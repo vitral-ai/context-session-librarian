@@ -830,7 +830,7 @@ class PersonNoticeTests(unittest.TestCase):
         self.assertNotIn('AB12-CD345', kit.person_notice_text(self.NOTICE, 'rid'))
         self.assertNotIn('enter code', kit.person_notice_text(self.NOTICE, 'rid', 'not a code; rm -rf'))
 
-    def test_login_sends_the_code_to_the_coordinator_only(self):
+    def login_notice(self, notify=None):
         sent, err = [], io.StringIO()
         notice = {**self.NOTICE}
 
@@ -844,15 +844,30 @@ class PersonNoticeTests(unittest.TestCase):
         script.write("print('code AB12-CD345', flush=True)\n")
         script.close()
         self.addCleanup(os.unlink, script.name)
-        args = types.SimpleNamespace(secret=None, purpose=None, command=[sys.executable, script.name], notify=None)
+        args = types.SimpleNamespace(secret=None, purpose=None, command=[sys.executable, script.name], notify=notify)
         with mock.patch.object(kit, 'send_person_notice', lambda session, to, line: sent.append((to, line))), \
                 mock.patch.object(sys, 'stdout', io.StringIO()), contextlib.redirect_stderr(err):
             kit.login_codex(args, Session())
+        return sent, err.getvalue()
+
+    def test_login_sends_the_code_to_the_coordinator_only(self):
+        sent, err = self.login_notice()
         self.assertEqual(sent[0][0], 'comms-orchestrator')
         self.assertIn('enter code AB12-CD345 at https://auth.openai.com/codex/device', sent[0][1])
-        waiting = [line for line in err.getvalue().splitlines() if 'waiting.' in line]
+        waiting = [line for line in err.splitlines() if 'waiting.' in line]
         self.assertTrue(waiting)
         self.assertNotIn('AB12-CD345', waiting[0])
+
+    def test_other_notify_recipient_gets_no_code(self):
+        sent, _ = self.login_notice(notify='cx-someone-else')
+        self.assertEqual(sent[0][0], 'cx-someone-else')
+        self.assertNotIn('AB12-CD345', sent[0][1])
+        self.assertNotIn('codex/device', sent[0][1])
+        self.assertIn('complete it in the approver browser within 10 min', sent[0][1])
+
+    def test_explicit_coordinator_still_gets_the_code(self):
+        sent, _ = self.login_notice(notify='comms-orchestrator')
+        self.assertIn('AB12-CD345', sent[0][1])
 
     def test_urgent_csl_notice_to_the_coordinator(self):
         calls = []
