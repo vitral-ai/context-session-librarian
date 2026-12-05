@@ -214,8 +214,9 @@ class MachineKitTests(unittest.TestCase):
         from csl_comms_join import claim_and_install
 
         with TemporaryDirectory() as directory:
-            root = Path(directory) / "machine-kit"
-            root.mkdir(mode=0o700)
+            home = Path(directory)
+            root = home / ".config/csl/machine-kit"
+            root.mkdir(mode=0o700, parents=True)
             (root / "credentials").mkdir(mode=0o700)
             expiry = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
             invite, session = str(uuid4()), str(uuid4())
@@ -232,7 +233,7 @@ class MachineKitTests(unittest.TestCase):
                 relay_calls.append(request)
                 raise BootstrapError("fixture response lost")
 
-            with (patch.multiple(KIT, ROOT=root, ADAPTER=root / "adapter.json",
+            with (patch.multiple(KIT, ROOT=root, HOME=home, ADAPTER=root / "adapter.json",
                                  CREDS=root / "machine.creds", SEED=root / "machine.seed"),
                   patch("csl_comms_join.relay_request", side_effect=relay),
                   patch.object(KIT, "ctl") as ctl):
@@ -241,7 +242,33 @@ class MachineKitTests(unittest.TestCase):
                         claim_and_install(KIT, {"id": invite, "expires_at": expiry}, "a" * 64,
                                           "https://join.example", {}, session)
 
-                attempt()
+                native_sync = os.fsync
+                directories = []
+
+                def fail_at_config(descriptor):
+                    if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+                        path = Path(os.readlink(f"/proc/self/fd/{descriptor}"))
+                        directories.append(path)
+                        if path == root.parent:
+                            raise OSError('synthetic directory sync failure')
+                    native_sync(descriptor)
+
+                with (patch("csl_comms_join.os.fsync", side_effect=fail_at_config),
+                      self.assertRaisesRegex(BootstrapError, "durably save")):
+                    claim_and_install(KIT, {"id": invite, "expires_at": expiry}, "a" * 64,
+                                      "https://join.example", {}, session)
+                self.assertEqual(directories, [root, root.parent])
+                self.assertEqual(relay_calls, [])
+
+                def track_sync(descriptor):
+                    if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+                        directories.append(Path(os.readlink(f"/proc/self/fd/{descriptor}")))
+                    native_sync(descriptor)
+
+                directories.clear()
+                with patch("csl_comms_join.os.fsync", side_effect=track_sync):
+                    attempt()
+                self.assertEqual(directories, [root, root.parent, root.parent.parent, home])
                 self.assertFalse(KIT.CREDS.exists())
                 self.assertEqual(list((root / "credentials").iterdir()), [])
                 with self.assertRaisesRegex(KIT.KitError, "already be claimed"):

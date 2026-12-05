@@ -219,6 +219,21 @@ def install_binding(kit, local, plan, session, jwt, seed):
         os.close(lock)
 
 
+def sync_claim_path(kit):
+    """Persist the keys, intent and fresh kit path before the remote commit."""
+    root, home = kit.ROOT.resolve(), kit.HOME.resolve()
+    if not root.is_relative_to(home):
+        raise BootstrapError('The private kit must be inside the local home directory')
+    for directory in (root, *root.parents):
+        descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        if directory == home:
+            break
+
+
 def claim_and_install(kit, plan, token, endpoint, local, session):
     from csl_nats_renewal import claims
     from csl_secrets_person import creds_text, wipe
@@ -243,13 +258,10 @@ def claim_and_install(kit, plan, token, endpoint, local, session):
             kit.write_json(journal, binding)
         elif saved != binding:
             raise BootstrapError('The saved join keys changed. Ask the owner to recover this registration.')
-        directory = os.open(kit.ROOT, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            # Persist both local keys and the exact claim intent before the
-            # relay can reserve the registration.
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+            sync_claim_path(kit)
+        except OSError:
+            raise BootstrapError('Could not durably save the join keys. Check local storage and retry this invite.') from None
         result = relay_request(endpoint, request, expires_at=plan['expires_at'])
         if result.get('state') == 'claimed':
             raise BootstrapError('Invite claim is recorded. Retry the same join when issuance is available.')
