@@ -84,6 +84,25 @@ class RenewalTests(unittest.IsolatedAsyncioTestCase):
         finally:
             key.wipe()
 
+    @unittest.skipIf(nkeys is None or nats is None, 'nkeys and nats-py are not installed')
+    async def test_expired_connection_fails_before_network_with_exact_error(self):
+        from csl_nats_renewal import CredentialsExpired
+
+        seed = self.replacement()['seed']
+        key = nkeys.from_seed(seed.encode('ascii'))
+        try:
+            jwt = token(name='worker', sub=key.public_key.decode('ascii'), exp=self.now, iss='signer')
+        finally:
+            key.wipe()
+        self.path.write_text(f"{JWT_START}\n{jwt}\n{SEED_START}\n{seed}\n")
+        settings = {'agents': {'worker': {'credentials': self.path}}, 'tenant': 'vi', 'cafile': '/fixture',
+                    'servers': ['tls://fixture.invalid:4222']}
+        with (patch('ssl.create_default_context'),
+              patch('nats.connect', new_callable=AsyncMock) as network,
+              self.assertRaisesRegex(CredentialsExpired, 'credentials expired')):
+            await Client.connect_active(settings, 'worker')
+        network.assert_not_awaited()
+
     @unittest.skipIf(nkeys is None, 'nkeys is not installed')
     async def test_enrollment_ack_signs_the_exact_message_with_installed_key(self):
         proof_id = str(uuid.uuid4())
