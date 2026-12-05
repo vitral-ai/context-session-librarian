@@ -39,6 +39,7 @@ type Agent struct {
 	RebindID      string    `json:"rebind_id,omitempty"`
 	HistoryPins   []string  `json:"history_pins,omitempty"`
 	RegisteredAt  time.Time `json:"registered_at,omitzero"`
+	CommsInviteID string    `json:"comms_invite_id,omitempty"`
 	// Kind is conversation (stored empty), runtime or machine. Runtime and
 	// machine identities have no conversation: cli none, no delivery, no pairs.
 	Kind string `json:"kind,omitempty"`

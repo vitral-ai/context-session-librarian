@@ -760,7 +760,8 @@ func (s *Service) deliveryTick(ctx context.Context) error {
 	var dueRecipients []string
 	for _, entry := range entries {
 		env := entry.record.Envelope
-		if entry.record.Sequence != 0 || !entry.record.HeldUntil.IsZero() || entry.record.ReadyAt.After(now) {
+		if entry.record.Sequence != 0 || !entry.record.HeldUntil.IsZero() ||
+			(entry.record.CheckPairRevision == 0 && entry.record.ReadyAt.After(now)) {
 			continue
 		}
 		if sequence, exists := batched[env.ID]; exists {
@@ -783,6 +784,38 @@ func (s *Service) deliveryTick(ctx context.Context) error {
 		if state.State == "dropped" || state.State == "refused" {
 			continue
 		}
+		if entry.record.CheckPairRevision != 0 {
+			if sequence, err := s.recoverPublication(ctx, entry); err != nil {
+				return err
+			} else if sequence != 0 {
+				continue
+			}
+			from := strings.TrimPrefix(entry.record.CheckCaller, channelCheckPrefix)
+			allowed, revision, pending, err := s.pairAllowed(ctx, from, env.To)
+			if err != nil {
+				return err
+			}
+			if pending {
+				continue
+			}
+			source, err := s.pairEndpoint(ctx, "owner", from)
+			if err != nil {
+				return err
+			}
+			target, err := s.pairEndpoint(ctx, "owner", env.To)
+			if err != nil {
+				return err
+			}
+			if !source.managed || !target.managed || !allowed || revision != entry.record.CheckPairRevision {
+				if err := s.ensureMessageState(ctx, entry.record); err != nil {
+					return err
+				}
+				if err := s.markDropped(ctx, env.ID, now); err != nil {
+					return err
+				}
+				continue
+			}
+		}
 		if err := s.ensureMessageState(ctx, entry.record); err != nil {
 			return err
 		}
@@ -804,7 +837,7 @@ func (s *Service) deliveryTick(ctx context.Context) error {
 				return err
 			}
 		}
-		if entry.record.ReadyAt.Equal(entry.record.AcceptedAt) {
+		if entry.record.CheckPairRevision != 0 || entry.record.ReadyAt.Equal(entry.record.AcceptedAt) {
 			if env.Kind == "system" || entry.record.CheckCaller != "" || entry.record.TeamWait || !entry.record.TeamSlot.IsZero() {
 				if err := s.recordServiceMessage(ctx, env); err != nil {
 					return err
