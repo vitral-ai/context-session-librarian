@@ -31,6 +31,7 @@ type Config struct {
 	MirrorProbe    func(context.Context) (map[string]uint64, error)
 	VerifyPairs    func(context.Context, []PairReadback) error
 	ProvisionConn  *nats.Conn
+	CommsJoinConn  *nats.Conn
 	RebindMachines []string
 	// UnprovisionedMachines have no machine adapter (today: the laptop).
 	// Only for these may the owner delegate issue a credential directly.
@@ -179,6 +180,19 @@ func (s *Service) Subscribe() ([]*nats.Subscription, error) {
 			return nil, err
 		}
 		subscriptions = append(subscriptions, delegate)
+	}
+	if join := s.config.CommsJoinConn; join != nil {
+		sub, err := join.Subscribe(s.subject("comms.join.*"), s.handleCommsJoin)
+		if err == nil {
+			subscriptions = append(subscriptions, sub)
+			err = join.FlushTimeout(5 * time.Second)
+		}
+		if err != nil {
+			for _, sub := range subscriptions {
+				_ = sub.Unsubscribe()
+			}
+			return nil, err
+		}
 	}
 	if err := s.conn.FlushTimeout(5 * time.Second); err != nil {
 		for _, sub := range subscriptions {
