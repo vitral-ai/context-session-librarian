@@ -3,6 +3,34 @@
 The owner runs these commands from the machine that holds the local owner credential.
 Use the NATS adapter configuration for the intended hub.
 
+## Invite a machine
+
+Run on the owner credential host. The private mode-0600 release config is
+`~/.config/csl/comms-release.json` and pins the approved HTTPS relay, bootstrap
+SHA-256 and release SHA-256 (`relay`, `bootstrap_sha256`, `release_sha256`).
+
+```bash
+csl comms invite MACHINE --agent NAME --cli codex --channel A,B \
+  --coordinator A --ttl 30m --nats-config "$adapter" --owner-creds "$owner_creds"
+```
+
+Give the printed line privately to the intended joiner. It contains the
+single-use code. The joiner runs it on an approved Linux user account with
+Python 3.12+, user systemd, Codex and its own native provider sign-in. Claude
+join also requires Claude Code. The bootstrap verifies the exact archive.
+Keys and hook/adapter configuration stay local. Re-run the same command on
+the same machine to resume. The installer prints `connected: NAME <-> A`
+after the delivery test. Never paste credentials, the invite, or private
+download links into shared logs.
+
+To adopt an existing session with an installed launcher, send the code on
+stdin to `csl comms join --relay RELAY --release-sha256 SHA --session UUID`. Remove the local kit
+with `~/.config/csl/machine-kit/bin/csl comms uninstall`. Its only services
+are `csl-kit-app-server.service`, `csl-kit-connector.service` and
+`csl-kit-connector-standby.service`. The owner revokes broker identities separately.
+
+## Channel
+
 ```bash
 csl comms channel A B --nats-config "$adapter" --owner-creds "$owner_creds"
 csl comms channel A B --remove --nats-config "$adapter" --owner-creds "$owner_creds"
