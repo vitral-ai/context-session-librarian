@@ -8,6 +8,130 @@ The version records below refer to their original published tags, which are unch
 
 ## Version records
 
+### v0.5.26 — proven standalone return to a retired checkpoint
+
+Standalone staging can return Codex or Claude to the same native checkpoint only
+when a saved release inventory proves the retired local files are unchanged and
+an authenticated handoff binds the exact owner, device, profile and request.
+Incoming append-only members must extend complete records; immutable companions
+must match. Unsupported rewrites, missing proof and divergent files are refused.
+Releases before this support did not save the required inventory and cannot
+establish return permission retroactively.
+
+The native lock protects a durable replacement plan and private archive of the
+old bytes. Companions publish before the primary, and exact-request recovery
+reestablishes file and directory durability before completion. A proven conflict
+after acquisition retains the acquired receipt and pending local fence; uncertain
+I/O remains unresolved. Neither case launches a provider or releases the source
+workspace pin. Oversized return proof does not block an ordinary forward release.
+
+Inherited comms changes add scoped invitations, a resumable join installer and
+invite-pinned private bootstrap, owner fleet inventory and directional channel
+checks, and credential reissue for existing registrations. Local credential
+expiry is reported separately from fleet delivery; join and inspection replies
+remain bound to their exact registered identity and persisted credential.
+
+Inherited comms PRs merged into the protected parent:
+
+- #349: owner-operated channel allow/deny and bidirectional confirmation.
+- #351: scoped, expiring invitations and exact local-key claim binding.
+- #352: invite-pinned private bootstrap and resumable local join installer.
+- #353: directional owner channel checks and grant-bound delivery receipts.
+- #354: owner-bound expired-credential reissue without changing registration/pairs.
+- #355: read-only broker inventory for owner/delegated comms status.
+- #356: explicit status/fix commands and local credential recovery.
+- #357: scoped join issuance, signed delivery acknowledgement and invited channels.
+- #358: exact installed-credential expiry diagnostics, separate from fleet delivery.
+
+Review evidence: cx-verify consolidated CLOSED source/local and protected
+merge-carry disposition, CSL `5bd2aa5e-9324-44f9-a899-3084070085ee`, for
+protected parent `c778c0e2e20e0f5cdfbc0e9589c3368ab4aa2762`:
+
+| PR | Exact final reviewed head | Protected merge |
+| --- | --- | --- |
+| #349 | `0ec0ea5c0549da903f982595a29b1b75774ea589` | `63fd1af6` |
+| #351 | `e4a8afd843a87a48fee20b86cb117857327140ba` | `d173ba64` |
+| #352 | `ee0316870bed9989ab8a54c65c1bdc82a1ac425b` | `9a3a437f` |
+| #353 | `4f6b86d5c3c5b9da7208af1bae319117ad26a175` | `62260c69` |
+| #354 | `6618caf9b6930eb3710c258619248ee282f26a43` | `a28e1b1d` |
+| #355 | `94fd1ac8b559e6eaf0f90147016ed374550b70df` | `8d8ab392` |
+| #356 | `ef282de1873008e7ccffb5a2a25339cabc5ace3e` | `032ce0bf` |
+| #357 | `066b4122f00d10aa09f64b549209c8556502d081` | `ce87b9e6` |
+| #358 | `6de7b306d91fdcc906ced72334eabae70a895500` | `c778c0e2` |
+
+The #349 carry changes generated provider-matrix ordering only from reviewed
+`8de63f0`; #352 has reviewed combined tree `9a448676`; #353's recomputed
+merge tree matches. These source dispositions do not establish comms deployment
+readiness or replace final release ancestry, install and publication checks.
+
+Comms-orchestrator confirmed ready to ship in CSL
+`8d0e50eb-6cd5-44fd-8f17-5482f3e6cb01`: all nine PRs are reviewed, merged
+and hosted-green where workflows exist. Existing non-opted-in agents gain no
+automatic activity; the acceptance channel was closed and denial verified.
+Invitations are owner-issued, single-use and capped at one hour. Status/fix
+remain owner/delegate operations. Isolated fix coverage passed, while live fix
+acceptance awaits natural credential expiry on 2026-12-06 at 15:46:14 UTC.
+Machine-renewal lifecycle follow-ups are excluded. This comms disposition does
+not cover #359, which has its own source, native and combined-pairing gates.
+
+Installing CSL does not enroll agents, start the machine kit, or create channels.
+Channel changes require an explicit authorized owner operation or an explicitly
+redeemed invitation and its signed delivery acknowledgement. The private join
+responder stays disabled without its separate configured credential. Existing
+non-comms users gain CLI commands but no automatic enrollment or channel changes.
+Existing opted-in NATS clients gain the #358 local expiry diagnostic before dial;
+status/fix/reissue remain explicit operations.
+
+Additional inherited optional secrets changes are #360 (keep Codex waiting up
+to ten minutes after a person handoff), #361 (classify an immediately exited
+plain browser as a failed start), and #362
+(optional bounded view-tunnel readiness check before the person notice). They
+are merged in protected main as `498b7594`, `67dd50fc` and `ae9fc644`.
+#364 repairs those paths with fixed-reason startup diagnostics (no raw Chromium
+stderr in structured logs) and browser-liveness checks before, during and after
+the view wait and before the person notice. Its protected merge is `ea4c0a85`
+from sec-review-approved `06046566`; cx-verify closed both original faults
+and verified their exact carry in CSL `8aa51083`.
+#365 (`aa214695`) adds the device approval notice; #366 (protected merge
+`3222edde`, head `2ca3b081`) repairs its recipient scope. #368 (merge
+`10595706`, head `764f1243`) and paired #369 (merge `e7ab0172`, head
+`33ecfe7f`) supersede the fixed recipient with registry-selected coordinators.
+The requesting agent sees the code, verification URL and deadline in its own
+conversation; only its validated coordinators receive the code-bearing CSL notice.
+Arbitrary `--notify` overrides remain code-free. The paired service can send one
+code-free owner email per attempt when its email endpoint is configured.
+#372 (protected merge `5364662b`, reviewed head `cff8ebf2`) repairs the
+email credential destination: only a parsed canonical HTTPS ACS origin is
+accepted, with no userinfo, path, query or fragment, and redirects are refused.
+Exact cx-verify source/local closure is CSL `58912484`; sec-review approved it.
+
+#367 (merge `a3645fb9`, head `f9f8e5d3`) improves explicitly requested comms joins:
+confirm before stopping a verified managed app-server, wait for unmanaged servers,
+and preserve eligible expired unfinished kits before retrying an invitation.
+#370 (merge `6e468833`, head `5c9a057a`) adds authenticated native-window reports,
+status evidence and ambiguity notices. #371 (merge `3c40ce1f`, head `d3921c68`)
+uses the paired capability to hold Claude inbox delivery without acknowledgement
+when the registered native window is missing or duplicated.
+
+The join and secrets changes require their explicit commands or running tools;
+email requires ACS configuration and is off by default. #370/#371 are an
+intentional behavior change for upgraded comms installs: duplicate/zero-window detection,
+a hook warning in a second window, held delivery while ambiguous, coordinator
+notice (fallback comms-orchestrator), and status lines. They are not inert.
+Installing CSL does not itself create channels or activate the kit/approver.
+Collector-only installs, including Host guided setup without comms enrollment,
+do not install comms hooks or start a comms receiver, and gain no hook warnings,
+delivery holds or coordinator notices in their sessions.
+Exact cx-verify source/merge-carry dispositions for #366–#371 are recorded in
+CSL `c4632757` (with #369 repaired by #372 as above). Comms readiness and scope
+are recorded in `aa5ec116`; laptop accepted the #370/#371 behavior in `16844344`
+after collector-only non-activation was confirmed. Final release ancestry,
+install, hosted/native and guarded publication checks remain separate.
+
+Upgrade a retained install from its exact archive and check the full commit
+version plus binding/workspace/Resume help. Host integration and product witness
+remain separate from CSL artifact validation. v0.5.21 remains DO NOT USE.
+
 ### v0.5.25 — personal collector device approval
 
 `csl sync sign-in --device-code` supports approval in another device's browser
