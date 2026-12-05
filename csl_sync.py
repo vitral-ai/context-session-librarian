@@ -221,6 +221,10 @@ def command(args, csl):
         if args.sync_action == 'standalone-writer':
             from csl_sync_mutation import read_wire
             standalone_request = read_wire(sys.stdin.buffer)
+            if standalone_request.get('action') == 'target-probe':
+                from csl_standalone_preflight import observe
+                print(json.dumps(observe(args.sync_home, standalone_request), separators=(',', ':')), flush=True)
+                return
             if standalone_request.get('action') == 'cancel-readback':
                 from csl_standalone_cancel import observe
                 print(json.dumps(observe(args.sync_home, standalone_request), separators=(',', ':')), flush=True)

@@ -65,7 +65,7 @@ def capture(state, q, manifest):
         if error.code != 'writer_checkpoint_limit': raise
 
 
-def inspect_retirement(state, registry, q, target):
+def inspect_retirement(state, registry, q, target, *, observational=False):
     """Observe retirement eligibility under the native lock; persist nothing.
 
     The caller supplies read-only state/Registry adapters for a preflight. This
@@ -108,7 +108,7 @@ def inspect_retirement(state, registry, q, target):
     receipt = handoff(registry, prior)
     if receipt['state'] != 'acquired':
         raise SyncError('native_destination_conflict')
-    probe(state, prior)
+    probe(state, prior, observational=True) if observational else probe(state, prior)
     return dict(schema_version=1, binding=binding(q), retired=proof,
                 prior_receipt=receipt, target=str(target), acquired=None, plan=None, conflict=False)
 

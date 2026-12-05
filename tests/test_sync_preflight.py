@@ -1,0 +1,99 @@
+"""Closed advisory probes, with no acquisition or durable intent creation."""
+import copy
+from pathlib import Path
+import tempfile
+import time
+import unittest
+import uuid
+from unittest.mock import patch
+
+import csl_standalone_preflight as preflight
+import csl_standalone_writer as writer
+from csl_sync_state import SyncError
+import test_sync_return as fixtures
+
+
+def envelope():
+    source = dict(host_id='host-'+'1'*16, environment_id=str(uuid.uuid4()), device_id=str(uuid.uuid4()),
+                  setup_sha256='a'*64, writer_generation=2, keeper_session_id='live-'+str(uuid.uuid4()),
+                  process=dict(pid=123, start_identity='linux:123'))
+    target = dict(host_id='host-'+'2'*16, environment_id=str(uuid.uuid4()), device_id=str(uuid.uuid4()),
+                  setup_sha256='b'*64, writer_generation=3)
+    intent = dict(schema_version=1, request_id=str(uuid.uuid4()), owner='a'*24, provider='claude',
+                  native_id=str(uuid.uuid4()), source=source, target=target,
+                  recording=dict(registry_session_id='session-1', snapshot_id='snapshot-2', package_manifest_sha256='c'*64),
+                  workspace=dict(generation=0, manifest_id='d'*64))
+    return dict(schema_version=1, action='target-probe', intent=intent, request_sha256=writer.manifest_digest(intent),
+                nonce=str(uuid.uuid4()), expires_at=int(time.time())+60)
+
+
+class PreflightTests(unittest.TestCase):
+    def test_closed_digest_and_no_watch_or_cwd_fields(self):
+        value = envelope()
+        self.assertEqual(preflight.validate(value), value)
+        variants = [value | {'expected_watch_pid': 1}, value | {'cwd': '/tmp'}, value | {'request_sha256': '0'*64}]
+        changed = copy.deepcopy(value)
+        changed['intent']['workspace']['generation'] = True
+        changed['request_sha256'] = writer.manifest_digest(changed['intent'])
+        variants.append(changed)
+        for bad in variants:
+            with self.assertRaises(SyncError): preflight.validate(bad)
+
+    def test_absent_profile_and_expired_nonce_do_not_create_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            missing = Path(directory)/'missing'
+            value = envelope()
+            self.assertEqual(preflight.observe(missing,value)['status'], 'unverified')
+            self.assertFalse(missing.exists())
+            with patch('csl_sync_observe.ObservedState', side_effect=AssertionError('must not read expired profile')):
+                self.assertEqual(preflight.observe(missing,value | {'expires_at': 0})['status'], 'unverified')
+            self.assertFalse(missing.exists())
+
+    def test_live_watch_probe_reads_committed_state_and_leaves_all_files_unchanged(self):
+        from contextlib import closing
+        import hashlib
+        from csl_sync_state import State, exclusive
+        from csl_sync_watch import watch_owner
+        value = envelope()
+        target = value['intent']['target']
+        with tempfile.TemporaryDirectory() as directory, closing(State(Path(directory)/'profile')) as state:
+            native = Path(directory)/'native'
+            locks = native/'.csl-writers'
+            locks.mkdir(parents=True, mode=0o700)
+            lock = locks/(hashlib.sha256(value['intent']['native_id'].encode()).hexdigest()+'.lock')
+            lock.touch(mode=0o600)
+            state.set('device_id', target['device_id'])
+            state.set('settings', dict(enabled=True, endpoint='https://registry.invalid', kind='local'))
+            state.set('host_binding', dict(account_id=value['intent']['owner'], device_id=target['device_id'],
+                binding={k: target[k] for k in ('host_id', 'environment_id')}))
+            with exclusive(state.root), watch_owner(state):
+                before = {str(p): (p.read_bytes(), p.stat().st_mtime_ns) for p in Path(directory).rglob('*') if p.is_file()}
+                with patch('csl_sync_providers.provider_home', return_value=native), \
+                        patch('csl_sync_writer.Writer.attest', return_value=value['intent']['owner']), \
+                        patch.object(preflight, 'eligibility', return_value=('eligible_return', 'e'*64)), \
+                        patch('csl_sync_state.State.__init__', side_effect=AssertionError('mutating State')):
+                    answer = preflight.observe(state.root, value)
+                self.assertEqual(answer['status'], 'eligible_return')
+                self.assertEqual(answer['retirement_proof_sha256'], 'e'*64)
+                self.assertEqual(set(answer), {'schema_version','request_id','request_sha256','nonce','expires_at','status','retirement_proof_sha256'})
+                self.assertEqual({str(p): (p.read_bytes(),p.stat().st_mtime_ns) for p in Path(directory).rglob('*') if p.is_file()}, before)
+
+    def test_retired_exact_checkpoint_is_only_advisory_and_drift_conflicts(self):
+        fixture = fixtures.ReturnTests('runTest')
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.fixture('claude')
+        q = fixture.q | {'action': 'target-probe'}
+        q.pop('cwd')
+        before = {str(p.relative_to(fixture.root)): p.read_bytes() for p in fixture.root.rglob('*') if p.is_file()}
+        with patch.object(writer,'probe') as stopped:
+            status, digest = preflight.eligibility(fixture.state, fixture, q)
+        self.assertEqual(status, 'eligible_return')
+        self.assertRegex(digest, '^[0-9a-f]{64}$')
+        self.assertTrue(stopped.call_args.kwargs['observational'])
+        self.assertEqual({str(p.relative_to(fixture.root)):p.read_bytes() for p in fixture.root.rglob('*') if p.is_file()}, before)
+        self.assertFalse(any(call[0]=='POST' for call in fixture.calls if call[1].endswith('/acquire')))
+        fixture.target.write_bytes(fixture.old_raw+b'{}\n')
+        with self.assertRaises(SyncError) as error:
+            preflight.eligibility(fixture.state, fixture, q)
+        self.assertEqual(error.exception.code, 'native_destination_conflict')

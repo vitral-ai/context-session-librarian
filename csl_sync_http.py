@@ -17,7 +17,8 @@ from csl_version import __version__ as VERSION
 
 MAX_RESPONSE = 16 * 1024 * 1024
 DEVICE_CODE_ERRORS = {'authorization_pending', 'slow_down', 'access_denied', 'expired_token', 'unauthorized_client'}
-ERROR_CODES = {'account_busy', 'recovery_sign_in_required', 'recovery_unbound',
+ERROR_CODES = {'writer_cancel_unauthorized', 'writer_handoff_acquired', 'writer_workspace_changed',
+               'writer_handoff_canceled', 'invalid_request', 'account_busy', 'recovery_sign_in_required', 'recovery_unbound',
                'unauthenticated', 'session_revoked', 'forbidden', 'not_found', 'invalid_input',
                'prefix_mismatch', 'revision_conflict', 'idempotency_conflict', 'limit_exceeded',
                'writer_device_required', 'writer_fenced', 'writer_in_use', 'writer_snapshot_changed',
