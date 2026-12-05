@@ -2,6 +2,7 @@ package control
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -57,6 +58,10 @@ type adminRequest struct {
 }
 
 func (s *Service) admin(ctx context.Context, body []byte) (response any, err error) {
+	var header struct{ Action string }
+	if json.Unmarshal(body, &header) == nil && header.Action == "comms-reissue" {
+		return s.reissueCommsCredential(ctx, body)
+	}
 	return s.adminAs(ctx, body, "owner")
 }
 
