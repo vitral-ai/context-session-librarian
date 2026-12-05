@@ -29,6 +29,26 @@ class ChannelTests(IsolatedAsyncioTestCase):
         self.assertEqual({(call.kwargs['directional_from'], call.kwargs['agent'])
                           for call in check.await_args_list}, {('worker-a', 'worker-b'), ('worker-b', 'worker-a')})
 
+    async def test_directional_receipt_lookup_keeps_the_exact_pair_and_id(self):
+        from csl_nats_check import check
+        try:
+            import nats  # noqa: F401
+        except ImportError:
+            self.skipTest('Optional NATS SDK is absent')
+
+        async def request(operation, body, **options):
+            self.assertEqual(operation, 'ctl.admin')
+            self.assertEqual(body, {'action': 'comms-channel-check', 'from': 'worker-a',
+                                    'to': 'worker-b', 'id': body['id']})
+            state = 'queued' if self.client.request.await_count == 1 else 'replied'
+            return {'id': body['id'], 'state': state}
+
+        self.client.request.side_effect = request
+        result = await check(self.client, agent='worker-b', directional_from='worker-a')
+        self.assertEqual(result['agents'][0]['state'], 'replied')
+        first, second = [call.args[1] for call in self.client.request.await_args_list]
+        self.assertEqual(first, second)
+
     async def test_remove_checks_two_directions_and_refuses_pending(self):
         self.client.request.side_effect = [
             {'a': 'worker-a', 'b': 'worker-b', 'allowed': False},
