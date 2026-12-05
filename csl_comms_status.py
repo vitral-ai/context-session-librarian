@@ -56,7 +56,7 @@ def open_command(row):
 def diagnosis(row, probe, owner_options):
     """Combine trusted credential facts with native delivery checks."""
     credential = row.get('credential_state')
-    if credential in ('revoked', 'expired'):
+    if credential == 'revoked':
         reason = credential
     elif probe.get('state') == 'replied':
         return ('OK', '-', '-')
@@ -219,13 +219,15 @@ async def check_rows(client, rows, settings):
                 and configured.get('cli', 'codex') == row['cli']):
             try:
                 claim = current_claims(configured['credentials'])
-                if claim['name'] == name:
+                metadata = claim.get('nats')
+                tags = metadata.get('tags') if isinstance(metadata, dict) else None
+                machine_tags = ([tag for tag in tags if isinstance(tag, str) and tag.startswith('machine:')]
+                                if isinstance(tags, list) else [])
+                if claim['name'] == name and machine_tags == ['machine:' + row['machine']]:
                     row['installed_credential_expiry'] = claim['exp']
-                    if claim['exp'] <= time.time():
-                        row['credential_state'] = 'expired'
             except (BridgeError, OSError, KeyError):
                 pass
-        if row['cli'] == 'none' or row['credential_state'] in ('expired', 'revoked'):
+        if row['cli'] == 'none' or row['credential_state'] == 'revoked':
             return row, {}
         async with slots:
             result = await check(client, agent=name, owner=True)
