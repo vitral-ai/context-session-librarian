@@ -43,10 +43,26 @@ Inherited comms PRs merged into the protected parent:
 - #357: scoped join issuance, signed delivery acknowledgement and invited channels.
 - #358: exact installed-credential expiry diagnostics, separate from fleet delivery.
 
-Review evidence for these nine PRs is in the CSL review lane: cx-verify issued
-exact CLOSED dispositions, including final-head/merged carry-over, as confirmed
-by laptop-orchestrator in CSL message `11a4572e-6015-43a8-9e32-e9d104753db0`.
-Their absence from GitHub's review list does not indicate missing review.
+Review evidence: cx-verify consolidated CLOSED source/local and protected
+merge-carry disposition, CSL `5bd2aa5e-9324-44f9-a899-3084070085ee`, for
+protected parent `c778c0e2e20e0f5cdfbc0e9589c3368ab4aa2762`:
+
+| PR | Exact final reviewed head | Protected merge |
+| --- | --- | --- |
+| #349 | `0ec0ea5c0549da903f982595a29b1b75774ea589` | `63fd1af6` |
+| #351 | `e4a8afd843a87a48fee20b86cb117857327140ba` | `d173ba64` |
+| #352 | `ee0316870bed9989ab8a54c65c1bdc82a1ac425b` | `9a3a437f` |
+| #353 | `4f6b86d5c3c5b9da7208af1bae319117ad26a175` | `62260c69` |
+| #354 | `6618caf9b6930eb3710c258619248ee282f26a43` | `a28e1b1d` |
+| #355 | `94fd1ac8b559e6eaf0f90147016ed374550b70df` | `8d8ab392` |
+| #356 | `ef282de1873008e7ccffb5a2a25339cabc5ace3e` | `032ce0bf` |
+| #357 | `066b4122f00d10aa09f64b549209c8556502d081` | `ce87b9e6` |
+| #358 | `6de7b306d91fdcc906ced72334eabae70a895500` | `c778c0e2` |
+
+The #349 carry changes generated provider-matrix ordering only from reviewed
+`8de63f0`; #352 has reviewed combined tree `9a448676`; #353's recomputed
+merge tree matches. These source dispositions do not establish comms deployment
+readiness or replace final release ancestry, install and publication checks.
 
 Installing CSL does not enroll agents, start the machine kit, or create channels.
 Channel changes require an explicit authorized owner operation or an explicitly
