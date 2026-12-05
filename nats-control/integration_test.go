@@ -95,6 +95,7 @@ func TestOperatorMode(t *testing.T) {
 		KeyValue: service.state, started: make(chan struct{}, 2), release: make(chan struct{}),
 		filters: []string{"message.*"},
 	}
+	service.config.CommsJoinConn = control
 	deliveryGate := &conversationReadGate{
 		KeyValue: readGate, started: make(chan struct{}, 1), release: make(chan struct{}),
 		filters: []string{"message.*", "msg.*"},
@@ -126,6 +127,92 @@ func TestOperatorMode(t *testing.T) {
 	peer := register("worker-a", "worker")
 	revoked := make(chan struct{})
 	third := register("worker-b", "worker", nats.NoReconnect(), nats.ClosedHandler(func(_ *nats.Conn) { close(revoked) }))
+	t.Run("CommsInvite", func(t *testing.T) {
+		id := randomID()
+		token := strings.Repeat("32", 32)
+		tokenHash := fmt.Sprintf("%x", sha256.Sum256(bytes.Repeat([]byte{0x32}, 32)))
+		request := commsInviteRequest{
+			Action: "comms-invite", TokenSHA256: tokenHash,
+			commsInvitePlan: commsInvitePlan{ID: id, Machine: "fixture-new", Name: "invite-worker",
+				CLI: "codex", Channels: []string{"sender"}, Coordinator: "sender", ReleaseSHA256: strings.Repeat("a", 64)},
+		}
+		invite := fixtureRequest(t, ctx, owner, "csl.vi.ctl.admin.owner", request)
+		var initial commsInviteReply
+		if err := json.Unmarshal(invite, &initial); err != nil || initial.State != "prepared" ||
+			initial.Name != request.Name || !slices.Equal(initial.Channels, request.Channels) ||
+			initial.ReleaseSHA256 != request.ReleaseSHA256 || time.Until(initial.ExpiresAt) < 29*time.Minute {
+			t.Fatalf("invalid invitation: %s (%v)", invite, err)
+		}
+		if replay := fixtureRequest(t, ctx, owner, "csl.vi.ctl.admin.owner", request); !bytes.Equal(invite, replay) {
+			t.Fatalf("owner replay changed the invite: %s", replay)
+		}
+		changed := request
+		changed.Machine = "different-machine"
+		assertResponseCode(t, fixtureRequest(t, ctx, owner, "csl.vi.ctl.admin.owner", changed), "forbidden")
+		assertResponseCode(t, fixtureRequest(t, ctx, peer, "csl.vi.ctl.admin.worker-a", request), "forbidden")
+		subject := "csl.vi.comms.join." + id
+		inboxName := "csl-control.comms.join." + id
+		relay := fixtureConnect(t, url, inboxName, fixtureCredentials(t, account, "fixture-join-relay",
+			[]string{subject}, []string{"_INBOX.csl.vi." + inboxName + ".>"}))
+		prepare := commsJoinRequest{Action: "prepare", Token: token}
+		if reply := fixtureRequest(t, ctx, relay, subject, prepare); !bytes.Equal(invite, reply) {
+			t.Fatalf("prepare changed the invite: %s", reply)
+		}
+		assertResponseCode(t, fixtureRequest(t, ctx, relay, subject,
+			commsJoinRequest{Action: "prepare", Token: strings.Repeat("00", 32)}), "forbidden")
+		assertResponseCode(t, fixtureRequest(t, ctx, relay, subject,
+			map[string]any{"action": "prepare", "token": token, "channels": []string{"worker-b"}}), "invalid")
+		machineKey, err := nkeys.CreateUser()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer machineKey.Wipe()
+		agentKey, err := nkeys.CreateUser()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer agentKey.Wipe()
+		claim := func(session string) commsJoinRequest {
+			t.Helper()
+			machine, _ := machineKey.PublicKey()
+			agent, _ := agentKey.PublicKey()
+			payload := []byte(strings.Join([]string{"csl-comms-join-v1", id, session, machine, agent}, "\n"))
+			ms, err := machineKey.Sign(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			as, err := agentKey.Sign(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return commsJoinRequest{Action: "claim", Token: token,
+				commsJoinBinding: commsJoinBinding{session, machine, agent},
+				MachineProof:     base64.StdEncoding.EncodeToString(ms), AgentProof: base64.StdEncoding.EncodeToString(as)}
+		}
+		first := claim(randomID())
+		bad := first
+		bad.AgentProof = bad.MachineProof
+		assertResponseCode(t, fixtureRequest(t, ctx, relay, subject, bad), "forbidden")
+		claimed := fixtureRequest(t, ctx, relay, subject, first)
+		var final commsInviteReply
+		if err := json.Unmarshal(claimed, &final); err != nil || final.State != "claimed" || !final.ExpiresAt.Equal(initial.ExpiresAt) {
+			t.Fatalf("claim response: %s (%v)", claimed, err)
+		}
+		if replay := fixtureRequest(t, ctx, relay, subject, first); !bytes.Equal(claimed, replay) {
+			t.Fatalf("claim replay changed result: %s", replay)
+		}
+		assertResponseCode(t, fixtureRequest(t, ctx, relay, subject, claim(randomID())), "forbidden")
+		service.mu.Lock()
+		originalClock := service.clock
+		service.clock = func() time.Time { return initial.ExpiresAt }
+		service.mu.Unlock()
+		defer func() {
+			service.mu.Lock()
+			service.clock = originalClock
+			service.mu.Unlock()
+		}()
+		assertResponseCode(t, fixtureRequest(t, ctx, relay, subject, first), "forbidden")
+	})
 	t.Run("DeliverySnapshot", func(t *testing.T) {
 		id, removed, added := randomID(), randomID(), randomID()
 		template := messageRecord{
