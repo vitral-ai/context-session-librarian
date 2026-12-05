@@ -6,9 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
@@ -27,18 +27,42 @@ type ACSMailer struct {
 	client     *http.Client
 }
 
+// acsHost is one ACS resource host: <resource>[.<region>].communication.azure.com.
+var acsHost = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?)?\.communication\.azure\.com$`)
+
+// acsOrigin parses endpoint as a bare https ACS origin: no userinfo, port,
+// path, query or fragment, and a canonical *.communication.azure.com host.
+// The service's identity token is only ever sent to that origin.
+func acsOrigin(endpoint string) (string, error) {
+	bad := errors.New("alert endpoint must be https://<resource>.communication.azure.com with nothing after the host")
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Scheme != "https" || u.Opaque != "" || u.User != nil || u.Port() != "" ||
+		(u.Path != "" && u.Path != "/") || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery ||
+		u.Fragment != "" || u.RawFragment != "" || u.Host != u.Hostname() || !acsHost.MatchString(u.Host) {
+		return "", bad
+	}
+	return "https://" + u.Host, nil
+}
+
 // NewACSMailer checks the endpoint and addresses. The identity needs an ACS
 // role that may send email (e.g. Communication and Email Service Owner).
 func NewACSMailer(endpoint, sender, recipient string, credential azcore.TokenCredential) (*ACSMailer, error) {
-	endpoint = strings.TrimRight(endpoint, "/")
-	if !strings.HasPrefix(endpoint, "https://") || !strings.HasSuffix(endpoint, ".communication.azure.com") {
-		return nil, errors.New("alert endpoint must be https://<resource>.communication.azure.com")
+	origin, err := acsOrigin(endpoint)
+	if err != nil {
+		return nil, err
 	}
 	if !mailAddress.MatchString(sender) || !mailAddress.MatchString(recipient) {
 		return nil, errors.New("alert sender and recipient must be email addresses")
 	}
-	return &ACSMailer{endpoint: endpoint, sender: sender, recipient: recipient, credential: credential,
-		client: &http.Client{Timeout: 30 * time.Second}}, nil
+	return &ACSMailer{endpoint: origin, sender: sender, recipient: recipient, credential: credential,
+		client: noRedirectClient()}, nil
+}
+
+// noRedirectClient never follows a redirect, so the bearer token cannot be
+// carried to another authority; a 3xx is just a failed send.
+func noRedirectClient() *http.Client {
+	return &http.Client{Timeout: 30 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
 type acsAddress struct {
