@@ -1,5 +1,6 @@
 """Codex approver: L6 procedure classification and the approval flow with a scripted fake browser."""
 import asyncio
+import os
 from pathlib import Path
 import unittest
 import unittest.mock
@@ -503,16 +504,34 @@ class PlainBrowserTests(unittest.TestCase):
             popen.return_value.poll.return_value = 0
             plain = approver.PlainChromium('/chromium', directory, 'https://auth.openai.com/codex/device', CODE)
             argv = popen.call_args.args[0]
-            page = Path(directory) / 'codex-device-code.html'
+            page = plain.code_page
             self.assertEqual(argv, ['/chromium', f'--user-data-dir={directory}', '--no-first-run',
-                                    '--no-default-browser-check', page.resolve().as_uri(),
-                                    'https://auth.openai.com/codex/device'])
+                                    '--no-default-browser-check', page.as_uri(), 'https://auth.openai.com/codex/device'])
             self.assertFalse(any('automation' in arg or 'remote-debugging' in arg or CODE in arg for arg in argv))
-            self.assertEqual(page.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(page.parent.parent, Path(directory))
+            self.assertEqual((page.stat().st_mode & 0o777, page.parent.stat().st_mode & 0o777), (0o600, 0o700))
             self.assertIn(CODE, page.read_text())
             self.assertNotIn(CODE, page.read_text().split('</title>')[0])  # not in the window title or history
             plain.stop()
-            self.assertFalse(page.exists())
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_code_page_never_follows_a_planted_link(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory, unittest.mock.patch('subprocess.Popen') as popen:
+            target = Path(directory) / 'elsewhere'
+            target.write_text('keep')
+            real_mkdtemp = tempfile.mkdtemp
+
+            def mkdtemp(**kwargs):
+                made = Path(real_mkdtemp(**kwargs))
+                (made / 'device-code.html').symlink_to(target)  # a link planted where the page goes
+                return str(made)
+            with unittest.mock.patch('tempfile.mkdtemp', mkdtemp):
+                with self.assertRaises(FileExistsError):
+                    approver.PlainChromium('/chromium', directory, 'https://auth.openai.com/', CODE)
+            self.assertEqual(target.read_text(), 'keep')
+            popen.assert_not_called()
 
     def test_failed_launch_removes_the_code_page(self):
         import tempfile
@@ -532,6 +551,55 @@ class PlainBrowserTests(unittest.TestCase):
             person = Path(directory) / 'profile-person'
             self.assertEqual(popen.call_args.args[0][1], f'--user-data-dir={person}')
             self.assertEqual(person.stat().st_mode & 0o777, 0o700)
+
+    def test_same_or_aliased_profile_is_refused(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            profile = Path(directory) / 'profile'
+            profile.mkdir()
+            (Path(directory) / 'alias').symlink_to(profile)
+            for person in (profile, Path(directory) / 'alias', Path(f'{directory}/profile/../profile'),
+                           profile / 'inside', Path(directory)):
+                with self.assertRaisesRegex(Exception, 'separate directory'):
+                    approver.PlaywrightBrowser(profile, '/chromium', person_profile=person)
+            approver.PlaywrightBrowser(profile, '/chromium', person_profile=Path(directory) / 'profile-person')
+
+    def test_alias_made_after_start_is_refused_before_either_launch(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory, unittest.mock.patch('subprocess.Popen') as popen:
+            profile, person = Path(directory) / 'profile', Path(directory) / 'profile-person'
+            profile.mkdir()
+            browser = approver.PlaywrightBrowser(profile, '/chromium')
+            person.symlink_to(profile)  # swapped in later
+            with self.assertRaisesRegex(Exception, 'separate directory'):
+                browser.plain('https://auth.openai.com/', CODE)
+            with self.assertRaisesRegex(Exception, 'separate directory'):
+                asyncio.run(browser.attach())
+            popen.assert_not_called()
+
+    def test_relative_profiles_become_absolute(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory, unittest.mock.patch('subprocess.Popen') as popen:
+            previous = os.getcwd()
+            os.chdir(directory)
+            try:
+                browser = approver.PlaywrightBrowser(Path('profile'), '/chromium', person_profile=Path('person'))
+                plain = browser.plain('https://auth.openai.com/', CODE)
+                self.assertEqual(popen.call_args.args[0][1], f'--user-data-dir={os.path.abspath("person")}')
+                self.assertTrue(popen.call_args.args[0][4].startswith('file:///'))
+                plain.remove_code()
+            finally:
+                os.chdir(previous)
+
+    def test_same_inode_under_another_path_is_refused(self):
+        stats = unittest.mock.Mock(st_dev=1, st_ino=2)
+        with unittest.mock.patch.object(Path, 'exists', return_value=True), \
+                unittest.mock.patch.object(Path, 'stat', return_value=stats):
+            with self.assertRaisesRegex(Exception, 'separate directory'):
+                approver.distinct_profiles('/a/profile', '/b/mount')
 
 
 class ServeTests(unittest.TestCase):

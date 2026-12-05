@@ -123,7 +123,8 @@ waits at most 15 minutes. A malformed code is `bad_request`.
 Person check: when OpenAI shows a Cloudflare check (`security_wait` that does not clear,
 or `captcha`) and the approver runs with `--person-wait`, it hands the page to a person:
 it closes its Playwright browser entirely and opens a plain Chromium (no automation flags,
-no debugging pipe) at that URL on the Xvfb display, with its own profile (`<profile>-person`),
+no debugging pipe) at that URL on the Xvfb display, with its own profile (`<profile>-person`;
+the approver refuses one that resolves to, aliases, contains or sits in `--profile`),
 and logs `codex_handoff`. It sends one
 `{"v": 1, "op": "login.codex.notice", "request_id", "attempt_id", "page", "wait_seconds", "account?"}` on its own
 `csl.<tenant>.ctl.secrets.<approver>`. csl-secrets accepts it only from the approver
