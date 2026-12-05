@@ -489,6 +489,9 @@ CODEX_LOGIN = ['codex', 'login', '--device-auth']
 CODE_WAIT, APPROVAL_WAIT, FINISH_WAIT = 60, 960, 120
 # After person_needed: a person who took over in the approver's plain browser may have approved the code already.
 PERSON_GRACE = 20
+# After a hand-off reply ("a person took over"): codex keeps waiting for the person's approval this long (the
+# approver's person window); the device code stays valid for 15 minutes.
+HANDOFF_WAIT, HANDOFF_MARK = 600, 'a person took over'
 
 
 PERSON_NOTICE_TO = 'comms-orchestrator'
@@ -578,12 +581,20 @@ def login_codex(args, session):
         if state != 'approved':
             detail = f': {message}' if message else ''
             if state == 'person_needed':
+                handoff = HANDOFF_MARK in (message or '')
+                if handoff:
+                    print(f'csl secrets: a person took over in the approver\'s plain browser; codex keeps waiting '
+                          f'for their approval (up to {HANDOFF_WAIT // 60} min).', file=sys.stderr, flush=True)
                 try:
-                    if child.wait(timeout=PERSON_GRACE) == 0:
-                        print('csl secrets: a person approved the code; codex signed in.', file=sys.stderr)
-                        return 0
+                    status = child.wait(timeout=HANDOFF_WAIT if handoff else PERSON_GRACE)
                 except subprocess.TimeoutExpired:
-                    pass
+                    status = None
+                if status == 0:
+                    print('csl secrets: a person approved the code; codex signed in.', file=sys.stderr)
+                    return 0
+                if handoff:
+                    ended = 'timed out' if status is None else f'codex exited {status}'
+                    raise KitError(f'Person hand-off: codex was not signed in ({ended})', 'person')
                 raise KitError(f'OpenAI wants a person check; the request went to the person channel{detail}', 'person')
             raise KitError(f"Approval {state or 'failed'}{detail}")
         try:

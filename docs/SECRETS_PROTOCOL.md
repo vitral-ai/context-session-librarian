@@ -136,7 +136,7 @@ final reply. The person views the plain browser through an SSH tunnel and finish
 sign-in and the code approval there (a second tab, on that display only, shows the device
 code from a 0600 file removed afterwards), then closes the window. The approver only watches
 from outside (is the process running) and replies `person_needed` ("a person took over");
-the kit then gives codex 20 seconds and exits 0 if codex signed in. If the window is still
+the kit then keeps codex waiting up to 10 more minutes and exits 0 once codex signs in, 3 if not. If the window is still
 open when the wait ends, it is closed and the reply is `person_needed` ("not completed in
 time"). The approver never goes on in its own
 browser after a person's check.
