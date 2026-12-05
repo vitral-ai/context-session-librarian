@@ -442,7 +442,7 @@ validates that exact package and publishes the same native ID without overwritin
 conflicting bytes. It durably records the exact intent and local fence, then acquires only the receipt's authorized target generation before fetching the scoped ZIP. A lost acquire response is recovered through that same request's readback; a failed ZIP read retries under the already acquired generation. Native files are published only after ZIP validation.
 
 Success emits only the closed identity/digest/state receipt (`adopted`, `released`
-or `staged`). Failure leaves stdout empty; exit 75 means retryable or unresolved,
+or `staged`). Except for the held-return conflict below, failure leaves stdout empty; exit 75 means retryable or unresolved,
 and exit 1 means refusal. Queue admission lasts 60 seconds, the serialized worker
 has a 120-second budget, and the client waits at most 190 seconds. A worker is
 terminated and reaped before the watcher starts another pass. A timeout or lost
@@ -451,6 +451,38 @@ readback or retry that request. Never issue a new UUID to recover an unknown
 outcome. Readback never acquires, releases, stages or launches; pending/unknown
 operations remain unresolved. Completed replay verifies current ownership and can
 survive a newer snapshot from the same writer.
+
+A same-native return may replace an unchanged retired checkpoint only when its
+completed local release, released writer fence, frozen exact member inventory,
+owner/profile/device binding, authenticated prior acquired receipt and fresh
+installed Host stopped proof all match. Releases made before this inventory was
+recorded cannot authorize replacement. The inventory and return records are
+private, durable JSON (retirement inventory at most 256 KiB; return record at most
+1 MiB). Before acquisition, missing proof or
+changed local bytes remain `native_destination_conflict`.
+
+The incoming scoped package must extend every retired append-only transcript or
+subagent at a complete-record boundary; immutable companions must match exactly.
+Missing members, rewritten history and unsupported Codex history/companions are
+refused. Acquisition alone never proves ancestry. CSL persists the exact acquired
+receipt and replacement plan, archives every retired member privately outside
+native discovery, then atomically replaces companions before the primary. Exact
+replay accepts only planned old/new bytes, verifies all final hashes and completes
+the same request without a second acquisition. It never releases the source
+workspace pin; target settlement remains the Host's responsibility.
+
+A proven return conflict after acquisition durably holds the target's pending
+writer fence. Exact stage and stage readback emit the same bounded closed stdout
+JSON with exit 1: `schema_version:1`, `action:"stage"`, `request_id`,
+`request_sha256`, `error:"native_return_conflict"`, `retryable:false`, and
+`acquired_receipt` containing the nine exact Registry handoff fields
+(`request_id`, `request_sha256`, `recording_id`, `snapshot_id`, `source_device_id`,
+`target_device_id`, `source_generation`, `target_generation`, `state:"acquired"`).
+The Host must compare all fields with its sealed intent and retain this held
+acquisition without launching a keeper, finalizing workspace transfer, releasing
+the source pin or retrying under a new UUID. Ambiguous acquisition never emits
+this authority envelope. Original bytes remain in place or recoverable in the
+private archive if a conflict is discovered during publication recovery.
 
 ### Workspace spools with a running watcher
 

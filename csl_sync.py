@@ -244,7 +244,10 @@ def command(args, csl):
             from csl_sync_mutation import read_wire, submit
             from csl_standalone_writer import validate
             request = validate(read_wire(sys.stdin.buffer))
-            print(json.dumps(submit(state, request), separators=(',', ':')))
+            receipt = submit(state, request)
+            print(json.dumps(receipt, separators=(',', ':')), flush=True)
+            if 'error' in receipt:
+                raise SystemExit(1)
             return
         if action == 'recover-connect-enrollment':
             from csl_sync_recovery import read_request, recover

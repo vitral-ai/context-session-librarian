@@ -416,6 +416,8 @@ class OperationTests(unittest.TestCase):
         self.stack.enter_context(patch('csl_sync_writer.Writer.attest', return_value=request()['account_id']))
         self.probe = self.stack.enter_context(patch.object(writer, 'probe'))
         self.source = self.stack.enter_context(patch.object(writer, 'source_manifest'))
+        if not getattr(self, 'real_retirement', False):
+            self.stack.enter_context(patch('csl_standalone_return.capture'))
         self.stack.enter_context(patch('csl_sync_http.Registry', return_value=self))
         self.q = request()
         self.row = dict(id=self.q['registry_session_id'], provider='codex', native_id=self.q['native_id'],

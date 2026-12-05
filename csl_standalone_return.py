@@ -1,0 +1,274 @@
+"""Conservative same-native return, anchored to a locally completed release.
+
+The native lock and pending writer fence remain held through every call here.
+Neither a larger generation nor acquiring a writer proves transcript ancestry.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import tempfile
+
+from csl_sync_state import SyncError, private_json, read_private_json, private_directory
+
+
+def save(path, value, *, limit=1024**2):
+    # The shared private reader is bounded to one MiB. Never persist a proof
+    # that could become unreadable after a crash or restart.
+    if len(json.dumps(value, separators=(',', ':'), ensure_ascii=True).encode('ascii')) > limit:
+        raise SyncError('writer_checkpoint_limit')
+    private_json(path, value, durable=True)
+
+
+def retirement_path(state, request_id):
+    return state.root / 'standalone-retired' / (request_id + '.json')
+
+
+def return_path(state, q):
+    return state.root / 'standalone-return' / q['request_id'] / 'intent.json'
+
+
+def inventory(provider, native_id):
+    from csl_sync_providers import raw_files, provider_home
+    from csl_resume import safe_destination
+    result = []
+    for item in raw_files(provider, native_id):
+        safe_destination(Path(item['path']), provider_home(provider))
+        if item['size'] != item['complete_length']:
+            raise SyncError('native_destination_conflict')
+        result.append({k: item[k] for k in ('path', 'file_key', 'relative_path', 'role', 'mode', 'sha256')} |
+                      {'bytes': item['size']})
+    return result
+
+
+def capture(state, q, manifest):
+    """Freeze the verified release checkpoint before any local/Registry effect."""
+    from csl_standalone_writer import binding, manifest_entry
+    from csl_sync_writer import profile_binding
+    files = inventory(q['provider'], q['native_id'])
+    expected = {(f['file_key'], f['relative_path'], f['role'], f['bytes'], f['sha256'])
+                for f in manifest_entry(q, manifest)['files']}
+    actual = {(f['file_key'], f['relative_path'], f['role'], f['bytes'], f['sha256']) for f in files}
+    if actual != expected or len(files) != len(expected):
+        raise SyncError('writer_snapshot_changed')
+    value = dict(schema_version=1, binding=binding(q), profile=profile_binding(state),
+                 manifest=manifest, files=files)
+    path = retirement_path(state, q['request_id'])
+    previous = read_private_json(path)
+    if previous is not None and previous != value:
+        raise SyncError('writer_request_conflict')
+    save(path, value, limit=256 * 1024)
+
+
+def prepare(state, registry, q, target):
+    """Admit an unchanged, provably retired target; never adopt an arbitrary file."""
+    from csl_standalone_writer import binding, handoff, manifest_entry, probe, validate, canonical_uuid
+    from csl_sync_writer import check_fence, profile_binding
+    local = state.session(q['provider'], q['native_id'])
+    old = local.get('writer', {})
+    fence = check_fence(state, q['provider'], q['native_id'])
+    if (not fence or fence['state'] != 'released' or old.get('state') != 'released' or
+            old.get('account_id') != q['account_id'] or old.get('device_id') != q['expected_device_id'] or
+            old.get('registry_id') != q['registry_session_id'] or
+            old.get('endpoint') != state.get('settings', {}).get('endpoint') or
+            type(old.get('generation')) is not int or not 0 < old['generation'] < q['source_generation']):
+        raise SyncError('native_destination_conflict')
+    old_id = old.get('request_id')
+    if not canonical_uuid(old_id):
+        raise SyncError('native_destination_conflict')
+    proof = read_private_json(retirement_path(state, old_id))
+    complete = read_private_json(state.root / 'standalone-writer' / (old_id + '-release.json'))
+    if (not proof or set(proof) != {'schema_version', 'binding', 'profile', 'manifest', 'files'} or
+            proof['schema_version'] != 1 or proof['profile'] != profile_binding(state) or
+            complete != {'binding': proof['binding'], 'state': 'complete'}):
+        raise SyncError('native_destination_conflict')
+    prior = validate(proof['binding'] | {k: q[k] for k in ('expected_watch_pid', 'expected_watch_birth')})
+    keys = ('account_id', 'expected_device_id', 'host_id', 'environment_id', 'setup_sha256',
+            'provider', 'native_id', 'registry_session_id')
+    if (prior['action'] != 'release' or any(prior[k] != q[k] for k in keys) or
+            prior['source_generation'] != old['generation'] or prior['snapshot_id'] != old.get('snapshot_id') or
+            prior['request_sha256'] != old.get('standalone_request') or
+            local.get('snapshot_id') != prior['snapshot_id']):
+        raise SyncError('native_destination_conflict')
+    manifest_entry(prior, proof['manifest'])
+    files = inventory(q['provider'], q['native_id'])
+    if files != proof['files'] or not any(f['path'] == str(target) and f['file_key'] == 'main' for f in files):
+        raise SyncError('native_destination_conflict')
+    # The old immutable acquired receipt proves that this release really retired
+    # the writer. It does not substitute for the member ancestry checks below.
+    receipt = handoff(registry, prior)
+    if receipt['state'] != 'acquired':
+        raise SyncError('native_destination_conflict')
+    probe(state, prior)
+    value = dict(schema_version=1, binding=binding(q), retired=proof,
+                 prior_receipt=receipt, target=str(target), acquired=None, plan=None, conflict=False)
+    save(return_path(state, q), value)
+    return value
+
+
+def load(state, q):
+    from csl_standalone_writer import binding
+    value = read_private_json(return_path(state, q))
+    if value is not None and (set(value) != {'schema_version', 'binding', 'retired', 'prior_receipt',
+                                            'target', 'acquired', 'plan', 'conflict'} or
+                              value['schema_version'] != 1 or value['binding'] != binding(q)):
+        raise SyncError('writer_request_conflict')
+    return value
+
+
+def acquired(state, q, value, receipt):
+    if value['acquired'] is not None and value['acquired'] != receipt:
+        raise SyncError('writer_request_conflict')
+    value['acquired'] = receipt
+    save(return_path(state, q), value)
+
+
+def conflict(state, q, value):
+    # A definitive conflict AFTER acquisition is held authority, not a rollback
+    # or permission to mint another UUID. Exact readback returns this same result.
+    value['conflict'] = True
+    save(return_path(state, q), value)
+    held(state, q, value)
+
+
+def held(state, q, value):
+    from csl_standalone_writer import record_writer, validate_handoff, verify_local_owner
+    # Recover a crash between the conflict record and its SQLite/fence update.
+    receipt = validate_handoff(q, value['acquired'])
+    local = verify_local_owner(state, q)
+    if (value['conflict'] is not True or receipt['state'] != 'acquired' or local.get('state') not in ('pending', 'publishing') or
+            local.get('generation') != q['source_generation'] + 1):
+        raise SyncError('writer_fenced')
+    record_writer(state, q, 'pending', q['source_generation'] + 1,
+                  registry_acquired=value['acquired'], return_conflict=True)
+    raise SyncError('native_return_conflict', retryable=False)
+
+
+def validate_plan(state, q, value, entry, plans):
+    """Require complete-record prefix ancestry; refuse rewrites and missing files."""
+    from csl_resume import same_bytes
+    from csl_sync_fs import open_read
+    old_files = {f['relative_path']: f for f in value['retired']['files']}
+    incoming = {f['relative_path']: f for f in entry['files']}
+    by_path = {str(destination): local for _, local, destination, _ in plans}
+    proposed = []
+    for item, (_, _, destination, _) in zip(entry['files'], plans, strict=True):
+        old = old_files.get(item['relative_path'])
+        proposed.append(dict(path=str(destination), sha256=item['sha256'], old=old))
+    if value['plan'] is not None:
+        if value['plan'] != proposed:
+            raise SyncError('writer_request_conflict')
+        return
+    if not set(old_files).issubset(incoming):
+        conflict(state, q, value)
+    # Unsupported Codex companion/history rewrites cannot be proven by its
+    # primary append-only transcript inventory.
+    if q['provider'] == 'codex' and len(incoming) != 1:
+        conflict(state, q, value)
+    # Validate complete JSON records for append-only companions as well as the
+    # primary (whose provider identity was checked by the caller).
+    from csl_canonical import strict_json
+    for item, (_, local, _, _) in zip(entry['files'], plans, strict=True):
+        if item['role'] != 'subagent': continue
+        with local.open('rb') as source:
+            while line := source.readline(8 * 1024**2 + 1):
+                try:
+                    if len(line) > 8 * 1024**2 or not line.endswith(b'\n'):
+                        raise ValueError()
+                    if line.strip() and not isinstance(strict_json(line), dict): raise ValueError()
+                except (ValueError, UnicodeError):
+                    conflict(state, q, value)
+    # Nothing is archived or swapped until every incoming member proves ancestry.
+    for relative, old in old_files.items():
+        item = incoming[relative]
+        if (old['file_key'], old['role']) != (item['file_key'], item['role']):
+            conflict(state, q, value)
+        new = by_path.get(old['path'])
+        if new is None or not same_bytes(Path(old['path']), old['sha256']):
+            conflict(state, q, value)
+        if old['mode'] == 'append' and old['role'] in ('transcript', 'subagent'):
+            if item['bytes'] < old['bytes']:
+                conflict(state, q, value)
+            with os.fdopen(open_read(new), 'rb') as source:
+                digest = hashlib.sha256(); left = old['bytes']; last = b''
+                while left:
+                    data = source.read(min(left, 1024**2))
+                    if not data: conflict(state, q, value)
+                    digest.update(data); left -= len(data); last = data[-1:]
+                if digest.hexdigest() != old['sha256'] or old['bytes'] and last != b'\n':
+                    conflict(state, q, value)
+        elif (item['bytes'], item['sha256']) != (old['bytes'], old['sha256']):
+            conflict(state, q, value)
+    value['plan'] = proposed
+    try:
+        save(return_path(state, q), value)
+    except SyncError as error:
+        if error.code != 'writer_checkpoint_limit': raise
+        value['plan'] = None
+        conflict(state, q, value)
+
+
+def verify_current(state, q, value, *, complete=False):
+    """Restart admits only planned old/new bytes, never an extra local branch."""
+    expected = {p['path']: p for p in value['plan']}
+    current = inventory(q['provider'], q['native_id'])
+    present = {f['path'] for f in current}
+    for item in current:
+        plan = expected.get(item['path'])
+        if plan is None:
+            conflict(state, q, value)
+        allowed = {plan['sha256']}
+        if not complete and plan['old'] is not None:
+            allowed.add(plan['old']['sha256'])
+        if item['sha256'] not in allowed:
+            conflict(state, q, value)
+    required = {p['path'] for p in value['plan'] if complete or p['old'] is not None}
+    if not required.issubset(present):
+        conflict(state, q, value)
+
+
+def publish(state, q, value, plans):
+    """Archive all retired bytes durably before the first atomic replacement."""
+    from csl_resume import safe_destination, same_bytes
+    from csl_sync_fs import open_read, durable_replace, flush_directory, protect_fd
+    from csl_sync_providers import provider_home
+    from csl_transfer import publish_session_file
+    verify_current(state, q, value)
+    archive = private_directory(return_path(state, q).parent / 'archive')
+    root = provider_home(q['provider'])
+    for index, old in enumerate(value['retired']['files']):
+        backup = archive / str(index)
+        path = Path(old['path']); safe_destination(path, root)
+        if not backup.exists():
+            if not same_bytes(path, old['sha256']): conflict(state, q, value)
+            publish_session_file(path, backup)
+            flush_directory(archive)
+        if not same_bytes(backup, old['sha256']): conflict(state, q, value)
+    for primary, local, destination, digest in sorted(plans):
+        safe_destination(destination, root)
+        item = next(p for p in value['plan'] if p['path'] == str(destination))
+        if destination.exists():
+            if same_bytes(destination, digest): continue
+            if item['old'] is None or not same_bytes(destination, item['old']['sha256']):
+                conflict(state, q, value)
+        elif item['old'] is not None:
+            conflict(state, q, value)
+        destination.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        safe_destination(destination, root)
+        fd, temporary = tempfile.mkstemp(prefix='.csl-return-', dir=destination.parent)
+        try:
+            protect_fd(fd)
+            with os.fdopen(fd, 'wb') as output, os.fdopen(open_read(local), 'rb') as source:
+                while data := source.read(1024**2): output.write(data)
+                output.flush(); os.fsync(output.fileno())
+            safe_destination(destination, root)
+            if item['old'] is None:
+                os.link(temporary, destination, follow_symlinks=False)
+            else:
+                if not same_bytes(destination, item['old']['sha256']): conflict(state, q, value)
+                durable_replace(temporary, destination)
+            flush_directory(destination.parent)
+            if not same_bytes(destination, digest): conflict(state, q, value)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+    verify_current(state, q, value, complete=True)
