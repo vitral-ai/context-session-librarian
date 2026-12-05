@@ -37,11 +37,12 @@ class JoinTests(unittest.TestCase):
         self.assertNotIn(self.token, str(body))
         self.assertEqual(body['ttl_seconds'], 1800)
         self.assertEqual(body['channels'], ['secrets-fork'])
-        line = join_line(self.invite_id, self.token, 'https://join.example', 'f' * 64)
+        line = join_line(self.invite_id, self.token, 'https://join.example', 'a' * 64, 'f' * 64)
         self.assertEqual(len(line.splitlines()), 1)
         tokens = shlex.split(line)
         self.assertIn(self.invite_id + '.' + self.token, tokens[:4])
         self.assertNotIn(self.token, ' '.join(tokens[4:]))
+        self.assertEqual(tokens[-2:], ['a' * 64, 'f' * 64])
         compile(tokens[6], '<bootstrap loader>', 'exec')
         args.channel = 'secrets-fork,seb-secrets'
         with self.assertRaises(BridgeError):

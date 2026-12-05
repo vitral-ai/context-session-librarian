@@ -145,13 +145,15 @@ def extract(archive, destination):
         raise BootstrapError('Could not extract the verified release archive') from None
 
 
-def bootstrap(origin, code, *, session=None):
+def bootstrap(origin, code, *, expected_sha256, session=None):
     invite_id, token = split_code(code)
     endpoint = join_endpoint(origin, invite_id)
     prepared = relay_request(endpoint, {'action': 'prepare', 'token': token})
     if prepared.get('id') != invite_id or prepared.get('state') not in ('prepared', 'claimed'):
         raise BootstrapError('Enrollment relay returned a different invite')
     release = release_descriptor(prepared, datetime.now(timezone.utc))
+    if release['sha256'] != expected_sha256:
+        raise BootstrapError('Release checksum differs from the owner-pinned join command')
     with TemporaryDirectory(prefix='csl-join-') as scratch:
         root = Path(scratch)
         archive = root / 'csl.tar.gz'
@@ -177,11 +179,15 @@ def main(argv=None):
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--relay', required=True, help='Trusted HTTPS enrollment relay origin.')
+    parser.add_argument('--release-sha256', required=True, help='Owner-pinned archive SHA-256.')
     parser.add_argument('--session', help='Adopt an existing native session UUID.')
     args = parser.parse_args(argv)
     try:
         # The opaque invite belongs on stdin, never in a child command line.
-        return bootstrap(args.relay, sys.stdin.readline(128).strip(), session=args.session)
+        if not re.fullmatch(HEX + '{64}', args.release_sha256):
+            raise BootstrapError('Use the SHA-256 from the owner-pinned join command')
+        return bootstrap(args.relay, sys.stdin.readline(128).strip(),
+                         expected_sha256=args.release_sha256, session=args.session)
     except BootstrapError as error:
         print(str(error), file=sys.stderr)
         return 1

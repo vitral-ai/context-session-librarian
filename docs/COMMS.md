@@ -5,7 +5,7 @@ Use the NATS adapter configuration for the intended hub.
 
 ## Invite a machine
 
-Run on the owner credential host. The local release config is
+Run on the owner credential host. The private mode-0600 release config is
 `~/.config/csl/comms-release.json` and pins the approved HTTPS relay, bootstrap
 SHA-256 and release SHA-256 (`relay`, `bootstrap_sha256`, `release_sha256`).
 
@@ -24,7 +24,7 @@ after the delivery test. Never paste credentials, the invite, or private
 download links into shared logs.
 
 To adopt an existing session with an installed launcher, send the code on
-stdin to `csl comms join --relay RELAY --session UUID`. Remove the local kit
+stdin to `csl comms join --relay RELAY --release-sha256 SHA --session UUID`. Remove the local kit
 with `~/.config/csl/machine-kit/bin/csl comms uninstall`. Its only services
 are `csl-kit-app-server.service`, `csl-kit-connector.service` and
 `csl-kit-connector-standby.service`. The owner revokes broker identities separately.

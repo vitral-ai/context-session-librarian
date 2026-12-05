@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 from csl_comms_bootstrap import (
-    BootstrapError, download, extract, join_endpoint, relay_request, release_descriptor, split_code,
+    BootstrapError, bootstrap, download, extract, join_endpoint, relay_request, release_descriptor, split_code,
 )
 
 
@@ -41,6 +41,21 @@ class BootstrapTests(unittest.TestCase):
             release_descriptor(prepared, now + timedelta(minutes=2))
         with self.assertRaisesRegex(BootstrapError, 'expired or invalid'):
             release_descriptor(dict(prepared, expires_at=now.isoformat()), now)
+
+    def test_relay_cannot_change_the_owner_release_pin(self):
+        now = datetime.now(timezone.utc)
+        invite = '8c97c293-6cf8-49e0-a234-dfd5fda120a7'
+        expiry = (now + timedelta(minutes=2)).isoformat()
+        prepared = {
+            'id': invite, 'state': 'prepared', 'expires_at': expiry, 'release_sha256': 'a' * 64,
+            'release': {'url': 'https://release.example/exact', 'sha256': 'a' * 64,
+                        'revision': 'b' * 40, 'size': 123, 'expires_at': expiry},
+        }
+        with (patch('csl_comms_bootstrap.relay_request', return_value=prepared),
+              patch('csl_comms_bootstrap.download') as get):
+            with self.assertRaisesRegex(BootstrapError, 'owner-pinned'):
+                bootstrap('https://join.example', invite + '.' + 'f' * 64, expected_sha256='c' * 64)
+        get.assert_not_called()
 
     def test_download_enforces_hash_and_length_before_use(self):
         data = b'verified fixture'

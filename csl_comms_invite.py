@@ -16,7 +16,7 @@ from csl_comms_bootstrap import BootstrapError, https_url
 # bootstrap only after the exact owner-pinned digest matches.
 BOOTSTRAP_LOADER = """import hashlib, sys
 from urllib.request import urlopen
-relay, digest = sys.argv[1:]
+relay, digest, release = sys.argv[1:]
 try:
     with urlopen(relay + '/v1/comms/bootstrap.py', timeout=30) as response:
         payload = response.read(65537)
@@ -24,14 +24,16 @@ except OSError:
     raise SystemExit('Cannot download CSL bootstrap. Retry the same invite.') from None
 if len(payload) > 65536 or hashlib.sha256(payload).hexdigest() != digest:
     raise SystemExit('CSL bootstrap checksum differs. Ask the owner to verify the release.')
-sys.argv = ['csl-comms-bootstrap', '--relay', relay]
+sys.argv = ['csl-comms-bootstrap', '--relay', relay, '--release-sha256', release]
 exec(compile(payload, '<verified CSL bootstrap>', 'exec'), {'__name__': '__main__'})
 """
 
 
 def owner_release(path):
+    from csl_nats import private_file
+
     try:
-        with path.expanduser().open('rb') as source:
+        with private_file(path).open('rb') as source:
             raw = source.read(4097)
         if len(raw) > 4096:
             raise ValueError
@@ -75,9 +77,10 @@ def invite_request(args, invite_id, token, digest):
     return request
 
 
-def join_line(invite_id, token, relay, bootstrap_digest):
+def join_line(invite_id, token, relay, bootstrap_digest, release_digest):
     # Keep this a single physical line while Python sees valid source newlines.
-    loader = shlex.join(['python3', '-c', 'exec(' + repr(BOOTSTRAP_LOADER) + ')', relay, bootstrap_digest])
+    loader = shlex.join(['python3', '-c', 'exec(' + repr(BOOTSTRAP_LOADER) + ')',
+                         relay, bootstrap_digest, release_digest])
     return "printf '%s\\n' " + shlex.quote(invite_id + '.' + token) + ' | ' + loader
 
 
@@ -104,7 +107,7 @@ def invite_command(args):
             raise BridgeError('Control did not confirm the exact invite')
 
     run_owner(args, create)
-    print(join_line(invite_id, token, relay, bootstrap_digest))
+    print(join_line(invite_id, token, relay, bootstrap_digest, digest))
 
 
 def add_invite(actions):

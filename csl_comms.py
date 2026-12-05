@@ -19,6 +19,7 @@ def add_commands(sub):
     add_invite(actions)
     join = actions.add_parser('join', help='Redeem an invite supplied on stdin.')
     join.add_argument('--relay', required=True)
+    join.add_argument('--release-sha256', required=True)
     join.add_argument('--session', help='Adopt an existing native session UUID.')
     join.set_defaults(func=join_command)
     uninstall = actions.add_parser('uninstall', help='Remove the locally installed communication kit.')
@@ -93,7 +94,7 @@ def channel_command(args):
 def join_command(args):
     from csl_comms_bootstrap import main
 
-    options = ['--relay', args.relay]
+    options = ['--relay', args.relay, '--release-sha256', args.release_sha256]
     if args.session:
         options += ['--session', args.session]
     if code := main(options):
