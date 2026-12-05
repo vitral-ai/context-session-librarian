@@ -82,6 +82,15 @@ non-comms users gain CLI commands but no automatic enrollment or channel changes
 Existing opted-in NATS clients gain the #358 local expiry diagnostic before dial;
 status/fix/reissue remain explicit operations.
 
+Additional inherited optional secrets changes are #360 (keep Codex waiting up
+to ten minutes after a person handoff), #361 (classify an immediately exited
+plain browser as a failed start, with private diagnostic capture), and #362
+(optional bounded view-tunnel readiness check before the person notice). They
+are merged in protected main as `498b7594`, `67dd50fc` and `ae9fc644`.
+These changes run only in the explicitly invoked secrets kit or approver; the
+standard collector installation does not activate either tool. Their release
+readiness and exact source dispositions remain required before publication.
+
 Upgrade a retained install from its exact archive and check the full commit
 version plus binding/workspace/Resume help. Host integration and product witness
 remain separate from CSL artifact validation. v0.5.21 remains DO NOT USE.

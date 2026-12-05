@@ -15,6 +15,10 @@
   private bootstrap, owner inventory/channel checks and credential reissue.
   Report exact local credential expiry separately from fleet delivery, and fence
   delegated inspection and directional receipts against identity changes.
+- Include optional secrets-kit/approver fixes #360–#362: keep Codex waiting
+  after a person handoff, report an immediately failed plain-browser start, and
+  optionally check view-tunnel readiness before notifying the person. These paths
+  require an explicitly running kit/approver; ordinary collector installs are unchanged.
 
 ## 0.5.25
 
