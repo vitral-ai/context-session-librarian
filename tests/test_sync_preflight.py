@@ -195,3 +195,88 @@ class PreflightTests(unittest.TestCase):
         with self.assertRaises(SyncError) as error:
             preflight.eligibility(fixture.state, fixture, q)
         self.assertEqual(error.exception.code, 'native_destination_conflict')
+
+
+class SourceReleaseEvidenceTests(unittest.TestCase):
+    def test_source_evidence_requires_complete_exact_release_and_is_read_only(self):
+        from contextlib import closing
+        import hashlib
+        from csl_sync_state import State, exclusive, private_json
+        from csl_sync_watch import watch_owner
+        from test_sync_mutation import request
+        value = envelope()
+        value['action'] = 'source-release-evidence'
+        intent, source = value['intent'], value['intent']['source']
+        release = request(action='release', request_id=intent['request_id'],
+            request_sha256=value['request_sha256'], provider=intent['provider'], native_id=intent['native_id'],
+            account_id=intent['owner'], expected_device_id=source['device_id'], source_device_id=source['device_id'],
+            target_device_id=intent['target']['device_id'], source_generation=source['writer_generation'],
+            host_id=source['host_id'], environment_id=source['environment_id'], setup_sha256=source['setup_sha256'],
+            registry_session_id=intent['recording']['registry_session_id'], snapshot_id=intent['recording']['snapshot_id'],
+            manifest_sha256=intent['recording']['package_manifest_sha256'])
+        release['stopped_proof']['keeper_session_id'] = source['keeper_session_id']
+        release['stopped_proof']['process'] = source['process']
+        with tempfile.TemporaryDirectory() as directory, closing(State(Path(directory)/'profile')) as state:
+            native = Path(directory)/'native'
+            locks = native/'.csl-writers'
+            locks.mkdir(parents=True, mode=0o700)
+            lock = locks/(hashlib.sha256(intent['native_id'].encode()).hexdigest()+'.lock')
+            lock.touch(mode=0o600)
+            state.set('device_id', source['device_id'])
+            state.set('settings', dict(enabled=True, endpoint='https://registry.invalid', kind='local'))
+            state.set('host_binding', dict(account_id=intent['owner'], device_id=source['device_id'],
+                binding={k: source[k] for k in ('host_id', 'environment_id')}))
+            state.save_session(release['provider'], release['native_id'], dict(snapshot_id=release['snapshot_id']))
+            journal = state.root/'standalone-writer'/(intent['request_id']+'-release.json')
+            saved = dict(binding=writer.binding(release), state='complete')
+            private_json(journal, saved, durable=True)
+            with patch('csl_sync_providers.provider_home', return_value=native):
+                writer.record_writer(state, release, 'released', source['writer_generation'])
+                with exclusive(state.root), watch_owner(state):
+                    def files():
+                        return {str(p): (p.read_bytes(), p.stat().st_mtime_ns) for p in Path(directory).rglob('*') if p.is_file()}
+                    def observe():
+                        before = files()
+                        with patch('csl_sync_writer.Writer.attest', return_value=intent['owner']), \
+                                patch.object(writer, 'probe') as stopped, \
+                                patch('csl_sync_state.State.__init__', side_effect=AssertionError('mutating State')):
+                            reply = preflight.observe_source(state.root, value)
+                        self.assertEqual(files(), before)
+                        if reply['status'] == 'stopped_released':
+                            self.assertTrue(stopped.call_args.kwargs['observational'])
+                        return reply
+                    reply = observe()
+                    self.assertEqual(reply['status'], 'stopped_released')
+                    self.assertEqual(reply['release_record_sha256'], writer.manifest_digest(saved))
+                    self.assertEqual(reply['source_stopped_proof'], dict(
+                        collector=dict(account_id=intent['owner'], device_id=source['device_id'], setup_sha256=source['setup_sha256']),
+                        recording=intent['recording'], writer_generation=source['writer_generation'], **release['stopped_proof']))
+                    self.assertEqual(set(reply), {'schema_version','request_id','request_sha256','nonce','expires_at',
+                        'status','source_stopped_proof','release_record_sha256'})
+                    for bad in (saved | {'state':'pending'}, saved | {'binding': saved['binding'] | {'setup_sha256':'f'*64}}):
+                        private_json(journal, bad)
+                        self.assertEqual(observe()['status'], 'unverified')
+                    private_json(journal, saved)
+                    with patch('csl_sync_writer.Writer.attest', return_value=intent['owner']), \
+                            patch.object(writer, 'probe', side_effect=SyncError('resume_stop_proof_required')):
+                        self.assertEqual(preflight.observe_source(state.root, value)['status'], 'unverified')
+                    lock.unlink()
+                    self.assertEqual(observe()['status'], 'unverified')
+                    self.assertFalse(lock.exists())
+                    lock.touch(mode=0o600)
+                    local = state.session(release['provider'], release['native_id'])
+                    state.save_session(release['provider'], release['native_id'], local | {'snapshot_id':'drift'})
+                    self.assertEqual(observe()['status'], 'unverified')
+                    state.save_session(release['provider'], release['native_id'], local)
+                    state.set('host_binding', None)
+                    self.assertEqual(observe()['status'], 'unverified')
+
+    def test_source_evidence_requires_workspace_and_never_creates_absent_profile(self):
+        value = envelope() | {'action':'source-release-evidence'}
+        with tempfile.TemporaryDirectory() as directory:
+            missing = Path(directory)/'absent'
+            self.assertEqual(preflight.observe_source(missing, value)['status'], 'unverified')
+            self.assertFalse(missing.exists())
+        del value['intent']['workspace']
+        value['request_sha256'] = writer.manifest_digest(value['intent'])
+        with self.assertRaises(SyncError): preflight.validate(value)

@@ -20,7 +20,7 @@ def validate(value):
     try:
         if (not isinstance(value, dict) or set(value) != {'schema_version', 'action', 'intent',
                 'request_sha256', 'nonce', 'expires_at'} or type(value['schema_version']) is not int or
-                value['schema_version'] != 1 or value['action'] != 'target-probe' or
+                value['schema_version'] != 1 or value['action'] not in ('target-probe', 'source-release-evidence') or
                 not writer.canonical_uuid(value['nonce']) or type(value['expires_at']) is not int or
                 not writer.matches(r'[0-9a-f]{64}', value['request_sha256'])):
             raise ValueError()
@@ -58,6 +58,8 @@ def validate(value):
                     not writer.matches(r'[0-9a-f]{64}', workspace['manifest_id'])):
                 raise ValueError()
         if writer.manifest_digest(q) != value['request_sha256']:
+            raise ValueError()
+        if value['action'] == 'source-release-evidence' and 'workspace' not in q:
             raise ValueError()
         if len(json.dumps(value, sort_keys=True, ensure_ascii=True, allow_nan=False,
                           separators=(',', ':')).encode('ascii')) > 8192:
@@ -154,6 +156,80 @@ def fresh_without_lock(state, q):
     return not check_fence(state, q['provider'], q['native_id']) and not state.session(q['provider'], q['native_id']).get('writer')
 
 
+def source_release(state, q, identity):
+    """Validate the exact completed source release, without consulting return inventory."""
+    from csl_sync_state import read_private_json
+    intent, source = q['intent'], q['intent']['source']
+    saved = read_private_json(state.root / 'standalone-writer' / (intent['request_id'] + '-release.json'))
+    if not isinstance(saved, dict) or set(saved) != {'binding', 'state'} or saved['state'] != 'complete':
+        raise SyncError('observation_unverified', retryable=True)
+    release = writer.validate(saved['binding'] | dict(expected_watch_pid=identity['pid'],
+                                                     expected_watch_birth=identity['birth']))
+    expected = dict(action='release', request_id=intent['request_id'], request_sha256=q['request_sha256'],
+        account_id=intent['owner'], expected_device_id=source['device_id'],
+        host_id=source['host_id'], environment_id=source['environment_id'], setup_sha256=source['setup_sha256'],
+        provider=intent['provider'], native_id=intent['native_id'],
+        registry_session_id=intent['recording']['registry_session_id'],
+        snapshot_id=intent['recording']['snapshot_id'], manifest_sha256=intent['recording']['package_manifest_sha256'],
+        source_device_id=source['device_id'], target_device_id=intent['target']['device_id'],
+        source_generation=source['writer_generation'])
+    if (any(type(release.get(k)) is not type(v) or release.get(k) != v for k, v in expected.items()) or
+            release['stopped_proof']['keeper_session_id'] != source['keeper_session_id'] or
+            release['stopped_proof']['process'] != source['process'] or
+            state.get('device_id') != source['device_id']):
+        raise SyncError('observation_unverified', retryable=True)
+    local = state.session(release['provider'], release['native_id'])
+    record = writer.verify_local_owner(state, release, completed=True)
+    fields = dict(endpoint=state.get('settings', {}).get('endpoint'),
+        registry_id=release['registry_session_id'], snapshot_id=release['snapshot_id'],
+        account_id=release['account_id'], device_id=release['expected_device_id'])
+    if (local.get('snapshot_id') != release['snapshot_id'] or
+            any(record.get(k) != v for k, v in fields.items()) or
+            state.get('host_binding') != dict(account_id=intent['owner'], device_id=source['device_id'],
+                binding={k: source[k] for k in ('host_id', 'environment_id')})):
+        raise SyncError('observation_unverified', retryable=True)
+    return release, writer.manifest_digest(saved)
+
+
+@observational_reads()
+def observe_source(root, value):
+    from csl_sync_observe import ObservedState, ObservedTokens, existing_lock, watcher, current_watcher
+    from csl_sync_providers import provider_home, ProviderError
+    from csl_sync_http import Registry, HTTP
+    from csl_sync_writer import Writer
+    q = validate(value)
+    if q['action'] != 'source-release-evidence':
+        raise SyncError('invalid_standalone_probe_request')
+    answer = {k: q[k] for k in ('schema_version', 'request_sha256', 'nonce', 'expires_at')}
+    answer.update(request_id=q['intent']['request_id'], status='unverified')
+    if not 0 < q['expires_at'] - time.time() <= 60:
+        return answer
+    try:
+        with closing(ObservedState(root)) as state:
+            identity = watcher(state)
+            intent = q['intent']
+            key = hashlib.sha256(intent['native_id'].encode()).hexdigest()
+            with existing_lock(provider_home(intent['provider']) / '.csl-writers' / (key + '.lock')):
+                release, digest = source_release(state, q, identity)
+                settings = state.get('settings', {})
+                if not settings.get('enabled'): return answer
+                registry = Registry(settings['endpoint'], ObservedTokens(state.root), http=HTTP(timeout=7, attempts=1))
+                if Writer(state, registry).attest(release['expected_device_id']) != release['account_id']:
+                    return answer
+                writer.probe(state, release, observational=True)
+                with closing(ObservedState(root)) as after:
+                    if source_release(after, q, identity) != (release, digest): return answer
+                    current_watcher(after.root, identity)
+                if q['expires_at'] <= time.time(): return answer
+                proof = dict(collector=dict(account_id=release['account_id'], device_id=release['expected_device_id'],
+                    setup_sha256=release['setup_sha256']), recording=intent['recording'],
+                    writer_generation=release['source_generation'], **release['stopped_proof'])
+                return answer | dict(status='stopped_released', source_stopped_proof=proof,
+                                     release_record_sha256=digest)
+    except (SyncError, OSError, KeyError, TypeError, ValueError, ProviderError):
+        return answer
+
+
 @observational_reads()
 def observe(root, value):
     from csl_sync_observe import ObservedState, ObservedTokens, existing_lock, watcher, current_watcher
@@ -161,6 +237,8 @@ def observe(root, value):
     from csl_sync_writer import Writer
     from csl_sync_providers import provider_home, ProviderError
     q = validate(value)
+    if q['action'] != 'target-probe':
+        raise SyncError('invalid_standalone_probe_request')
     answer = {k: q[k] for k in ('schema_version', 'request_sha256', 'nonce', 'expires_at')}
     answer.update(request_id=q['intent']['request_id'], status='unverified')
     if q['expires_at'] <= time.time(): return answer
