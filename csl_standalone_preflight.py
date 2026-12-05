@@ -1,6 +1,6 @@
 """Advisory target eligibility; never acquire, prepare or persist an intent."""
 from copy import deepcopy
-from contextlib import closing
+from contextlib import closing, nullcontext
 import hashlib
 import json
 from pathlib import Path
@@ -128,13 +128,32 @@ def observe(root, value):
             if Writer(state, registry).attest(request['expected_device_id']) != request['account_id']:
                 return answer
             key = hashlib.sha256(request['native_id'].encode()).hexdigest()
-            with existing_lock(provider_home(request['provider']) / '.csl-writers' / (key + '.lock')):
+            lock = provider_home(request['provider']) / '.csl-writers' / (key + '.lock')
+            missing = False
+            try:
+                lock.lstat()
+            except FileNotFoundError:
+                missing = True
+            with nullcontext() if missing else existing_lock(lock):
                 try:
                     status, proof = eligibility(state, registry, request)
                 except SyncError as error:
                     if error.code not in ('native_destination_conflict', 'writer_fenced', 'invalid_writer_fence'):
                         raise
                     status, proof = 'local_conflict', None
+                if missing:
+                    # An advisory fresh-path observation reserves nothing. It
+                    # may not inspect a return without its existing lock, and
+                    # any concurrently appearing lock makes this uncertain.
+                    if status != 'eligible_fresh': return answer
+                    try:
+                        lock.lstat()
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        return answer
+                    if eligibility(state, registry, request) != ('eligible_fresh', None):
+                        return answer
                 current_watcher(state.root, identity)
                 if q['expires_at'] <= time.time(): return answer
                 answer['status'] = status

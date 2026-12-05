@@ -64,7 +64,12 @@ def committed_image(database, wal):
     for offset in range(32, len(wal), stride):
         header, data = wal[offset:offset + 24], wal[offset + 24:offset + stride]
         number, size = struct.unpack('>II', header[:8])
-        if not number or number * page > LIMIT or size * page > LIMIT or header[8:16] != wal[16:24]:
+        # SQLite reuses a checkpointed WAL without truncating its old tail.
+        # Salt mismatch terminates the current cycle, just as for SQLite's
+        # reader. Never inspect or apply stale frames beyond that boundary.
+        if header[8:16] != wal[16:24]:
+            break
+        if not number or number * page > LIMIT or size * page > LIMIT:
             raise ValueError()
         checksum = _checksum(header[:8] + data, order, checksum)
         if checksum != struct.unpack('>II', header[16:24]):

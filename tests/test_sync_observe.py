@@ -10,6 +10,19 @@ from csl_sync_observe import ObservedState, committed_image
 
 
 class ObservationTests(unittest.TestCase):
+    def test_passive_checkpoint_reuses_wal_with_stale_tail(self):
+        with tempfile.TemporaryDirectory() as directory, closing(State(Path(directory)/'profile')) as state:
+            for number in range(12): state.set('cycle', number)
+            state.db.execute('PRAGMA wal_checkpoint(PASSIVE)')
+            state.set('cycle', 'reused')
+            before = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in state.root.iterdir()}
+            wal = before['state.sqlite-wal'][0]
+            page = int.from_bytes(wal[8:12], 'big')
+            self.assertNotEqual(wal[16:24], wal[32+page+24+8:32+page+24+16])
+            with closing(ObservedState(state.root)) as observed:
+                self.assertEqual(observed.get('cycle'), 'reused')
+            self.assertEqual({p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in state.root.iterdir()}, before)
+
     def test_live_wal_and_checkpoint_are_read_without_any_file_change(self):
         with tempfile.TemporaryDirectory() as directory, closing(State(Path(directory) / 'profile')) as state:
             state.set('settings', {'enabled': True, 'endpoint': 'https://registry.invalid'})

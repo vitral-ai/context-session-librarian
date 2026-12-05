@@ -110,6 +110,14 @@ class PreflightTests(unittest.TestCase):
                 self.assertEqual(answer['retirement_proof_sha256'], 'e'*64)
                 self.assertEqual(set(answer), {'schema_version','request_id','request_sha256','nonce','expires_at','status','retirement_proof_sha256'})
                 self.assertEqual({str(p): (p.read_bytes(),p.stat().st_mtime_ns) for p in Path(directory).rglob('*') if p.is_file()}, before)
+                lock.unlink()
+                before = {str(p): (p.read_bytes(),p.stat().st_mtime_ns) for p in Path(directory).rglob('*') if p.is_file()}
+                with patch('csl_sync_providers.provider_home', return_value=native), \
+                        patch('csl_sync_writer.Writer.attest', return_value=value['intent']['owner']):
+                    answer = preflight.observe(state.root, value)
+                self.assertEqual(answer['status'], 'eligible_fresh')
+                self.assertFalse(lock.exists())
+                self.assertEqual({str(p): (p.read_bytes(),p.stat().st_mtime_ns) for p in Path(directory).rglob('*') if p.is_file()}, before)
 
     def test_retired_exact_checkpoint_is_only_advisory_and_drift_conflicts(self):
         fixture = fixtures.ReturnTests('runTest')
