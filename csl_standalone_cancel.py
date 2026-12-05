@@ -1,5 +1,6 @@
 """Closed source checkpoint binding for stopped, unacquired cancellation."""
 from copy import deepcopy
+import json
 import re
 from urllib.parse import urlencode
 
@@ -62,8 +63,9 @@ def validate(value):
                     any(type(v) not in (int, str) or isinstance(v, str) and len(v) > 128 for v in birth) or
                     not isinstance(value['source_stopped_proof'], dict)):
                 raise ValueError()
-        from csl_sync_mutation import encoded
-        encoded(value)  # Enforce the existing combined Host wire bound.
+        if len(json.dumps(value, sort_keys=True, ensure_ascii=True, allow_nan=False,
+                          separators=(',', ':')).encode('ascii')) > 8192:
+            raise ValueError()
         return deepcopy(value) | {'intent': intent}
     except (ValueError, TypeError, KeyError, AttributeError):
         raise SyncError('invalid_standalone_cancel_request') from None

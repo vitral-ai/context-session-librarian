@@ -55,6 +55,14 @@ class CancelCheckpointTests(unittest.TestCase):
         for token in (None, '', 'not compact', 'a.b', 'a.b.c\n', 'a.'+'b'*16384+'.c'):
             with self.subTest(token=type(token)), self.assertRaises(SyncError):
                 cancel.validate(q | dict(authorization=token))
+        canonical = lambda v: json.dumps(v, ensure_ascii=True, sort_keys=True, allow_nan=False,
+                                        separators=(',', ':')).encode('ascii')
+        size = len(canonical(q))
+        q['authorization'] += 'x' * (8192-size)
+        self.assertEqual(len(canonical(q)), 8192)
+        self.assertEqual(cancel.validate(q), q)
+        with self.assertRaises(SyncError):
+            cancel.validate(q | {'authorization': q['authorization']+'x'})
 
     def test_exact_receipt_binds_publication_zero_and_original_proof(self):
         intent = self.intent()

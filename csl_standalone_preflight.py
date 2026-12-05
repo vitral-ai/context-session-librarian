@@ -2,6 +2,7 @@
 from copy import deepcopy
 from contextlib import closing
 import hashlib
+import json
 from pathlib import Path
 import time
 
@@ -55,8 +56,9 @@ def validate(value):
                 raise ValueError()
         if writer.manifest_digest(q) != value['request_sha256']:
             raise ValueError()
-        from csl_sync_mutation import encoded
-        encoded(value)
+        if len(json.dumps(value, sort_keys=True, ensure_ascii=True, allow_nan=False,
+                          separators=(',', ':')).encode('ascii')) > 8192:
+            raise ValueError()
         return deepcopy(value)
     except (ValueError, KeyError, TypeError, AttributeError):
         raise SyncError('invalid_standalone_probe_request') from None
