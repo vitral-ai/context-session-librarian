@@ -105,7 +105,7 @@ func TestOperatorMode(t *testing.T) {
 	}
 	statusGate := &conversationReadGate{
 		KeyValue: deliveryGate, started: make(chan struct{}, 1), release: make(chan struct{}),
-		filters: []string{"agent.*", "revoked.*", "credential.*.*", "session.*"},
+		filters: []string{"agent.*", "revoked.*", "credential.*.*", "session.*", "native-window.*.*"},
 	}
 	service.state = statusGate
 	if _, err := service.Subscribe(); err != nil {
@@ -3670,7 +3670,7 @@ func TestOperatorMode(t *testing.T) {
 		if err != nil || same.Sequence != record.Sequence {
 			t.Fatalf("check retry published a second envelope: %#v, %v", same, err)
 		}
-		for _, step := range []string{"agent_not_loaded", "hierarchy_instructions_missing"} {
+		for _, step := range []string{"agent_not_loaded", "hierarchy_instructions_missing", windowDuplicate, windowMissing} {
 			failed := randomID()
 			call(coordinator, "ctl.check.check-orch", checkRequest{ID: failed, To: "check-worker"}, "")
 			call(worker, "ctl.receipt.check-worker", sendResult{failed, "delivered"}, "")
@@ -4422,6 +4422,130 @@ func TestOperatorMode(t *testing.T) {
 		}
 		if row := read(); row.CredentialState != "revoked" {
 			t.Fatalf("revoked agent missing from status: %+v", row)
+		}
+	})
+	t.Run("NativeWindowReports", func(t *testing.T) {
+		const name, coordinator = "window-receiver", "window-coordinator"
+		if _, _, err := readState[Agent](ctx, service.state, "agent."+service.config.OwnerDelegate); errors.Is(err, jetstream.ErrKeyNotFound) {
+			register(service.config.OwnerDelegate, "orchestrator")
+		}
+		worker := register(name, "worker")
+		register(coordinator, "orchestrator")
+		admin(map[string]any{"action": "set-coordinators", "name": name, "coordinators": []string{coordinator}})
+		session := randomID()
+		if err := writeState(ctx, service.state, "session."+session, name, 0); err != nil {
+			t.Fatal(err)
+		}
+		request := func(conn *nats.Conn, who string, report nativeWindowReport, expected string) nativeWindowEvidence {
+			t.Helper()
+			raw := fixtureRequest(t, ctx, conn, "csl.vi.ctl.native_window."+who, report)
+			assertResponseCode(t, raw, expected)
+			var result nativeWindowEvidence
+			if err := json.Unmarshal(raw, &result); err != nil {
+				t.Fatal(err)
+			}
+			return result
+		}
+		hello := fixtureRequest(t, ctx, worker, "csl.vi.ctl.hello."+name, map[string]string{"client_version": "1.3.0+abc"})
+		if !strings.Contains(string(hello), `"native_window_v1":true`) {
+			t.Fatal("native window capability missing")
+		}
+		report := nativeWindowReport{Session: session, State: windowDuplicate, ClosePID: 200,
+			Windows: []nativeWindowLocator{{PID: 200, TTY: "tmux:keeper"}, {PID: 100, TTY: "pts/2"}}}
+		request(peer, "worker-a", report, "forbidden")
+		invalidReport := report
+		invalidReport.ClosePID = 999
+		request(worker, name, invalidReport, "invalid")
+		invalidReport = report
+		invalidReport.Windows = []nativeWindowLocator{{PID: 100, TTY: "/home/private"}, {PID: 200}}
+		request(worker, name, invalidReport, "invalid")
+		readRecord := func(slot string) nativeWindowRecord {
+			t.Helper()
+			record, _, err := readState[nativeWindowRecord](ctx, service.state, "native-window."+name+"."+slot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return record
+		}
+		notice := func(record nativeWindowRecord, message string) uint64 {
+			t.Helper()
+			id := stableID("native-window." + record.Episode + "." + coordinator)
+			row, _, err := readState[messageRecord](ctx, service.state, "message."+id)
+			if err != nil || row.Sequence == 0 || row.Envelope.To != coordinator || row.Envelope.Urgency != "urgent" ||
+				!strings.Contains(row.Envelope.Body, message) {
+				t.Fatalf("native window notice unavailable: %v", err)
+			}
+			return row.Sequence
+		}
+		observed := request(worker, name, report, "")
+		if observed.State != windowDuplicate || observed.Windows[0].PID != 100 || observed.ClosePID != 200 {
+			t.Fatalf("unexpected duplicate readback: %+v", observed)
+		}
+		duplicate := readRecord(session)
+		if !slices.Equal(duplicate.Notified, []string{coordinator}) {
+			t.Fatalf("unexpected recipients: %v", duplicate.Notified)
+		}
+		sequence := notice(duplicate, "Close the extra window PID 200 (tmux:keeper)")
+		report.Windows[0].TTY = "tmux:other"
+		request(worker, name, report, "")
+		unchanged := readRecord(session)
+		if unchanged.Episode != duplicate.Episode || notice(unchanged, "tmux:keeper") != sequence {
+			t.Fatal("duplicate-state replay republished the notice")
+		}
+		request(worker, name, nativeWindowReport{Session: session, State: windowMissing}, "")
+		missing := readRecord(session)
+		if missing.Episode == duplicate.Episode {
+			t.Fatal("zero-window transition did not start its own episode")
+		}
+		notice(missing, "No live window")
+		request(worker, name, nativeWindowReport{Session: session, State: windowReady,
+			Windows: []nativeWindowLocator{{PID: 100, TTY: "pts/2"}}}, "")
+		if ready := readRecord(session); ready.State != windowReady || len(ready.Notified) != 0 {
+			t.Fatal("ready report did not clear the episode")
+		}
+		legacy := randomID()
+		legacyReport := nativeWindowReport{Session: legacy, State: windowMissing}
+		if evidence := request(worker, name, legacyReport, ""); !evidence.Legacy {
+			t.Fatal("legacy report is not marked as evidence")
+		}
+		if _, _, err := readState[string](ctx, service.state, "session."+legacy); !errors.Is(err, jetstream.ErrKeyNotFound) {
+			t.Fatal("legacy report must never claim a session")
+		}
+		notice(readRecord("legacy"), "No live window")
+		rows := func() commsStatusAgent {
+			t.Helper()
+			raw := fixtureRequest(t, ctx, owner, "csl.vi.ctl.admin.owner",
+				map[string]string{"action": "comms-status", "machine": "fixture"})
+			var result struct{ Agents []commsStatusAgent }
+			if err := json.Unmarshal(raw, &result); err != nil {
+				t.Fatal(err)
+			}
+			for _, row := range result.Agents {
+				if row.Name == name {
+					return row
+				}
+			}
+			t.Fatal("status omitted the receiver")
+			return commsStatusAgent{}
+		}
+		row := rows()
+		if !slices.Equal(row.Sessions, []string{session}) || len(row.NativeWindows) != 1 ||
+			row.NativeWindows[0].State != windowReady || row.LegacyNativeWindow == nil || row.LegacyNativeWindow.Session != legacy {
+			t.Fatalf("status omitted exact native window evidence: %+v", row)
+		}
+		if err := writeState(ctx, service.state, "session."+legacy, "worker-a", 0); err != nil {
+			t.Fatal(err)
+		}
+		request(worker, name, legacyReport, "forbidden")
+		if row := rows(); len(row.NativeWindows) != 1 || row.NativeWindows[0].Session != session || row.LegacyNativeWindow != nil {
+			t.Fatal("status exposed stale metadata for a foreign session")
+		}
+		admin(map[string]any{"action": "settings", "name": service.config.OwnerDelegate, "role": "orchestrator"})
+		admin(map[string]any{"action": "set-coordinators", "name": name, "coordinators": []string{}})
+		request(worker, name, report, "")
+		fallback := readRecord(session)
+		if !slices.Equal(fallback.Notified, []string{service.config.OwnerDelegate}) {
+			t.Fatalf("uncoordinated receiver missed fallback: %v", fallback.Notified)
 		}
 	})
 }

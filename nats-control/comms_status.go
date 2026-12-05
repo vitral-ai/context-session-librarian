@@ -11,17 +11,19 @@ import (
 )
 
 type commsStatusAgent struct {
-	Name                 string    `json:"name"`
-	Machine              string    `json:"machine"`
-	CLI                  string    `json:"cli"`
-	Role                 string    `json:"role"`
-	Kind                 string    `json:"kind"`
-	Sessions             []string  `json:"sessions"`
-	CredentialState      string    `json:"credential_state"`
-	LatestIssuedExpiry   time.Time `json:"latest_issued_expiry,omitzero"`
-	ConsumerPresent      bool      `json:"consumer_present"`
-	WaitingPulls         int       `json:"waiting_pulls"`
-	LastConsumerActivity time.Time `json:"last_consumer_activity,omitzero"`
+	Name                 string                 `json:"name"`
+	Machine              string                 `json:"machine"`
+	CLI                  string                 `json:"cli"`
+	Role                 string                 `json:"role"`
+	Kind                 string                 `json:"kind"`
+	Sessions             []string               `json:"sessions"`
+	NativeWindows        []nativeWindowEvidence `json:"native_windows,omitempty"`
+	LegacyNativeWindow   *nativeWindowEvidence  `json:"legacy_native_window,omitempty"`
+	CredentialState      string                 `json:"credential_state"`
+	LatestIssuedExpiry   time.Time              `json:"latest_issued_expiry,omitzero"`
+	ConsumerPresent      bool                   `json:"consumer_present"`
+	WaitingPulls         int                    `json:"waiting_pulls"`
+	LastConsumerActivity time.Time              `json:"last_consumer_activity,omitzero"`
 }
 
 // commsStatus returns broker evidence. A valid issuance can exist before
@@ -42,7 +44,9 @@ func (s *Service) commsStatus(ctx context.Context, body []byte) (any, error) {
 	revoked := make(map[string]bool)
 	expiry := make(map[string]time.Time)
 	sessions := make(map[string][]string)
-	err := s.visitStateSnapshot(ctx, []string{"agent.*", "revoked.*", "credential.*.*", "session.*"},
+	sessionOwners := make(map[string]string)
+	windows := make(map[string]nativeWindowRecord)
+	err := s.visitStateSnapshot(ctx, []string{"agent.*", "revoked.*", "credential.*.*", "session.*", "native-window.*.*"},
 		func(entry jetstream.KeyValueEntry) error {
 			kind, name, _ := strings.Cut(entry.Key(), ".")
 			switch kind {
@@ -67,6 +71,14 @@ func (s *Service) commsStatus(ctx context.Context, body []byte) (any, error) {
 					return err
 				}
 				expiry[name] = later(expiry[name], expires)
+			case "native-window":
+				var window nativeWindowRecord
+				if err := json.Unmarshal(entry.Value(), &window); err != nil {
+					return err
+				}
+				if name == window.Agent+"."+window.Session || (window.Legacy && name == window.Agent+".legacy") {
+					windows[name] = window
+				}
 			case "session":
 				if !messageID.MatchString(name) {
 					return nil
@@ -76,6 +88,7 @@ func (s *Service) commsStatus(ctx context.Context, body []byte) (any, error) {
 					return err
 				}
 				sessions[agent] = append(sessions[agent], name)
+				sessionOwners[name] = agent
 			}
 			return nil
 		}, jetstream.IgnoreDeletes())
@@ -103,8 +116,18 @@ func (s *Service) commsStatus(ctx context.Context, body []byte) (any, error) {
 		slices.Sort(row.Sessions)
 		if revoked[name] {
 			row.CredentialState = "revoked"
-		} else if expiry[name].After(now) {
-			row.CredentialState = "current_issuance"
+		} else {
+			if expiry[name].After(now) {
+				row.CredentialState = "current_issuance"
+			}
+			for _, session := range row.Sessions {
+				if window := windows[name+"."+session]; window.matches(name, agent) {
+					row.NativeWindows = append(row.NativeWindows, window.nativeWindowEvidence)
+				}
+			}
+			if window := windows[name+".legacy"]; window.matches(name, agent) && sessionOwners[window.Session] == "" {
+				row.LegacyNativeWindow = &window.nativeWindowEvidence
+			}
 		}
 		if info := consumers[name]; info != nil {
 			row.ConsumerPresent, row.WaitingPulls = true, info.NumWaiting

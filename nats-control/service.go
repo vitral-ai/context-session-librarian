@@ -412,6 +412,8 @@ func (s *Service) control(ctx context.Context, caller, verb string, body []byte)
 		return s.check(ctx, caller, agent, body)
 	case "check_result":
 		return s.checkResult(ctx, caller, body)
+	case "native_window":
+		return s.reportNativeWindow(ctx, caller, agent, body)
 	case "put", "fetch", "file-acl":
 		return s.file(ctx, caller, verb, body)
 	case "hello", "renew":
@@ -510,7 +512,8 @@ func (s *Service) clientVersion(ctx context.Context, name, verb string, body []b
 		OrderedComplete bool   `json:"ordered_complete"`
 		MessageKinds    bool   `json:"message_kinds"`
 		TurnCompletion  bool   `json:"turn_completion_v1"`
-	}{request.ClientVersion, agent.Status, true, true, true}, nil
+		NativeWindow    bool   `json:"native_window_v1"`
+	}{request.ClientVersion, agent.Status, true, true, true, true}, nil
 }
 
 func (s *Service) checkVersion(ctx context.Context, caller, target, client string) (bool, error) {
