@@ -45,7 +45,10 @@ class PreflightTests(unittest.TestCase):
             for raw, succeeds in ((json.dumps(receipt), True),
                     (json.dumps(receipt | {'native_id': str(uuid.uuid4())}), False),
                     ('x'*(MAX_WIRE+1), False)):
-                binary.write_text('#!'+sys.executable+'\nimport sys\nsys.stdout.write('+repr(raw)+')\n')
+                binary.write_text('#!'+sys.executable+'\nimport sys\nassert sys.argv[1:] == '+
+                    repr(['standalone-keeper-receipt', '--provider', q['provider'],
+                          '--native-id', q['native_id'], '--observe'])+
+                    '\nsys.stdout.write('+repr(raw)+')\n')
                 binary.chmod(0o700)
                 before = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in root.iterdir()}
                 with patch.object(writer, 'installed_host', return_value=(root, binary)), \

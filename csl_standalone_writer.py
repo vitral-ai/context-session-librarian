@@ -174,7 +174,7 @@ def probe(state, q, *, observational=False):
             import threading
             from csl_sync_mutation import MAX_WIRE
             child = subprocess.Popen([str(binary), 'standalone-keeper-receipt', '--provider', q['provider'],
-                                      '--native-id', q['native_id']], env=env, stdin=subprocess.DEVNULL,
+                                      '--native-id', q['native_id'], '--observe'], env=env, stdin=subprocess.DEVNULL,
                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             captured = []
             def consume():
