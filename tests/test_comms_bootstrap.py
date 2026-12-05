@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
@@ -37,10 +38,12 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(release_descriptor(prepared, now), release)
         with self.assertRaisesRegex(BootstrapError, 'does not match'):
             release_descriptor(dict(prepared, release_sha256='c' * 64), now)
-        with self.assertRaisesRegex(BootstrapError, 'expired or invalid'):
+        with self.assertRaisesRegex(BootstrapError, 'Invite expired'):
             release_descriptor(prepared, now + timedelta(minutes=2))
-        with self.assertRaisesRegex(BootstrapError, 'expired or invalid'):
+        with self.assertRaisesRegex(BootstrapError, 'Invite expired'):
             release_descriptor(dict(prepared, expires_at=now.isoformat()), now)
+        with self.assertRaisesRegex(BootstrapError, 'Release link is expired'):
+            release_descriptor(prepared, now + timedelta(seconds=90))
 
     def test_relay_cannot_change_the_owner_release_pin(self):
         now = datetime.now(timezone.utc)
@@ -90,5 +93,24 @@ class BootstrapTests(unittest.TestCase):
             with patch('csl_comms_bootstrap.build_opener', return_value=opener):
                 with self.assertRaisesRegex(BootstrapError, hint) as raised:
                     relay_request('https://enroll.example', {'token': 'private-token'})
+            self.assertNotIn('private-token', str(raised.exception))
+            self.assertTrue(body.closed)
+
+    def test_relay_refusal_uses_exact_invite_expiry_and_server_time(self):
+        expiry = datetime(2026, 12, 5, 16, 34, 38, tzinfo=timezone.utc)
+        for server_time, deadline, expected in (
+            (expiry, expiry.isoformat(), 'Invite expired'),
+            (expiry - timedelta(seconds=1), expiry.isoformat(), 'verify the invite'),
+            (expiry, None, 'verify the invite'),
+            (None, expiry.isoformat(), 'verify the invite'),
+        ):
+            body = BytesIO(b'private response')
+            headers = {'Date': format_datetime(server_time, usegmt=True)} if server_time else {}
+            refusal = HTTPError('https://enroll.example', 403, 'private-token', headers, body)
+            opener = Mock()
+            opener.open.side_effect = refusal
+            with (patch('csl_comms_bootstrap.build_opener', return_value=opener),
+                  self.assertRaisesRegex(BootstrapError, expected) as raised):
+                relay_request('https://enroll.example', {'token': 'private-token'}, expires_at=deadline)
             self.assertNotIn('private-token', str(raised.exception))
             self.assertTrue(body.closed)

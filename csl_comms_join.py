@@ -112,7 +112,7 @@ def prepared_install(payload, kit):
         if file_digest(source, 'sha256').hexdigest() != release['sha256']:
             raise BootstrapError('Join archive digest differs from the verified release')
     with kit.locked_config():
-        kit.prepare(archive=archive, join_config=configuration)
+        kit.prepare(archive=archive, join_config=configuration, join_expiry=plan['expires_at'])
     # SDK and local key generation belong to the new private venv. Pass the
     # relay exchange through the pipe, never as a process argument.
     return subprocess.run([kit.PYTHON, kit.RELEASE / 'csl_comms_join.py', '--enroll'],
@@ -121,7 +121,7 @@ def prepared_install(payload, kit):
 
 def start_app_server(kit, local):
     kit.verify_units(local)
-    kit.check_runtime_path(local)
+    kit.check_runtime_path(local, handoff=True)
     kit.UNITS.mkdir(parents=True, exist_ok=True)
     for name, contents in kit.unit_files(local).items():
         path = kit.UNITS / name
@@ -219,15 +219,50 @@ def install_binding(kit, local, plan, session, jwt, seed):
         os.close(lock)
 
 
+def sync_claim_path(kit):
+    """Persist the keys, intent and fresh kit path before the remote commit."""
+    root, home = kit.ROOT.resolve(), kit.HOME.resolve()
+    if not root.is_relative_to(home):
+        raise BootstrapError('The private kit must be inside the local home directory')
+    for directory in (root, *root.parents):
+        descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        if directory == home:
+            break
+
+
 def claim_and_install(kit, plan, token, endpoint, local, session):
     from csl_nats_renewal import claims
     from csl_secrets_person import creds_text, wipe
 
-    machine = load_seed(kit, kit.SEED)
-    agent = load_seed(kit, kit.ROOT / 'join-agent.seed')
+    journal = kit.ROOT / 'join-claim.json'
+    agent_seed = kit.ROOT / 'join-agent.seed'
+    binding = {'id': plan['id'], 'session': session}
+    saved = None
+    if os.path.lexists(journal):
+        saved = json.loads(kit.private(journal).read_text())
+        if not isinstance(saved, dict) or any(saved.get(key) != value for key, value in binding.items()):
+            raise BootstrapError('The earlier join attempt belongs to a different invite or session')
+        if not kit.SEED.is_file() or not agent_seed.is_file():
+            raise BootstrapError('The saved join keys are incomplete. Ask the owner to recover this registration.')
+    machine, agent = bytearray(), bytearray()
     try:
+        machine = load_seed(kit, kit.SEED)
+        agent = load_seed(kit, agent_seed)
         request = claim_request(plan['id'], token, session, machine, agent)
-        result = relay_request(endpoint, request)
+        binding.update(machine_key=request['machine_key'], agent_key=request['agent_key'])
+        if saved is None:
+            kit.write_json(journal, binding)
+        elif saved != binding:
+            raise BootstrapError('The saved join keys changed. Ask the owner to recover this registration.')
+        try:
+            sync_claim_path(kit)
+        except OSError:
+            raise BootstrapError('Could not durably save the join keys. Check local storage and retry this invite.') from None
+        result = relay_request(endpoint, request, expires_at=plan['expires_at'])
         if result.get('state') == 'claimed':
             raise BootstrapError('Invite claim is recorded. Retry the same join when issuance is available.')
         test_id = confirm_claim(result, plan, request)
@@ -247,7 +282,7 @@ def announce(kit, endpoint, request, plan, test_id):
     import time
 
     for attempt in range(12):
-        result = relay_request(endpoint, request)
+        result = relay_request(endpoint, request, expires_at=plan['expires_at'])
         if confirm_claim(result, plan, request) != test_id:
             raise BootstrapError('Enrollment delivery test changed unexpectedly')
         if result['state'] == 'connected':

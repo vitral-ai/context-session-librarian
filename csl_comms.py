@@ -21,6 +21,7 @@ def add_commands(sub):
     join.add_argument('--relay', required=True)
     join.add_argument('--release-sha256', required=True)
     join.add_argument('--session', help='Adopt an existing native session UUID.')
+    join.add_argument('--invite-expires-at', help='Exact UTC expiry from the owner invite.')
     join.set_defaults(func=join_command)
     uninstall = actions.add_parser('uninstall', help='Remove the locally installed communication kit.')
     uninstall.set_defaults(func=uninstall_command)
@@ -99,6 +100,8 @@ def join_command(args):
     options = ['--relay', args.relay, '--release-sha256', args.release_sha256]
     if args.session:
         options += ['--session', args.session]
+    if args.invite_expires_at:
+        options += ['--invite-expires-at', args.invite_expires_at]
     if code := main(options):
         raise SystemExit(code)
 
