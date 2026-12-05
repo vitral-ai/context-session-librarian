@@ -23,13 +23,14 @@ the same machine to resume. The installer prints `connected: NAME <-> A`
 after the delivery test. Never paste credentials, the invite, or private
 download links into shared logs.
 
-If a managed Codex daemon already owns the target socket, join asks before
-stopping it through Codex. For an unmanaged server, close it from the terminal
-that started it and confirm to continue the same command. Join preserves an
-expired, unfinished kit for the same machine and agent under
+If a Codex daemon already owns the target socket, join shows the command to
+stop it from another terminal. Close an unmanaged server from its original
+terminal. Confirm after the socket is released to continue the same join.
+Join preserves an expired kit that has never attempted a claim for the same machine and agent under
 `~/.config/csl/machine-kit-INVITE_ID`. Earlier kits without a saved expiry
-need confirmation before they are set aside. If the invite expires, ask the
-owner for a new one.
+need confirmation before they are set aside. A kit with a possible claim keeps
+its original keys. Retry the same invite, or ask the owner to recover the
+registration after expiry.
 
 To adopt an existing session with an installed launcher, send the code on
 stdin to `csl comms join --relay RELAY --release-sha256 SHA --session UUID`. Remove the local kit

@@ -183,7 +183,7 @@ def confirm_on_terminal(message):
             writer.flush()
             return reader.readline().strip().lower() in ("y", "yes")
     except OSError:
-        raise KitError("Run the same invite in an interactive terminal to confirm the app-server handoff.") from None
+        raise KitError("Run the same invite in an interactive terminal to confirm the local change.") from None
 
 
 def managed_daemon(plan, socket_pid):
@@ -211,7 +211,7 @@ def managed_daemon(plan, socket_pid):
                 return None
             pid = json.loads(stream.read(4097)).get("pid")
         if type(pid) is int and pid > 0 and pid == socket_pid:
-            return command, env
+            return True
     except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.TimeoutExpired):
         pass
     return None
@@ -224,26 +224,14 @@ def check_runtime_path(plan, *, handoff=False):
         return
     if not handoff:
         raise KitError("An app-server already owns the shared socket. Close it normally before activation.")
-    managed = managed_daemon(plan, before[0])
-    if managed is None:
-        if not confirm_on_terminal(
-                f"An unmanaged app-server owns {path}. Close it from its original terminal, then continue here?"):
-            raise KitError("App-server handoff cancelled. Retry the same invite when ready.")
+    if managed_daemon(plan, before[0]):
+        command = "CODEX_HOME=" + shlex.quote(plan["codex_home"]) + " " + shlex.join(
+            [plan["codex"], "app-server", "daemon", "stop"])
+        guidance = f"Open Codex sessions may disconnect. In another terminal, run {command}."
     else:
-        if not confirm_on_terminal(
-                f"Stop the Codex daemon for {plan['codex_home']} and start the CSL app-server? "
-                "Open Codex sessions may disconnect."):
-            raise KitError("App-server handoff cancelled. Retry the same invite when ready.")
-        now = socket_owner(path, departed=before)
-        if now is None:
-            return
-        if now != before or managed_daemon(plan, before[0]) is None or socket_owner(path) != before:
-            raise KitError("The shared app-server socket owner changed. Retry the same invite.")
-        command, env = managed
-        try:
-            subprocess.run([*command, "stop"], env=env, capture_output=True, timeout=330, check=True)
-        except (OSError, subprocess.SubprocessError):
-            raise KitError("Codex daemon stop did not finish. Close it normally and retry the same invite.") from None
+        guidance = f"An app-server owns {path}. Close it from its original terminal."
+    if not confirm_on_terminal(guidance + " Continue this invite after it closes?"):
+        raise KitError("App-server handoff cancelled. Retry the same invite when ready.")
     if socket_owner(path, departed=before) is not None:
         raise KitError("The existing app-server still owns the socket. Close it normally and retry the same invite.")
 
@@ -294,6 +282,9 @@ def archive_expired_join(plan, join_config):
     if (os.path.lexists(ROOT / "join-connected.json") or os.path.lexists(CREDS)
             or adapter["agents"] != {} or any(credentials.iterdir())):
         raise KitError("The earlier kit has issued credentials or an agent binding. Ask the owner to check it.")
+    if any(os.path.lexists(path) for path in (ROOT / "join-claim.json", SEED, ROOT / "join-agent.seed")):
+        raise KitError("The earlier invite may already be claimed. Keep its keys and retry that invite, "
+                       "or ask the owner to recover its exact registration if it has expired.")
     if "invite_expires_at" in plan:
         try:
             expiry = datetime.fromisoformat(plan["invite_expires_at"])
@@ -318,8 +309,14 @@ def archive_expired_join(plan, join_config):
         raise KitError("A kit service has no matching installed unit. Ask the owner to inspect it.")
     if (ROOT / "bridge/connector.sock").exists() and not running.intersection((PRIMARY, STANDBY)):
         raise KitError("An unmanaged connector is using the earlier kit. Close it before continuing.")
-    if running and not confirm_on_terminal("Stop the earlier kit services and continue? Open Codex sessions may disconnect."):
-        raise KitError("Earlier kit retained. Retry when ready to set it aside.")
+    if running:
+        command = shlex.join(["systemctl", "--user", "stop", *sorted(running)])
+        if not confirm_on_terminal(
+                f"Open Codex sessions may disconnect. Run {command} in another terminal, then continue?"):
+            raise KitError("Earlier kit retained. Retry when ready to set it aside.")
+        verify_units(plan)
+        if not all(unit_stopped(name) for name in SERVICES):
+            raise KitError("An earlier kit service is still active.")
     saved = ROOT / "saved-user-units"
     if installed:
         saved.mkdir(mode=0o700, exist_ok=True)
@@ -327,7 +324,7 @@ def archive_expired_join(plan, join_config):
         for name in installed:
             if os.path.lexists(saved / name):
                 raise KitError("An earlier archived unit already exists. Ask the owner to inspect the kit.")
-        ctl("disable", "--now", *installed)
+        ctl("disable", *installed)
         if not all(unit_stopped(name) for name in SERVICES):
             raise KitError("An earlier kit service is still active.")
         for name in installed:

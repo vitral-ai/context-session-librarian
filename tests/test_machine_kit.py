@@ -129,7 +129,7 @@ class MachineKitTests(unittest.TestCase):
                 "status": "running", "backend": "pid", "socketPath": plan["socket"],
                 "managedCodexPath": str(home / "packages/app-server-daemon/current/codex"),
             }))
-            with (patch.object(KIT, "socket_owner", side_effect=[owner, owner, owner, None]),
+            with (patch.object(KIT, "socket_owner", side_effect=[owner, None]),
                   patch.object(KIT, "active", return_value=False),
                   patch.object(KIT, "confirm_on_terminal", return_value=True) as confirm,
                   patch.object(KIT.subprocess, "run", return_value=status) as run):
@@ -138,15 +138,15 @@ class MachineKitTests(unittest.TestCase):
             with patch.object(KIT.subprocess, "run", return_value=status):
                 self.assertIsNone(KIT.managed_daemon(plan, owner[0]))
         self.assertIn("may disconnect", confirm.call_args.args[0])
-        self.assertEqual([call.args[0][-1] for call in run.call_args_list], ["version", "version", "stop"])
-        self.assertTrue(run.call_args.kwargs["check"])
+        self.assertIn("app-server daemon stop", confirm.call_args.args[0])
+        self.assertEqual([call.args[0][-1] for call in run.call_args_list], ["version"])
         self.assertEqual(run.call_args.kwargs["env"]["CODEX_HOME"], plan["codex_home"])
 
     def test_join_handoff_never_stops_a_changed_or_unconfirmed_owner(self):
         plan = {"socket": "/fixture/app-server-control.sock", "codex": "/fixture/codex",
                 "codex_home": "/fixture"}
         owner = (210, 3, 4, 5)
-        for answer, replacement, message in ((False, owner, "cancelled"), (True, (211, 3, 5, 6), "owner changed")):
+        for answer, replacement, message in ((False, owner, "cancelled"), (True, (211, 3, 5, 6), "still owns")):
             with (patch.object(KIT, "socket_owner", side_effect=[owner, replacement]),
                   patch.object(KIT, "active", return_value=False),
                   patch.object(KIT, "confirm_on_terminal", return_value=answer),
@@ -205,8 +205,55 @@ class MachineKitTests(unittest.TestCase):
                         self.assertEqual((saved / "saved-user-units" / KIT.APP).read_bytes(), b"fixture unit")
                         verify.assert_called_once_with(plan)
                         self.assertEqual([call.args for call in ctl.call_args_list],
-                                         [("disable", "--now", KIT.APP), ("daemon-reload",)])
+                                         [("disable", KIT.APP), ("daemon-reload",)])
                     confirm.assert_not_called()
+
+    @unittest.skipUnless(importlib.util.find_spec("nkeys"), "optional NKeys SDK unavailable")
+    def test_lost_claim_reply_preserves_the_exact_keys_across_a_new_invite(self):
+        from csl_comms_bootstrap import BootstrapError
+        from csl_comms_join import claim_and_install
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory) / "machine-kit"
+            root.mkdir(mode=0o700)
+            (root / "credentials").mkdir(mode=0o700)
+            expiry = (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat()
+            invite, session = str(uuid4()), str(uuid4())
+            config = {"invite": invite, "machine": "fixture", "name": "worker", "agent": "worker",
+                      "client": "codex"}
+            plan = {"kit": config, "invite_expires_at": expiry}
+            KIT.write_json(root / "adapter.json", {"agents": {}})
+            relay_calls = []
+
+            def relay(endpoint, request, *, expires_at):
+                saved = json.loads(KIT.private(root / "join-claim.json").read_text())
+                self.assertEqual(saved, {"id": invite, "session": session, "machine_key": request["machine_key"],
+                                         "agent_key": request["agent_key"]})
+                relay_calls.append(request)
+                raise BootstrapError("fixture response lost")
+
+            with (patch.multiple(KIT, ROOT=root, ADAPTER=root / "adapter.json",
+                                 CREDS=root / "machine.creds", SEED=root / "machine.seed"),
+                  patch("csl_comms_join.relay_request", side_effect=relay),
+                  patch.object(KIT, "ctl") as ctl):
+                def attempt():
+                    with self.assertRaisesRegex(BootstrapError, "response lost"):
+                        claim_and_install(KIT, {"id": invite, "expires_at": expiry}, "a" * 64,
+                                          "https://join.example", {}, session)
+
+                attempt()
+                self.assertFalse(KIT.CREDS.exists())
+                self.assertEqual(list((root / "credentials").iterdir()), [])
+                with self.assertRaisesRegex(KIT.KitError, "already be claimed"):
+                    KIT.archive_expired_join(plan, dict(config, invite=str(uuid4())))
+                attempt()
+                self.assertEqual(relay_calls, [relay_calls[0]] * 2)
+                # Earlier releases could have sent the same request without a journal.
+                (root / "join-claim.json").unlink()
+                with self.assertRaisesRegex(KIT.KitError, "already be claimed"):
+                    KIT.archive_expired_join(plan, dict(config, invite=str(uuid4())))
+                ctl.assert_not_called()
+                self.assertTrue(root.is_dir())
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux connector lock")
     def test_claude_offline_boundary_uses_private_routes_after_foreign_claim(self):

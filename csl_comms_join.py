@@ -223,10 +223,33 @@ def claim_and_install(kit, plan, token, endpoint, local, session):
     from csl_nats_renewal import claims
     from csl_secrets_person import creds_text, wipe
 
-    machine = load_seed(kit, kit.SEED)
-    agent = load_seed(kit, kit.ROOT / 'join-agent.seed')
+    journal = kit.ROOT / 'join-claim.json'
+    agent_seed = kit.ROOT / 'join-agent.seed'
+    binding = {'id': plan['id'], 'session': session}
+    saved = None
+    if os.path.lexists(journal):
+        saved = json.loads(kit.private(journal).read_text())
+        if not isinstance(saved, dict) or any(saved.get(key) != value for key, value in binding.items()):
+            raise BootstrapError('The earlier join attempt belongs to a different invite or session')
+        if not kit.SEED.is_file() or not agent_seed.is_file():
+            raise BootstrapError('The saved join keys are incomplete. Ask the owner to recover this registration.')
+    machine, agent = bytearray(), bytearray()
     try:
+        machine = load_seed(kit, kit.SEED)
+        agent = load_seed(kit, agent_seed)
         request = claim_request(plan['id'], token, session, machine, agent)
+        binding.update(machine_key=request['machine_key'], agent_key=request['agent_key'])
+        if saved is None:
+            kit.write_json(journal, binding)
+        elif saved != binding:
+            raise BootstrapError('The saved join keys changed. Ask the owner to recover this registration.')
+        directory = os.open(kit.ROOT, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            # Persist both local keys and the exact claim intent before the
+            # relay can reserve the registration.
+            os.fsync(directory)
+        finally:
+            os.close(directory)
         result = relay_request(endpoint, request, expires_at=plan['expires_at'])
         if result.get('state') == 'claimed':
             raise BootstrapError('Invite claim is recorded. Retry the same join when issuance is available.')
