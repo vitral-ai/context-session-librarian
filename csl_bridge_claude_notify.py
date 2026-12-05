@@ -14,7 +14,7 @@ import socket
 import stat
 import struct
 
-from csl_bridge_store import BridgeError, Store, compact_message, decode, encode
+from csl_bridge_store import BridgeError, Store, compact_message, decode, encode, identifier
 from csl_bridge_mailbox import now, timestamp
 
 WAKE_TEXT = 'CSL: new messages'
@@ -80,6 +80,32 @@ def endpoint(config, session, *, missing_ok=False):
         if key.get(field) != record.get(field):
             raise BridgeError('Native peer identity changed')
     return record, path, key['peerToken']
+
+
+def session_directory(profile, session):
+    """Read bounded cwd metadata for one exact locally owned Claude session."""
+    profile = Path(profile).expanduser().resolve()
+    session = identifier(session)
+    files = list((profile / 'projects').glob(f'*/{session}.jsonl'))
+    if len(files) != 1 or not files[0].resolve().is_relative_to(profile / 'projects'):
+        return None
+    try:
+        descriptor = os.open(files[0], os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(descriptor, 'rb') as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+                return None
+            for _ in range(32):
+                line = source.readline(65537)
+                if not line or len(line) > 65536:
+                    break
+                record = json.loads(line)
+                if (isinstance(record, dict) and record.get('sessionId') == session
+                        and isinstance(record.get('cwd'), str)):
+                    return record['cwd']
+    except (OSError, ValueError):
+        return None
+    return None
 
 
 @contextmanager

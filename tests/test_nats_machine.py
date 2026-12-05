@@ -759,7 +759,8 @@ class MachineTests(unittest.TestCase):
             reply = ask('inspect')
             self.assertEqual(reply['state'], 'ready')
             self.assertEqual(reply['inspect'], {'session': self.thread, 'cwd': None, 'process': 'absent',
-                                                'adapter': 'stopped', 'hooks': 'ok', 'cross_session': None})
+                                                'adapter': 'stopped', 'hooks': 'ok', 'cross_session': None,
+                                                'claude_config': str(self.profile)})
             self.assertEqual(ask('inspect', 'nobody')['inspect']['adapter'], 'not_configured')
             raw = read_private(settings)
             raw['hooks'].pop('Stop')

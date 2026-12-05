@@ -15,6 +15,8 @@ def add_commands(sub):
     channel.add_argument('--remove', action='store_true')
     add_owner_options(channel)
     channel.set_defaults(func=channel_command)
+    from csl_comms_status import add_status_and_fix
+    add_status_and_fix(actions)
 
 
 def add_owner_options(parser):
