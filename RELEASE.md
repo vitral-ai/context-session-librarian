@@ -64,6 +64,16 @@ The #349 carry changes generated provider-matrix ordering only from reviewed
 merge tree matches. These source dispositions do not establish comms deployment
 readiness or replace final release ancestry, install and publication checks.
 
+Comms-orchestrator confirmed ready to ship in CSL
+`8d0e50eb-6cd5-44fd-8f17-5482f3e6cb01`: all nine PRs are reviewed, merged
+and hosted-green where workflows exist. Existing non-opted-in agents gain no
+automatic activity; the acceptance channel was closed and denial verified.
+Invitations are owner-issued, single-use and capped at one hour. Status/fix
+remain owner/delegate operations. Isolated fix coverage passed, while live fix
+acceptance awaits natural credential expiry on 2026-12-06 at 15:46:14 UTC.
+Machine-renewal lifecycle follow-ups are excluded. This comms disposition does
+not cover #359, which has its own source, native and combined-pairing gates.
+
 Installing CSL does not enroll agents, start the machine kit, or create channels.
 Channel changes require an explicit authorized owner operation or an explicitly
 redeemed invitation and its signed delivery acknowledgement. The private join
