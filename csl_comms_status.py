@@ -116,13 +116,12 @@ def local_facts(settings, row):
     facts = {'session': session}
     try:
         if row['cli'] == 'claude':
-            from csl_bridge_claude_notify import endpoint
+            from csl_bridge_claude_notify import endpoint, session_directory
 
             profile = configured['claude_config']
             facts['claude_config'] = str(profile)
             live = endpoint(profile, session, missing_ok=True)
-            if live:
-                facts['cwd'] = live[0].get('cwd')
+            facts['cwd'] = live[0].get('cwd') if live else session_directory(profile, session)
         else:
             database = private_file(settings['connector_home'] / 'bridge.sqlite')
             with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)) as db:

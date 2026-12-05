@@ -56,6 +56,18 @@ class StatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('CLAUDE_CONFIG_DIR=/home/operator/custom profile', shlex.split(claude))
         self.assertIn('--dangerously-skip-permissions', shlex.split(claude))
 
+    def test_closed_claude_resume_uses_exact_owned_session_cwd(self):
+        from csl_bridge_claude_notify import session_directory
+
+        session = self.row['session']
+        with TemporaryDirectory() as tmp:
+            profile = Path(tmp)
+            path = profile / 'projects' / 'a-folder' / f'{session}.jsonl'
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps({'sessionId': str(uuid4()), 'cwd': '/unrelated'}) + '\n'
+                            + json.dumps({'sessionId': session, 'cwd': '/a folder', 'body': 'private'}) + '\n')
+            self.assertEqual(session_directory(profile, session), '/a folder')
+
     @unittest.skipIf(nkeys is None, 'Optional NKeys SDK missing')
     async def test_reissue_retries_identical_scope_after_lost_response(self):
         from csl_secrets_person import creds_text, new_key, wipe
