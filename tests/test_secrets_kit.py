@@ -824,6 +824,36 @@ class PersonNoticeTests(unittest.TestCase):
             self.assertIn(part, line)
         self.assertNotIn('\n', kit.person_notice_text({**self.NOTICE, 'hint': 'a\nb'}, 'rid'))
 
+    def test_csl_notice_carries_code_and_url_printed_line_does_not(self):
+        line = kit.person_notice_text(self.NOTICE, 'rid', 'AB12-CD345')
+        self.assertIn('or enter code AB12-CD345 at https://auth.openai.com/codex/device in your own browser', line)
+        self.assertNotIn('AB12-CD345', kit.person_notice_text(self.NOTICE, 'rid'))
+        self.assertNotIn('enter code', kit.person_notice_text(self.NOTICE, 'rid', 'not a code; rm -rf'))
+
+    def test_login_sends_the_code_to_the_coordinator_only(self):
+        sent, err = [], io.StringIO()
+        notice = {**self.NOTICE}
+
+        class Session:
+            args = types.SimpleNamespace()
+
+            def pending_request(self, body, request_id, timeout, on_interim=None):
+                on_interim(notice)
+                return {'state': 'approved'}
+        script = tempfile.NamedTemporaryFile('w', suffix='.py', delete=False)
+        script.write("print('code AB12-CD345', flush=True)\n")
+        script.close()
+        self.addCleanup(os.unlink, script.name)
+        args = types.SimpleNamespace(secret=None, purpose=None, command=[sys.executable, script.name], notify=None)
+        with mock.patch.object(kit, 'send_person_notice', lambda session, to, line: sent.append((to, line))), \
+                mock.patch.object(sys, 'stdout', io.StringIO()), contextlib.redirect_stderr(err):
+            kit.login_codex(args, Session())
+        self.assertEqual(sent[0][0], 'comms-orchestrator')
+        self.assertIn('enter code AB12-CD345 at https://auth.openai.com/codex/device', sent[0][1])
+        waiting = [line for line in err.getvalue().splitlines() if 'waiting.' in line]
+        self.assertTrue(waiting)
+        self.assertNotIn('AB12-CD345', waiting[0])
+
     def test_urgent_csl_notice_to_the_coordinator(self):
         calls = []
         session = types.SimpleNamespace(args=types.SimpleNamespace())

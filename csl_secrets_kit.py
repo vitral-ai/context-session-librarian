@@ -482,6 +482,7 @@ def login_secret(session, target, purpose=None):
 
 
 DEVICE_CODE = re.compile(r'\b([A-Z0-9]{4}-[A-Z0-9]{5})\b')
+DEVICE_URL = 'https://auth.openai.com/codex/device'
 ANSI = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07')
 CODEX_LOGIN = ['codex', 'login', '--device-auth']
 # APPROVAL_WAIT covers a person completing a Cloudflare check in the approver's browser; a little over
@@ -497,12 +498,19 @@ HANDOFF_WAIT, HANDOFF_MARK = 600, 'a person took over'
 PERSON_NOTICE_TO = 'comms-orchestrator'
 
 
-def person_notice_text(notice, request_id):
-    """One printable line for a person_wait notice: no code, no credential."""
+def person_notice_text(notice, request_id, code=None):
+    """One line for a person_wait notice; never a credential.
+
+    With code (Luis's call: the CSL notice to the coordinator only), it names the device code and URL so the person
+    can approve in their own browser too; the printed line and every log stay without it.
+    """
     wait = notice.get('wait_seconds') if isinstance(notice.get('wait_seconds'), int) else 0
+    where = 'in the approver browser'
+    if code and DEVICE_CODE.fullmatch(code):
+        where += f', or enter code {code} at {DEVICE_URL} in your own browser,'
     parts = [f"Codex login needs Luis: OpenAI shows a Cloudflare check ({service_message(notice.get('page'), '')})",
              f"account {service_message(notice.get('account'), '')}" if notice.get('account') else '',
-             f'request {request_id}', f'complete it in the approver browser within {wait // 60} min']
+             f'request {request_id}', f'complete it {where} within {wait // 60} min']
     hint = service_message(notice.get('hint'), '')
     if hint:
         parts.append(f'view: {hint}')
@@ -570,9 +578,9 @@ def login_codex(args, session):
         request_id = str(uuid.uuid4())
         print(f'csl secrets: asking the approver to approve {code} (request {request_id})', file=sys.stderr)
         def person_wait(notice):
-            line = person_notice_text(notice, request_id)
-            print(f'csl secrets: {line}; waiting.', file=sys.stderr, flush=True)
-            send_person_notice(session, getattr(args, 'notify', None) or PERSON_NOTICE_TO, line)
+            print(f'csl secrets: {person_notice_text(notice, request_id)}; waiting.', file=sys.stderr, flush=True)
+            send_person_notice(session, getattr(args, 'notify', None) or PERSON_NOTICE_TO,
+                               person_notice_text(notice, request_id, code))
 
         reply = session.pending_request({'op': 'login.codex', 'code': code, 'request_id': request_id},
                                         request_id, APPROVAL_WAIT, on_interim=person_wait)
