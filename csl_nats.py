@@ -1370,6 +1370,20 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
         uninvoked = partial(codex_uninvoked, connector.store, thread)
     next_renewal = 0
     prepare_outbox(connector.store)
+
+    async def check_renewal(client):
+        nonlocal next_renewal
+        if time.monotonic() < next_renewal:
+            return False
+        try:
+            renewed = await renew_if_due(client, credentials)
+        except errors as error:
+            LOG.warning('NATS renewal for %s deferred (%s)', agent, type(error).__name__)
+            next_renewal = time.monotonic() + 30
+            return False
+        next_renewal = time.monotonic() + 300
+        return renewed
+
     def beat():
         if drain is not None:
             drain.beat = time.monotonic()
@@ -1380,6 +1394,10 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
         progress = None
         try:
             client = await Client.connect_active(settings, agent)
+            # Renewal only needs control authentication. An unavailable inbox
+            # must not prevent an otherwise healthy credential from rotating.
+            if await check_renewal(client):
+                continue
             if drain is not None:
                 drain.loop, drain.connection = asyncio.get_running_loop(), client.connection
             inbox = await client.pull()
@@ -1394,16 +1412,11 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
             next_recovery = next_wake = 0
             while not stopping() and not client.connection.is_closed:
                 beat()
+                if await check_renewal(client):
+                    break
                 if codex_pending:
                     await codex_pending.settle(client, ledger, deliver, woken_ids, check_probe, errors, stopping,
                                                recover=recover, uninvoked=uninvoked)
-                if time.monotonic() >= next_renewal:
-                    next_renewal = time.monotonic() + 300
-                    try:
-                        if await renew_if_due(client, credentials):
-                            break
-                    except errors as error:
-                        LOG.warning('NATS renewal for %s deferred (%s)', agent, type(error).__name__)
                 if time.monotonic() >= next_recovery:
                     await recover_acks(client, ledger, errors)
                     await replay_outbox(client, ledger, errors)

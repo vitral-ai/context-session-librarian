@@ -5,13 +5,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 import sys
 import tempfile
+from threading import Event
+import time
 import unittest
 import uuid
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from csl_bridge_store import BridgeError
+from csl_bridge_store import BridgeError, Store
+from csl_nats import Client, receive_loop
 from csl_nats_renewal import JWT_START, SEED_START, credential_callbacks, current_claims, renew_if_due
 
 try:
@@ -111,6 +114,67 @@ class RenewalTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await renew_if_due(self.client, self.path))
         self.assertEqual(self.client.request.await_count, 1)
         self.assertEqual(self.client.request.await_args.args[0], 'ctl.renew')
+
+    @unittest.skipIf(nkeys is None or nats is None, 'nkeys and nats-py are not installed')
+    async def test_due_receiver_renews_before_attempting_unavailable_inbox(self):
+        store = Store(self.path.parent, create=True)
+        self.addCleanup(store.close)
+        stop = Event()
+        connector = SimpleNamespace(store=store, stop=stop)
+        self.client.connection = SimpleNamespace(close=AsyncMock())
+        self.client.request.return_value = self.replacement()
+        fresh = SimpleNamespace(connection=SimpleNamespace(close=AsyncMock()))
+
+        async def unavailable_inbox():
+            self.assertEqual(current_claims(self.path)['exp'], self.now + 86400)
+            stop.set()
+            raise OSError('fixture durable unavailable')
+
+        self.client.pull = AsyncMock(side_effect=unavailable_inbox)
+        fresh.pull = AsyncMock(side_effect=unavailable_inbox)
+        settings = {'tenant': 'vi', 'agents': {'worker': {'credentials': self.path}}}
+        with patch.object(Client, 'connect_active', new_callable=AsyncMock) as connect:
+            connect.side_effect = [self.client, fresh]
+            await receive_loop(connector, settings, 'worker', str(uuid.uuid4()), '/fixture')
+        self.client.pull.assert_not_awaited()
+        self.client.request.assert_awaited_once()
+        self.client.connection.close.assert_awaited_once()
+        fresh.pull.assert_awaited_once()
+
+    @unittest.skipIf(nkeys is None or nats is None, 'nkeys and nats-py are not installed')
+    async def test_receiver_retries_timed_out_renewal_after_thirty_seconds(self):
+        from nats.errors import TimeoutError as NatsTimeout
+
+        store = Store(self.path.parent, create=True)
+        self.addCleanup(store.close)
+        stop = Event()
+        connector = SimpleNamespace(store=store, stop=stop)
+        elapsed = 0
+        attempts = []
+
+        def wait(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+            if elapsed > 30:
+                stop.set()
+
+        async def renew(*args):
+            attempts.append(elapsed)
+            if len(attempts) == 1:
+                raise NatsTimeout()
+            stop.set()
+            return self.replacement()
+
+        self.client.request.side_effect = renew
+        self.client.connection = SimpleNamespace(close=AsyncMock())
+        self.client.pull = AsyncMock(side_effect=OSError('fixture durable unavailable'))
+        settings = {'tenant': 'vi', 'agents': {'worker': {'credentials': self.path}}}
+        with (patch.object(Client, 'connect_active', new_callable=AsyncMock, return_value=self.client),
+              patch('csl_nats.time', SimpleNamespace(monotonic=lambda: elapsed, time=time.time)),
+              patch.object(stop, 'wait', side_effect=wait)):
+            await receive_loop(connector, settings, 'worker', str(uuid.uuid4()), '/fixture')
+        self.assertEqual(attempts, [0, 30])
+        self.assertEqual(current_claims(self.path)['exp'], self.now + 86400)
 
     @unittest.skipIf(nkeys is None, 'nkeys is not installed')
     async def test_mismatched_agent_keeps_old_file(self):
