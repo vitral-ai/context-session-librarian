@@ -273,3 +273,80 @@ def reconcile(state, registry, intent, *, observe=False):
     if saved['state'] != 'complete':
         private_json(recovery_path(state, intent), saved | dict(state='complete'), durable=True)
     return saved['receipt']
+
+
+def observe(root, q):
+    """Pure cancellation readback; a pending local fence is never repaired here."""
+    from contextlib import closing
+    import hashlib
+    from csl_sync_observe import ObservedState, ObservedTokens, existing_lock, watcher, current_watcher
+    from csl_sync_http import Registry, HTTP
+    from csl_sync_writer import Writer
+    q = validate(q)
+    if q['action'] != 'cancel-readback':
+        raise SyncError('invalid_standalone_cancel_request')
+    intent = q['intent']
+    try:
+        with closing(ObservedState(root)) as state:
+            identity = watcher(state)
+            release = completed_release(state, intent)
+            saved = validate_recovery(state, intent, read_private_json(recovery_path(state, intent)))
+            settings = state.get('settings', {})
+            if not settings.get('enabled'):
+                raise SyncError('observation_unverified', retryable=True)
+            http = HTTP(timeout=7, attempts=1)
+            registry = Registry(settings['endpoint'], ObservedTokens(state.root), http=http)
+            if Writer(state, registry).attest(intent['source_device_id']) != intent['owner']:
+                raise SyncError('writer_device_required')
+            from csl_sync_providers import provider_home
+            key = hashlib.sha256(release['native_id'].encode()).hexdigest()
+            with existing_lock(provider_home(release['provider']) / '.csl-writers' / (key + '.lock')):
+                value = registry.call('GET', registry_path(intent, readback=True))
+                value = receipt(intent, value, saved['binding']['source_stopped_proof_sha256'])
+                if value != saved['receipt']:
+                    raise SyncError('observation_unverified', retryable=True)
+                answer = reconcile(state, registry, intent, observe=True)
+                current_watcher(state.root, identity)
+                return answer
+    except (OSError, KeyError, TypeError):
+        raise SyncError('observation_unverified', retryable=True) from None
+
+
+def queued(q):
+    return isinstance(q, dict) and q.get('action') == 'cancel' and 'intent' in q
+
+
+def validate_response(q, value):
+    q = validate(q)
+    return receipt(q['intent'], value, writer.manifest_digest(q['source_stopped_proof']))
+
+
+def execute(state, q):
+    """Effectful cancellation is admitted only by the ordinary watcher worker."""
+    from csl_sync_auth import Tokens
+    from csl_sync_http import HTTP, Registry
+    from csl_sync_writer import Writer, native_lock
+    q = validate(q)
+    if q['action'] != 'cancel':
+        raise SyncError('invalid_standalone_cancel_request')
+    settings = state.get('settings', {})
+    if not settings.get('enabled'):
+        raise SyncError('sign_in_required')
+    intent = q['intent']
+    release = completed_release(state, intent)
+    http = HTTP(timeout=7, attempts=1)
+    registry = Registry(settings['endpoint'], Tokens(state.root, settings, http=http,
+                        allow_inflight_replay=False), http=http)
+    if Writer(state, registry).attest(intent['source_device_id']) != intent['owner']:
+        raise SyncError('writer_device_required')
+    with native_lock(release['provider'], release['native_id']):
+        # Require the installed source Host to still prove the exact stopped
+        # keeper/process scope before any cancellation or local reconciliation.
+        writer.probe(state, release)
+        previous = read_private_json(recovery_path(state, intent))
+        if previous is None or validate_recovery(state, intent, previous)['receipt'] is None:
+            writer.verify_local_owner(state, release, completed=True)
+        saved = _exchange(state, registry, q, release)
+        if saved['receipt'] is None:
+            raise SyncError('writer_outcome_unknown', retryable=True)
+        return reconcile(state, registry, intent)

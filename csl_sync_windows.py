@@ -110,10 +110,10 @@ def open_read(path):
     return file_descriptor(handle, os.O_RDONLY)
 
 
-def open_lock(path):
+def open_lock(path, *, create=True):
     # One writable file object, shared only by handle inheritance. If the
     # supervisor dies while a pass is running, the child still owns the lock.
-    handle = create_file(str(path), 0xc0000000, 1, None, 4, 0x00200000, None)
+    handle = create_file(str(path), 0xc0000000, 1, None, 4 if create else 3, 0x00200000, None)
     if handle == INVALID_HANDLE and c.get_last_error() == 32:  # ERROR_SHARING_VIOLATION
         raise BlockingIOError()
     fd = file_descriptor(handle, os.O_RDWR)

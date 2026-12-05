@@ -47,6 +47,20 @@ class ObservationTests(unittest.TestCase):
                     with self.assertRaises(SyncError) as error: ObservedState(state.root)
                 self.assertEqual(error.exception.code, 'observation_unverified')
 
+    def test_existing_locks_are_never_created_and_contending_watch_is_observed(self):
+        from csl_sync_observe import existing_lock, watcher
+        from csl_sync_watch import watch_owner
+        from csl_sync_state import exclusive
+        with tempfile.TemporaryDirectory() as directory, closing(State(Path(directory) / 'profile')) as state:
+            absent = state.root / 'absent.lock'
+            with self.assertRaises(OSError), existing_lock(absent): pass
+            self.assertFalse(absent.exists())
+            with exclusive(state.root), watch_owner(state):
+                before = {p.name: p.read_bytes() for p in state.root.iterdir()}
+                with closing(ObservedState(state.root)) as observed:
+                    self.assertEqual(watcher(observed)['pid'], __import__('os').getpid())
+                self.assertEqual({p.name: p.read_bytes() for p in state.root.iterdir()}, before)
+
     def test_concurrent_copy_change_is_not_accepted(self):
         with tempfile.TemporaryDirectory() as directory, closing(State(Path(directory) / 'profile')) as state:
             from csl_sync_observe import _read

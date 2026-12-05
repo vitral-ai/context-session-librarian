@@ -123,3 +123,72 @@ class ObservedState(State):
         raise SyncError('observation_unverified', retryable=True)
 
     save_session = select = reset_checkpoints = set
+
+
+class ObservedTokens:
+    """Existing unexpired credential only; never lock, refresh or revoke locally."""
+    def __init__(self, root):
+        self.root = root
+
+    def access_token(self, force_refresh=False):
+        import time
+        from csl_sync_state import read_private_json
+        value = read_private_json(self.root / 'credentials.json')
+        if (force_refresh or not value or value.get('refresh_state') != 'ready' or
+                type(value.get('expires_at')) not in (int, float) or value['expires_at'] <= time.time() + 30 or
+                not isinstance(value.get('access_token'), str) or not value['access_token']):
+            raise SyncError('observation_unverified', retryable=True)
+        return value['access_token']
+
+    def revoke_locally(self):
+        raise SyncError('observation_unverified', retryable=True)
+
+
+def existing_lock(path):
+    """Acquire only an existing private native lock; never create or chmod it."""
+    from contextlib import contextmanager
+    from csl_sync_fs import WINDOWS, try_lock
+
+    @contextmanager
+    def locked():
+        fd = None
+        try:
+            if WINDOWS:
+                from csl_sync_windows import open_lock
+                fd = open_lock(path, create=False)
+            else:
+                fd = open_read(path)
+            info = os.fstat(fd)
+            if not private_file(path, info):
+                raise OSError()
+            try_lock(fd)
+            yield
+        finally:
+            if fd is not None:
+                os.close(fd)
+    return locked()
+
+
+def watcher(state):
+    """Verify existing owner + held installation lock without creating a lock."""
+    from csl_sync_watch import process_birth
+    record = state.get('watch_owner')
+    if not isinstance(record, dict) or set(record) != {'pid', 'birth'} or not record['birth']:
+        raise SyncError('observation_unverified', retryable=True)
+    if process_birth(record['pid']) != record['birth']:
+        raise SyncError('observation_unverified', retryable=True)
+    try:
+        with existing_lock(state.root / 'collector.lock'):
+            raise SyncError('observation_unverified', retryable=True)
+    except BlockingIOError:
+        pass
+    if process_birth(record['pid']) != record['birth']:
+        raise SyncError('observation_unverified', retryable=True)
+    return record
+
+
+def current_watcher(root, expected):
+    from contextlib import closing
+    with closing(ObservedState(root)) as state:
+        if watcher(state) != expected:
+            raise SyncError('observation_unverified', retryable=True)

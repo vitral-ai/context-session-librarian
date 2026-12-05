@@ -205,6 +205,21 @@ class CancelCheckpointTests(unittest.TestCase):
                 with self.assertRaises(SyncError): cancel.reconcile(state, registry, intent)
                 self.assertEqual(effect.call_count, 1)
 
+    def test_cli_readback_never_constructs_mutating_state(self):
+        import argparse, io
+        from contextlib import redirect_stdout
+        import csl_sync
+        q = dict(schema_version=1, action='cancel-readback', intent=self.intent())
+        args = argparse.Namespace(sync_action='standalone-writer', sync_home='/absent-observational-profile')
+        with patch('csl_sync_mutation.read_wire', return_value=q) as read, \
+                patch('csl_standalone_cancel.observe', return_value={'synthetic': 'receipt'}) as observe, \
+                patch('csl_sync.State', side_effect=AssertionError('observation constructed State')), \
+                redirect_stdout(io.StringIO()) as output:
+            csl_sync.command(args, None)
+        read.assert_called_once()
+        observe.assert_called_once_with(args.sync_home, q)
+        self.assertEqual(json.loads(output.getvalue()), {'synthetic': 'receipt'})
+
     def test_exact_full_checkpoint_hash_and_detached_native_subset(self):
         self.proof['recording']['snapshot_id'] = 'checkpoint-\u00e9'
         self.release['snapshot_id'] = 'checkpoint-\u00e9'
