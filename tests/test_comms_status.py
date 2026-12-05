@@ -74,6 +74,24 @@ class StatusTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result['credential_state'], 'current_issuance')
                 self.assertEqual(diagnosis(result, probe, [])[:2], ('OK', '-'))
 
+    async def test_reopen_remedy_uses_only_a_verified_resume_tuple(self):
+        row = dict(self.row, cli='claude', sessions=[self.row['session']])
+        details = {'session': row['session'], 'cwd': '/agent workspace', 'claude_config': '/agent profile'}
+        client = Mock(request=AsyncMock(return_value={**row, 'inspect': details}))
+        with patch('csl_nats_check.check', new_callable=AsyncMock,
+                   return_value={'agents': [{'state': 'failed', 'step': 'reopen_required'}]}):
+            ((result, probe),) = await check_rows(client, [row], {'agents': {}})
+            status, reason, remedy = diagnosis(result, probe, [])
+            self.assertEqual((status, reason), ('failed', 'Claude turn owner unknown'))
+            prefix, command = remedy.split('. ', 1)
+            self.assertEqual(prefix, 'Close all windows for this registered session, then reopen it once')
+            self.assertEqual(shlex.split(command),
+                             ['cd', '--', '/agent workspace', '&&', 'CLAUDE_CONFIG_DIR=/agent profile',
+                              'claude', '--resume', row['session'], '--dangerously-skip-permissions'])
+            client.request.return_value = {**row, 'inspect': dict(details, session=str(uuid4()))}
+            ((result, probe),) = await check_rows(client, [row], {'agents': {}})
+            self.assertNotIn('--resume', diagnosis(result, probe, [])[2])
+
     def test_resume_command_escapes_folder_and_pins_runtime(self):
         row = dict(self.row, cwd="/home/operator/a folder's name", runtime_socket='/foo/peer.sock')
         command = open_command(row)

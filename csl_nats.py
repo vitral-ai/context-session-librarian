@@ -396,6 +396,16 @@ class ClaudeInbox:
         return bool(self.store.rows('''SELECT 1 FROM nats_claude_inbox
             WHERE tenant=? AND agent=? AND session=? AND surfaced=0 AND body!='' LIMIT 1''', self.route))
 
+    def reopen_required(self):
+        return bool(self.store.rows('''SELECT 1 FROM nats_claude_turns
+            WHERE (tenant,agent,session)=(?,?,?) AND running=1
+            AND running_window IS NULL AND move_operation IS NULL
+            AND EXISTS (SELECT 1 FROM agents WHERE name=agent AND thread=session)
+            AND EXISTS (SELECT 1 FROM nats_claude_inbox AS inbox
+                WHERE (inbox.tenant,inbox.agent,inbox.session)=
+                      (nats_claude_turns.tenant,nats_claude_turns.agent,nats_claude_turns.session)
+                AND surfaced=0 AND body!='')''', self.route))
+
     def woken_ids(self, envelope):
         members = envelope['items'] if envelope['kind'] == 'digest' else [envelope]
         rows = self.store.rows('''SELECT id FROM nats_claude_inbox
@@ -1389,7 +1399,7 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
     endpoint = settings['agents'][agent]
     credentials = endpoint['credentials']
     windows = WindowReporter(endpoint['claude_config'], thread) if claude else None
-    check_probe = partial(readiness, connector, agent, endpoint)
+    check_probe = partial(readiness, connector, agent, endpoint, claude=claude)
     codex_pending = CodexPending() if claude is None else None
     if codex_pending:
         recover = partial(deliver, recover_only=True)

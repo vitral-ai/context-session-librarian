@@ -95,7 +95,7 @@ async def pull_at_boundary(settings, endpoint, path, inbox, store, limit, emit, 
     ledger = Ledger(store, tenant, agent, session)
     pending = ClaudePending(inbox, retire=inbox.retire)
     stage = partial(inbox.stage, config_path=path)
-    check = partial(readiness, None, agent, endpoint)
+    check = partial(readiness, None, agent, endpoint, claude=inbox)
     client = None
     try:
         try:

@@ -18,6 +18,7 @@ REASONS = {
     'agent_not_loaded': 'window closed',
     'duplicate_session': 'duplicate session',
     'no_live_window': 'no live window',
+    'reopen_required': 'Claude turn owner unknown',
     'adapter_down': 'adapter down',
     'revoked': 'revoked',
     'hierarchy_instructions_missing': 'hierarchy instructions missing',
@@ -69,6 +70,10 @@ def diagnosis(row, probe, owner_options):
         fix = open_command(row) or 'Open the registered session on this machine. Its folder or socket is unavailable.'
     elif reason == 'duplicate_session':
         fix = duplicate_remedy(row.get('verified_native_window'))
+    elif reason == 'reopen_required':
+        command = open_command(row)
+        fix = ('Close all windows for this registered session, then reopen it once. '
+               + (command or 'Use its configured folder and Claude profile.'))
     elif reason == 'revoked':
         fix = 'Owner approval and a new invite are required.'
     return ('failed', REASONS.get(reason, 'delivery check failed'), fix)
@@ -276,11 +281,12 @@ async def check_rows(client, rows, settings):
             result = await check(client, agent=name, owner=True)
             probe = result['agents'][0]
             step = probe.get('step')
-            if step in ('agent_not_loaded', 'no_live_window', 'duplicate_session'):
+            if step in ('agent_not_loaded', 'no_live_window', 'duplicate_session', 'reopen_required'):
                 local, remote = await asyncio.gather(
                     asyncio.to_thread(local_facts, settings, row), inspect_target(client, row))
-                if step in ('agent_not_loaded', 'no_live_window'):
-                    row.update(verified_resume(row, local, remote))
+                if step != 'duplicate_session':
+                    resume_local = {} if step == 'reopen_required' and not local_machine_matches else local
+                    row.update(verified_resume(row, resume_local, remote))
                 if step == 'duplicate_session':
                     row['verified_native_window'] = verified_window(
                         row, step, local if local_machine_matches else {}, remote)

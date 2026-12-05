@@ -141,6 +141,9 @@ def surface_nats(home, tenant, agent, event, payload, limit, emit, nats_config=N
             if event == 'Stop':
                 inbox.finish_held_window_turn(error.window)
                 print(str(error), file=sys.stderr)
+                if inbox.reopen_required():
+                    print('CSL is holding queued mail because the running turn has no recorded window. '
+                          'Close all windows for this session, then reopen it once.', file=sys.stderr)
             else:
                 emit(hook_output(event, str(error)))
     finally:
