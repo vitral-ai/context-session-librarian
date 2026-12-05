@@ -416,6 +416,41 @@ class HandOffTests(unittest.TestCase):
                          ('browser_failed', 1, ['No usable sandbox!']))
         self.assertEqual(log[-3:], [('plain_stop',), ('attach',), ('close',)])
 
+    def run_view(self, answers):
+        clock, records, order = FakeClock(), [], []
+        browser = FakeBrowser([CHECKBOX], clock, closes_at=20)
+
+        def check():
+            order.append('check')
+            return answers.pop(0) if answers else False
+
+        def notify(notice):
+            order.append('notice')
+        subject = approver.Approver(browser, FakeSecrets(), PROCEDURE, log=records.append, clock=clock,
+                                    person_wait=600, notify=notify, sleep=browser.sleep, view_check=check)
+        result = asyncio.run(subject.handle(DEFAULT))
+        return result, records, order
+
+    def test_notice_waits_for_the_view_tunnel(self):
+        result, records, order = self.run_view([False, False, True])
+        self.assertEqual(order, ['check', 'check', 'check', 'notice'])
+        view = next(r for r in records if r['event'] == 'codex_view_check')
+        self.assertEqual((view['ready'], view['seconds']), (True, 6))
+        self.assertIn('took over', result['message'])
+
+    def test_notice_goes_out_when_the_view_never_comes_up(self):
+        _, records, order = self.run_view([])
+        self.assertEqual(order[-1], 'notice')
+        self.assertEqual(order.count('check'), 11)  # every 3 s for 30 s
+        view = next(r for r in records if r['event'] == 'codex_view_check')
+        self.assertEqual((view['ready'], view['seconds']), (False, 30))
+
+    def test_command_check_needs_exit_zero(self):
+        self.assertTrue(approver.command_check(['true'])())
+        self.assertFalse(approver.command_check(['false'])())
+        self.assertFalse(approver.command_check(['/nonexistent/check'])())
+        self.assertFalse(approver.command_check(['sleep', '5'], timeout=0.2)())
+
     def test_unanswered_window_stops_the_plain_browser(self):
         result, log, notices, records = run_person([CF_WAIT] * 12, person_wait=60)
         self.assertIn('not completed in time (security_wait)', result['message'])
