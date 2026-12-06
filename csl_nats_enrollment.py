@@ -48,6 +48,7 @@ def add_commands(sub):
                                       'also remove the agent\'s local mapping, hooks, mailbox and credential here.')
         if action == 'rebind':
             command.add_argument('--from-machine', required=True)
+            command.add_argument('--from-thread', help='Required exact source UUID for a same-machine Codex rebind.')
             command.add_argument('--id', required=True, help='Operation UUID. Reuse it on an interrupted move.')
 
 
@@ -81,8 +82,15 @@ def request_for(args):
             request['role'] = role
     if action == 'rebind':
         request.update(id=identifier(args.id), from_machine=machine(args.from_machine))
+        source = getattr(args, 'from_thread', None)
         if request['from_machine'] == request['machine']:
-            raise BridgeError('Rebind requires different source and destination machines')
+            if not source:
+                raise BridgeError('Same-machine rebind requires --from-thread')
+            request['from_thread'] = identifier(source)
+            if request['from_thread'] == request['thread']:
+                raise BridgeError('Same-machine rebind requires distinct source and target threads')
+        elif source:
+            raise BridgeError('--from-thread is only for a same-machine rebind')
     return request
 
 
@@ -394,6 +402,12 @@ def execute_one(args, request):
         from csl_nats_hierarchy import HIERARCHY_PATH
 
         result = dict(result, hierarchy=HIERARCHY_PATH)
+    if request['action'] == 'rebind' and 'from_thread' in request:
+        if not isinstance(result, dict) or result.get('id') != request['id']:
+            raise BridgeError('Same-machine rebind receipt has an unexpected operation ID')
+        if (result.get('state'), result.get('step')) != ('rebound', 'complete') and result.get('state') != 'failed':
+            print(encode(result))
+            raise BridgeError('Same-machine rebind outcome pending. Retry with the same --id and inputs.')
     print(encode(result))
     if result.get('state') == 'failed':
         raise BridgeError('Enrollment failed at ' + str(result.get('step', 'unknown')))

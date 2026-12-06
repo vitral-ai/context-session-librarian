@@ -476,6 +476,8 @@ def machine_without_provisioning(path):
 
 class Machine:
     def __init__(self, receivers, path):
+        from csl_nats_codex_rebind import prepare_schema
+
         self.receivers = receivers
         self.connector = receivers.connector
         metadata = read_private(path)
@@ -493,6 +495,7 @@ class Machine:
         self.launcher = check_launcher(metadata['launcher'])
         self.step = 'validate'
         with self.connector.store.transaction() as db:
+            prepare_schema(db)
             db.execute('''CREATE TABLE IF NOT EXISTS nats_provisioning
                 (name TEXT PRIMARY KEY, action TEXT NOT NULL, endpoint TEXT NOT NULL)''')
             # A Claude fork is onboarded before anyone opens it, possibly from another
@@ -956,7 +959,11 @@ class Machine:
         return {'inspect': self.inspect(name), 'findings': findings}
 
     def apply_request(self, request):
+        from csl_nats_codex_rebind import ACTIONS as REBIND_ACTIONS, apply as apply_rebind, protected
+
         action, name = request['action'], agent_name(request['name'], registration=True)
+        if action in REBIND_ACTIONS:
+            return apply_rebind(self, name, request)
         if action in ('inspect', 'doctor'):
             if set(request) != {'action', 'name'}:
                 raise BridgeError('Unexpected inspection fields')
@@ -975,6 +982,8 @@ class Machine:
             return {'state': 'ready', 'step': 'discarded'}
         if action not in ('onboard', 'offboard'):
             raise BridgeError('Unsupported machine provisioning action')
+        if protected(self.connector.store, name, request.get('thread')):
+            return {'state': 'failed', 'step': 'rebind_pending'}
         if request['cli'] not in ('codex', 'claude'):
             raise BridgeError('Unsupported native endpoint')
         raw = read_private(self.receivers.path)
