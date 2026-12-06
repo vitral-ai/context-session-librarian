@@ -69,3 +69,29 @@ class MachineProvisionMigrationTests(unittest.TestCase):
         self.assertEqual(self.args.metadata.read_text(), self.baseline)
         self.assertFalse(self.args.units.exists())
         self.assertFalse((self.args.state / 'machine.creds').exists())
+
+    def test_threadripper_retains_its_existing_machine_credential(self):
+        from csl_secrets_person import creds_text
+
+        self.args.machine = 'threadripper'
+        self.args.owner_response = None
+        self.args.state = self.args.metadata.parent / 'threadripper-staged'
+        credential = self.args.metadata.parent / 'existing-machine.creds'
+        seed = (self.args.metadata.parent / 'staged/machine.seed').read_bytes().strip()
+        payload = {
+            'sub': self.request['public_key'], 'name': 'csl-adapter-threadripper-provision',
+            'nats': {'sub': {'allow': ['csl.vi.adapter.threadripper.provision']},
+                     'resp': {'max': 1, 'ttl': 15_000_000_000}},
+        }
+        jwt = 'e30.' + base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip('=') + '.test'
+        content = creds_text(jwt, seed)
+        write_private(credential, content)
+        identity = credential.stat().st_ino
+        write_private(self.args.metadata, encode({'machine': 'threadripper', 'credentials': str(credential),
+                                                   'launcher': '/existing/csl'}))
+        self.ops['stage_install'](self.args, 'vi')
+        self.ops['rollback'](self.args)
+        self.assertEqual(read_private(self.args.metadata)['credentials'], str(credential))
+        self.assertEqual(credential.stat().st_ino, identity)
+        self.assertEqual(credential.read_text(), content)
+        self.assertFalse((self.args.state / 'machine.seed').exists())
