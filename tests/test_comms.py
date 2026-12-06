@@ -5,7 +5,8 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
 
 from csl_bridge_store import BridgeError
-from csl_comms import add_commands, channel, change_registry_channel, list_registry_channels
+from csl_comms import (add_commands, channel, change_registry_channel, decide_channel_request,
+                      list_channel_requests, list_registry_channels)
 
 
 class ChannelTests(IsolatedAsyncioTestCase):
@@ -95,7 +96,11 @@ class ChannelRegistryTests(IsolatedAsyncioTestCase):
     def setUp(self):
         self.record = {'a': 'worker-a', 'b': 'worker-b', 'created_by': 'worker-b',
                        'opened_by': 'worker-b', 'opened_at': '2026-12-06T03:00:00Z', 'state': 'open'}
-        self.client = Mock(comms_channels_v1=True, request=AsyncMock(return_value=self.record))
+        self.client = Mock(agent='worker-b', comms_channels_v1=True, comms_channel_requests_v1=True,
+                           request=AsyncMock(return_value=self.record))
+        self.pending = {'request_id': 'worker-a.worker-b.fixture-token', 'a': 'worker-a', 'b': 'worker-b',
+                        'created_by': 'worker-b', 'recipient': 'worker-a', 'state': 'pending',
+                        'requested_at': '2026-12-06T03:00:00Z', 'expires_at': '2026-12-07T03:00:00Z'}
 
     async def test_create_and_remove_use_authenticated_registry(self):
         self.assertEqual(await change_registry_channel(self.client, 'worker-b', 'worker-a', remove=False),
@@ -142,3 +147,36 @@ class ChannelRegistryTests(IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(BridgeError, 'does not support'):
             await change_registry_channel(self.client, 'worker-a', 'worker-b', remove=False)
         self.client.request.assert_not_awaited()
+
+    async def test_legacy_registry_cannot_open_without_consent_support(self):
+        self.client.comms_channel_requests_v1 = False
+        with self.assertRaisesRegex(BridgeError, 'does not support channel consent'):
+            await change_registry_channel(self.client, 'worker-a', 'worker-b', remove=False)
+        self.client.request.assert_not_awaited()
+
+    async def test_pending_is_confirmed_without_claiming_channel_open(self):
+        self.client.request.return_value = self.pending
+        self.assertEqual(await change_registry_channel(self.client, 'worker-b', 'worker-a', remove=False),
+                         self.pending)
+        self.client.request.return_value = dict(self.pending, recipient='unrelated')
+        with self.assertRaisesRegex(BridgeError, 'invalid consent'):
+            await change_registry_channel(self.client, 'worker-b', 'worker-a', remove=False)
+
+    async def test_accept_and_decline_preserve_opaque_request_id(self):
+        request = self.pending['request_id']
+        self.client.agent = 'worker-a'
+        self.client.request.return_value = dict(self.record, opened_by='worker-a')
+        accepted = await decide_channel_request(self.client, 'accept', request)
+        self.assertEqual((accepted['created_by'], accepted['opened_by']), ('worker-b', 'worker-a'))
+        self.assertEqual(self.client.request.await_args.args, ('ctl.channels', {'action': 'accept', 'request_id': request}))
+        self.client.request.return_value = dict(self.pending, state='declined')
+        self.assertEqual((await decide_channel_request(self.client, 'decline', request))['state'], 'declined')
+        self.assertEqual(self.client.request.await_args.args, ('ctl.channels', {'action': 'decline', 'request_id': request}))
+
+    async def test_pending_request_status_is_agent_scoped(self):
+        self.client.request.return_value = {'requests': [self.pending]}
+        self.assertEqual(await list_channel_requests(self.client), [self.pending])
+        self.client.agent = 'unrelated'
+        with self.assertRaisesRegex(BridgeError, 'outside the caller scope'):
+            await list_channel_requests(self.client)
+        self.assertEqual(await list_channel_requests(self.client, owner=True), [self.pending])

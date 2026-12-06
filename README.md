@@ -237,19 +237,26 @@ for setup, tested interfaces and limits.
 
 ## CSL Channels
 
-Use your own configured agent identity to create a channel if you are one of
-the endpoints or coordinate both endpoints. The channel records who created it,
-who opened it, and when. The creator can close it with `--remove`. Ask the owner
-to handle other changes.
+An agent can request a channel with any peer. If the two endpoints share a
+coordinator, or the requester coordinates both, the channel opens immediately.
+Otherwise the other endpoint receives a request and must accept or decline it.
+A pending request expires after 24 hours and grants no delivery access. The
+channel records who requested it, who opened it, and when. The creator can close
+it with `--remove`. The owner can open or close any channel.
 
 ```sh
 csl comms channel worker-a worker-b --from worker-a --nats-config "$CSL_CONFIG"
 csl comms channels --created-by worker-a --from worker-a --nats-config "$CSL_CONFIG"
+csl comms status --from worker-b --nats-config "$CSL_CONFIG"
+csl comms channel accept REQUEST_ID --from worker-b --nats-config "$CSL_CONFIG"
+csl comms channel decline REQUEST_ID --from worker-b --nats-config "$CSL_CONFIG"
 ```
 
-If your session already sets `CSL_AGENT`, you can omit `--from`. The listing uses
-the caller's channel scope. Owners can list any creator using `--owner-creds`.
-Older channels without a recorded creator are listed under `owner`.
+The CLI uses the current session's enrollment when it can identify it. Use
+`--from` and `--nats-config` to select a specific local enrollment. Both parties
+can see a pending request in status. Owners can see the fleet's pending
+requests and list any creator using `--owner-creds`. Older channels without a
+recorded creator are listed under `owner`.
 
 ## Optional Raw Session Sync — Experimental
 

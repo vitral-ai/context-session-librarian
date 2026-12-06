@@ -298,16 +298,42 @@ async def check_rows(client, rows, settings):
 
 
 def status_command(args):
-    from csl_comms import run_owner
+    from csl_comms import list_channel_requests, run_actor
     from csl_nats import config
 
+    if not args.owner_creds:
+        if args.machine:
+            raise SystemExit('The machine filter requires the owner credential.')
+        records = run_actor(args, list_channel_requests)
+        print_channel_requests(records)
+        return
+    if not args.nats_config:
+        raise SystemExit('Owner operations require --nats-config.')
     settings = config(args.nats_config, quarantine=True)
 
     async def status(client):
-        return await check_rows(client, await inventory(client, args.machine), settings)
+        channels = None
+        rows = await inventory(client, args.machine)
+        if getattr(client, 'comms_channel_requests_v1', False) is True:
+            channels = await list_channel_requests(client, owner=True)
+            if args.machine:
+                names = {row['name'] for row in rows}
+                channels = [item for item in channels if names.intersection((item['a'], item['b']))]
+        return await check_rows(client, rows, settings), channels
 
-    results = run_owner(args, status)
+    results, channels = run_actor(args, status)
     print_status(results, owner_options(args))
+    if channels is not None:
+        print_channel_requests(channels)
+
+
+def print_channel_requests(records):
+    if not records:
+        print('No pending channel requests.')
+        return
+    print('Pending channel requests')
+    for row in records:
+        print(f"{row['request_id']}  {row['created_by']} -> {row['recipient']}  expires {row['expires_at']}")
 
 
 def print_status(results, options):
@@ -375,11 +401,11 @@ def fix_command(args):
 
 
 def add_status_and_fix(actions):
-    from csl_comms import add_owner_options
+    from csl_comms import add_actor_options, add_owner_options
 
-    status = actions.add_parser('status', help='Check delivery and show exact recovery actions.')
+    status = actions.add_parser('status', help='Show pending requests or check fleet delivery as owner.')
     status.add_argument('--machine')
-    add_owner_options(status)
+    add_actor_options(status)
     status.set_defaults(func=status_command)
     fix = actions.add_parser('fix', help='Repair eligible communications and recheck delivery.')
     fix.add_argument('name', nargs='?', metavar='NAME')

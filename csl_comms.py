@@ -11,9 +11,9 @@ from csl_bridge_store import BridgeError
 def add_commands(sub):
     comms = sub.add_parser('comms', help='Operate CSL communications.')
     actions = comms.add_subparsers(dest='comms_action', required=True)
-    channel = actions.add_parser('channel', help='Open or close a verified channel between two agents.')
-    channel.add_argument('a', metavar='A')
-    channel.add_argument('b', metavar='B')
+    channel = actions.add_parser('channel', help='Open or close a channel, or accept or decline a request.')
+    channel.add_argument('a', metavar='A|accept|decline')
+    channel.add_argument('b', metavar='B|REQUEST_ID')
     channel.add_argument('--remove', action='store_true')
     add_actor_options(channel)
     channel.set_defaults(func=channel_command)
@@ -41,7 +41,7 @@ def add_owner_options(parser):
 
 
 def add_actor_options(parser):
-    parser.add_argument('--nats-config', type=Path, required=True)
+    parser.add_argument('--nats-config', type=Path)
     identity = parser.add_mutually_exclusive_group()
     identity.add_argument('--from', dest='source', help='Use this locally configured agent identity.')
     identity.add_argument('--owner-creds', type=Path, help='Use the machine-local owner credential.')
@@ -51,6 +51,8 @@ def run_owner(args, operation):
     from csl_nats import run_cli
     from csl_nats_enrollment import with_owner
 
+    if not args.nats_config:
+        raise SystemExit('Owner operations require --nats-config.')
     try:
         return run_cli(with_owner(args.nats_config, args.owner_creds, operation))
     except Exception as error:
@@ -60,16 +62,22 @@ def run_owner(args, operation):
 
 
 def run_actor(args, operation):
+    from csl_agents import local_enrollment, nats_source, sender_routes
     from csl_nats import Client, ControlRejected, agent_name, close_best_effort, config, run_cli
 
     if args.owner_creds:
         return run_owner(args, operation)
-    source = args.source or os.environ.get('CSL_AGENT')
-    if not source:
-        raise SystemExit('Supply --from NAME or set CSL_AGENT for the local agent identity.')
-
     async def invoke():
-        client = await Client.connect_active(config(args.nats_config), agent_name(source, registration=True))
+        path, source = args.nats_config, args.source
+        if path is None:
+            if enrollment := local_enrollment(source, sender_routes()):
+                source, path, _ = enrollment
+            elif fallback := os.environ.get('CSL_NATS_CONFIG'):
+                path = Path(fallback)
+            else:
+                raise BridgeError('No local NATS enrollment found. Supply --from and --nats-config.')
+        source = agent_name(nats_source(source, path), registration=True)
+        client = await Client.connect_active(config(path), source)
         try:
             return await operation(client)
         finally:
@@ -79,7 +87,9 @@ def run_actor(args, operation):
         return run_cli(invoke())
     except ControlRejected as error:
         if error.code == 'forbidden':
-            raise SystemExit('CSL refused this identity. Ask the owner to approve the operation.') from None
+            raise SystemExit('CSL refused this operation for the selected identity.') from None
+        if error.code == 'not_found':
+            raise SystemExit('CSL could not find this request or resource. Check whether it expired.') from None
         raise SystemExit('CSL control refused the operation.') from None
     except BridgeError as error:
         raise SystemExit(str(error)) from None
@@ -110,6 +120,9 @@ async def registry_request(client, action, *, owner=False, **fields):
 
     if getattr(client, 'comms_channels_v1', False) is not True:
         raise BridgeError('This control does not support the channel registry')
+    needs_consent = action in ('accept', 'decline', 'requests') or (action == 'create' and not owner)
+    if needs_consent and getattr(client, 'comms_channel_requests_v1', False) is not True:
+        raise BridgeError('This control does not support channel consent requests')
     if owner:
         return await client.request('ctl.admin', dict(action='comms-channels', channel_action=action, **fields),
                                     timeout=OWNER_TIMEOUT)
@@ -118,10 +131,63 @@ async def registry_request(client, action, *, owner=False, **fields):
 
 async def change_registry_channel(client, a, b, *, remove, owner=False):
     wanted = 'closed' if remove else 'open'
-    record = registry_record(await registry_request(client, 'remove' if remove else 'create', a=a, b=b, owner=owner))
-    if {record['a'], record['b']} != {a, b} or record['state'] != wanted:
+    raw = await registry_request(client, 'remove' if remove else 'create', a=a, b=b, owner=owner)
+    pending = isinstance(raw, dict) and raw.get('state') == 'pending' and not (owner or remove)
+    record = request_record(raw, 'pending') if pending else registry_record(raw)
+    if ({record['a'], record['b']} != {a, b}
+            or (record['created_by'] != client.agent if pending else record['state'] != wanted)):
         raise BridgeError('Channel change was not confirmed for the requested pair')
     return record
+
+
+def request_id(value):
+    if not isinstance(value, str) or not value or not value.isprintable() or any(c.isspace() for c in value):
+        raise BridgeError('Give a valid channel request ID')
+    return value
+
+
+def request_record(raw, state):
+    from csl_nats import agent_name
+
+    try:
+        record = {field: raw[field] for field in (
+            'request_id', 'a', 'b', 'created_by', 'recipient', 'requested_at', 'expires_at', 'state',
+        )}
+        request_id(record['request_id'])
+        for field in ('a', 'b', 'created_by', 'recipient'):
+            agent_name(record[field], registration=True)
+        requested, expires = (datetime.fromisoformat(record[field]) for field in ('requested_at', 'expires_at'))
+        if (record['state'] != state or record['a'] == record['b']
+                or {record['a'], record['b']} != {record['created_by'], record['recipient']}
+                or requested.utcoffset() is None or expires.utcoffset() is None or expires <= requested):
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        raise BridgeError('Channel registry returned an invalid consent request') from None
+    return record
+
+
+async def decide_channel_request(client, action, identifier):
+    raw = await registry_request(client, action, request_id=request_id(identifier))
+    if action == 'accept':
+        record = registry_record(raw)
+        if (record['state'] != 'open' or record['opened_by'] != client.agent
+                or client.agent not in (record['a'], record['b'])):
+            raise BridgeError('Channel acceptance was not confirmed for this recipient')
+    else:
+        record = request_record(raw, 'declined')
+        if record['request_id'] != identifier or record['recipient'] != client.agent:
+            raise BridgeError('Channel decline was not confirmed for this request')
+    return record
+
+
+async def list_channel_requests(client, *, owner=False):
+    raw = await registry_request(client, 'requests', owner=owner)
+    if not isinstance(raw, dict) or not isinstance(raw.get('requests'), list):
+        raise BridgeError('Channel registry returned an invalid consent list')
+    records = [request_record(row, 'pending') for row in raw['requests']]
+    if not owner and any(client.agent not in (row['a'], row['b']) for row in records):
+        raise BridgeError('Channel registry returned requests outside the caller scope')
+    return records
 
 
 async def list_registry_channels(client, created_by, *, owner=False):
@@ -180,6 +246,12 @@ async def channel(client, a, b, *, remove):
 def channel_command(args):
     from csl_nats import agent_name
 
+    if args.a in ('accept', 'decline'):
+        if args.owner_creds or args.remove:
+            raise SystemExit('Accept or decline using the requested recipient’s agent identity.')
+        record = run_actor(args, lambda client: decide_channel_request(client, args.a, args.b))
+        print(f"channel {record['state']}: {record['a']} <-> {record['b']}")
+        return
     try:
         a, b = (agent_name(name, registration=True) for name in (args.a, args.b))
     except BridgeError:
@@ -188,7 +260,10 @@ def channel_command(args):
         raise SystemExit('Give two distinct agent names')
     if not args.owner_creds:
         record = run_actor(args, lambda client: change_registry_channel(client, a, b, remove=args.remove))
-        print(f"channel {record['state']}: {record['a']} <-> {record['b']}")
+        if record['state'] == 'pending':
+            print(f"channel pending: {record['request_id']} awaits {record['recipient']} until {record['expires_at']}")
+        else:
+            print(f"channel {record['state']}: {record['a']} <-> {record['b']}")
         return
     ready = run_owner(args, lambda client: channel(client, a, b, remove=args.remove))
     print(f'channel {"closed" if args.remove else "open"}: {a} <-> {b}')
