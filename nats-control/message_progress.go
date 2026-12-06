@@ -85,7 +85,7 @@ func (s *Service) recordMessageProgress(ctx context.Context, entry messageRecord
 		times[stage] = now
 		state.Times = times
 		state.Handoff = ""
-		ttl := max(time.Second, entry.AcceptedAt.Add(messageAge).Sub(now))
+		ttl := max(time.Second, later(entry.AcceptedAt, entry.SettleReleasedAt).Add(messageAge).Sub(now))
 		if _, err := s.writeExpiring(ctx, key, state, revision, ttl); err != nil {
 			return deliveryReceipt{}, err
 		}

@@ -16,6 +16,9 @@ func pendingConversationMessage(record messageRecord) bool {
 }
 
 func (s *Service) deliveryExpired(ctx context.Context, record messageRecord, sessions map[string]PairSession, now time.Time) (bool, error) {
+	if !record.SettleReleasedAt.IsZero() {
+		return !now.Before(record.SettleReleasedAt.Add(pairIdleLimit)), nil
+	}
 	if record.Envelope.MessageKind == "dialog" {
 		return !now.Before(record.AcceptedAt.Add(pairIdleLimit)), nil
 	}
