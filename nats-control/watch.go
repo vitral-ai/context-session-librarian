@@ -124,48 +124,83 @@ func (s *Service) watch(ctx context.Context, caller string, agent Agent, body []
 	}
 }
 
-func (s *Service) advanceWatches(ctx context.Context, entries []messageEntry, now time.Time) error {
-	keys, err := stateKeys(ctx, s.state, "watch.*.*")
+func (s *Service) advanceWatches(ctx context.Context, entries []messageEntry, now time.Time, indexed bool) error {
+	type plannedWatch struct {
+		watch    promiseWatch
+		key      string
+		revision uint64
+	}
+	var plans []plannedWatch
+	err := s.visitSnapshot(ctx, "watch.*.*", func(entry jetstream.KeyValueEntry) error {
+		var watch promiseWatch
+		if err := json.Unmarshal(entry.Value(), &watch); err != nil {
+			return err
+		}
+		plans = append(plans, plannedWatch{watch, entry.Key(), entry.Revision()})
+		return nil
+	})
 	if err != nil {
 		return err
 	}
-	for _, key := range keys {
-		caller, _, _ := strings.Cut(strings.TrimPrefix(key, "watch."), ".")
-		watch, revision, err := readState[promiseWatch](ctx, s.state, key)
-		if err != nil {
-			return err
-		}
-		reported := slices.ContainsFunc(entries, func(entry messageEntry) bool {
-			message := entry.record.Envelope
-			at := entry.record.AcceptedAt
-			return message.From == watch.Agent && message.To == caller &&
-				(message.Kind == "message" || message.Kind == "reply") &&
-				at.After(watch.CreatedAt) && !at.After(watch.DueAt)
-		})
-		if !reported && now.Before(watch.DueAt) {
-			continue
-		}
-		if !reported {
-			active, err := s.deliveryAgent(ctx, caller)
-			if err != nil {
+	for _, plan := range plans {
+		caller, _, _ := strings.Cut(strings.TrimPrefix(plan.key, "watch."), ".")
+		watch := plan.watch
+		if !indexed {
+			reported := slices.ContainsFunc(entries, func(entry messageEntry) bool {
+				message := entry.record.Envelope
+				at := entry.record.AcceptedAt
+				return message.From == watch.Agent && message.To == caller &&
+					(message.Kind == "message" || message.Kind == "reply") &&
+					at.After(watch.CreatedAt) && !at.After(watch.DueAt)
+			})
+			if err := s.finishWatch(ctx, plan.key, plan.revision, watch, caller, reported, now); err != nil {
 				return err
 			}
-			if active {
-				minutes := int64(watch.DueAt.Sub(watch.CreatedAt) / time.Minute)
-				elapsed := fmt.Sprintf("%dm", minutes)
-				if minutes%60 == 0 {
-					elapsed = fmt.Sprintf("%dh", minutes/60)
-				}
-				body := fmt.Sprintf("%s promised %q %s ago and has not reported; ping it.", watch.Agent, watch.Note, elapsed)
-				message := serviceEnvelope(stableID(key), caller, "system", body, now)
-				if err := s.recordServiceMessage(ctx, message); err != nil {
-					return err
-				}
-			}
+			continue
 		}
-		if err := s.state.Delete(ctx, key, jetstream.LastRevision(revision)); err != nil {
+		if now.Before(watch.DueAt) && !s.messageIndex.watchReported(watch.Agent, caller, watch.CreatedAt, watch.DueAt) {
+			continue
+		}
+		err := s.withDeliveryLock(ctx, "delivery_watch_commit", func() error {
+			current, err := s.state.Get(ctx, plan.key)
+			if errors.Is(err, jetstream.ErrKeyNotFound) {
+				return nil
+			}
+			if err != nil || current.Revision() != plan.revision {
+				return err
+			}
+			reported := s.messageIndex.watchReported(watch.Agent, caller, watch.CreatedAt, watch.DueAt)
+			return s.finishWatch(ctx, plan.key, plan.revision, watch, caller, reported, now)
+		})
+		if err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (s *Service) finishWatch(ctx context.Context, key string, revision uint64, watch promiseWatch,
+	caller string, reported bool, now time.Time) error {
+	if !reported && now.Before(watch.DueAt) {
+		return nil
+	}
+	if !reported {
+		active, err := s.deliveryAgent(ctx, caller)
+		if err != nil {
+			return err
+		}
+		if active {
+			minutes := int64(watch.DueAt.Sub(watch.CreatedAt) / time.Minute)
+			elapsed := fmt.Sprintf("%dm", minutes)
+			if minutes%60 == 0 {
+				elapsed = fmt.Sprintf("%dh", minutes/60)
+			}
+			body := fmt.Sprintf("%s promised %q %s ago and has not reported; ping it.", watch.Agent, watch.Note, elapsed)
+			message := serviceEnvelope(stableID(key), caller, "system", body, now)
+			if err := s.recordServiceMessage(ctx, message); err != nil {
+				return err
+			}
+		}
+	}
+	return s.state.Delete(ctx, key, jetstream.LastRevision(revision))
 }

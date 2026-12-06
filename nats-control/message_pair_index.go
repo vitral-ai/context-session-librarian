@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
 )
@@ -18,6 +19,7 @@ type indexedMessage struct {
 	direction                        messageDirection
 	messageRevision, receiptRevision uint64
 	held, settled, urgent            bool
+	expiredReceipt                   bool
 	receipt                          string
 }
 
@@ -29,18 +31,27 @@ type messagePairIndex struct {
 	mu                    sync.Mutex
 	ready, building       bool
 	generation, cursor    uint64
+	version               uint64
+	snapshotStarted       time.Time
+	reconciledAt          time.Time
 	records               map[string]indexedMessage
+	deleted               map[string]struct{}
 	unread, held, backlog map[messageDirection]map[string]struct{}
 	urgent                map[string]struct{}
+	history               messageHistoryIndex
+	delivery              *deliveryIndex
 }
 
 func newMessagePairIndex() *messagePairIndex {
 	return &messagePairIndex{
-		records: make(map[string]indexedMessage),
-		unread:  make(map[messageDirection]map[string]struct{}),
-		held:    make(map[messageDirection]map[string]struct{}),
-		backlog: make(map[messageDirection]map[string]struct{}),
-		urgent:  make(map[string]struct{}),
+		records:  make(map[string]indexedMessage),
+		deleted:  make(map[string]struct{}),
+		unread:   make(map[messageDirection]map[string]struct{}),
+		held:     make(map[messageDirection]map[string]struct{}),
+		backlog:  make(map[messageDirection]map[string]struct{}),
+		urgent:   make(map[string]struct{}),
+		history:  newMessageHistoryIndex(),
+		delivery: newDeliveryIndex(),
 	}
 }
 
@@ -82,11 +93,26 @@ func (index *messagePairIndex) apply(key string, value any, revision uint64) {
 		}
 		row.messageRevision = revision
 		record, present := value.(messageRecord)
+		old := index.delivery.records[id].record
+		index.delivery.set(id, record, revision, present)
+		// Digest changes can make a previously terminal or not-yet-due
+		// original eligible for recovery.
+		for _, env := range []Envelope{old.Envelope, record.Envelope} {
+			if env.Kind == "digest" {
+				for _, item := range env.Items {
+					index.delivery.classify(item.ID, index.records[item.ID])
+				}
+			}
+		}
 		row.backlog = settleBacklogDirections(record)
 		for _, direction := range row.backlog {
 			setPairMember(index.backlog, direction, id, true)
 		}
 		row.direction = messageDirection{record.Envelope.From, record.Envelope.To}
+		if previous != row.direction {
+			index.history.set(id, previous, false)
+			index.history.set(id, row.direction, true)
+		}
 		row.held = present && !record.HeldUntil.IsZero()
 		row.settled = present && record.SettleCreator != "" && record.Sequence == 0
 		row.urgent = present && record.Envelope.Urgency == "urgent"
@@ -97,6 +123,7 @@ func (index *messagePairIndex) apply(key string, value any, revision uint64) {
 		row.receiptRevision = revision
 		state, _ := value.(messageState)
 		row.receipt = state.State
+		row.expiredReceipt = !state.Times["expired"].IsZero()
 	default:
 		return
 	}
@@ -113,6 +140,10 @@ func (index *messagePairIndex) apply(key string, value any, revision uint64) {
 		delete(index.urgent, id)
 	}
 	index.records[id] = row
+	index.version++
+	index.delivery.classify(id, row)
+	_, messagePresent := index.delivery.records[id]
+	setDeliveryMember(index.deleted, id, !messagePresent && row.receipt == "")
 }
 
 // Invalidate on ambiguous writes. The bounded fallback stays authoritative
@@ -122,12 +153,18 @@ func (index *messagePairIndex) invalidate() {
 	defer index.mu.Unlock()
 	index.ready = false
 	index.cursor = 0
+	index.snapshotStarted = time.Time{}
+	index.reconciledAt = time.Time{}
 	index.generation++
+	index.version++
 	clear(index.records)
+	clear(index.deleted)
 	clear(index.unread)
 	clear(index.held)
 	clear(index.backlog)
 	clear(index.urgent)
+	index.history = newMessageHistoryIndex()
+	index.delivery = newDeliveryIndex()
 }
 
 func (index *messagePairIndex) snapshotEntry(entry jetstream.KeyValueEntry, generation uint64) error {
@@ -163,7 +200,7 @@ func (index *messagePairIndex) snapshotEntry(entry jetstream.KeyValueEntry, gene
 // backfill, including writes that race with the snapshot completion marker.
 func (s *Service) BackfillMessageIndexes(ctx context.Context) error {
 	index := s.messageIndex
-	if index == nil || s.config.EraseTenant != "" {
+	if index == nil {
 		return nil
 	}
 	index.mu.Lock()
@@ -172,6 +209,9 @@ func (s *Service) BackfillMessageIndexes(ctx context.Context) error {
 		return nil
 	}
 	index.building = true
+	if index.snapshotStarted.IsZero() {
+		index.snapshotStarted = time.Now()
+	}
 	generation, cursor := index.generation, index.cursor
 	index.mu.Unlock()
 	var options []jetstream.WatchOpt
@@ -185,6 +225,9 @@ func (s *Service) BackfillMessageIndexes(ctx context.Context) error {
 	index.building = false
 	ready := err == nil && index.generation == generation
 	index.ready = ready
+	if ready {
+		index.reconciledAt = index.snapshotStarted
+	}
 	index.mu.Unlock()
 	if ready {
 		s.config.Logger.Info("control message indexes ready", "tenant", s.config.Tenant)
@@ -247,6 +290,8 @@ func (index *messagePairIndex) forgetMissing(id string, observed indexedMessage,
 		setPairMember(index.unread, current.direction, id, false)
 		delete(index.urgent, id)
 		current.receipt = ""
+		current.expiredReceipt = false
+		index.delivery.classify(id, current)
 		index.records[id] = current
 	}
 }
@@ -349,6 +394,10 @@ func (s *Service) settleBacklog(ctx context.Context, pairs []settleChannel) ([]m
 }
 
 func (index *messagePairIndex) remove(id string, row indexedMessage) {
+	index.version++
+	index.history.set(id, row.direction, false)
+	index.delivery.set(id, messageRecord{}, 0, false)
+	index.delivery.classify(id, indexedMessage{})
 	setPairMember(index.held, row.direction, id, false)
 	setPairMember(index.unread, row.direction, id, false)
 	for _, direction := range row.backlog {
@@ -356,6 +405,7 @@ func (index *messagePairIndex) remove(id string, row indexedMessage) {
 	}
 	delete(index.urgent, id)
 	delete(index.records, id)
+	delete(index.deleted, id)
 }
 
 // Reuse the scheduler's complete snapshot to reclaim memory for expired rows.

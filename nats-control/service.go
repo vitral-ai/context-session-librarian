@@ -62,6 +62,7 @@ type Service struct {
 	// subscriptions, including administration and the scheduled delivery pass.
 	mu                 sync.Mutex
 	readSlots          chan struct{}
+	fleetSlots         chan struct{}
 	lastAccepted       time.Time
 	revocationWake     chan struct{}
 	revocationHelperMu sync.Mutex
@@ -99,7 +100,7 @@ func Open(ctx context.Context, conn *nats.Conn, config Config) (*Service, error)
 		return nil, fmt.Errorf("open CSL_FILES: %w", err)
 	}
 	return &Service{config: config, conn: conn, js: js, state: kv, stream: stream, files: files, clock: time.Now,
-		revocationWake: make(chan struct{}, 1), readSlots: make(chan struct{}, 2), messageIndex: newMessagePairIndex()}, nil
+		revocationWake: make(chan struct{}, 1), readSlots: make(chan struct{}, 2), fleetSlots: make(chan struct{}, 2), messageIndex: newMessagePairIndex()}, nil
 }
 
 type apiError struct {
@@ -236,10 +237,18 @@ func (s *Service) handleControl(msg *nats.Msg) {
 		!strings.HasPrefix(msg.Reply, agentInboxPrefix(s.config.Tenant, caller)+".") {
 		return
 	}
-	if caller != "owner" && (verb == "unread" || verb == "history") {
+	if (caller != "owner" && (verb == "unread" || verb == "history" || verb == "hierarchy")) ||
+		verb == "versions" || verb == "status" {
+		slots := s.readSlots
+		if verb == "status" || verb == "versions" || verb == "hierarchy" {
+			slots = s.fleetSlots
+		}
 		select {
-		case s.readSlots <- struct{}{}:
-			go s.handleConversationRead(msg, caller, verb)
+		case slots <- struct{}{}:
+			go func() {
+				defer func() { <-slots }()
+				s.handleConversationRead(msg, caller, verb)
+			}()
 		default:
 			s.respond(msg, verb, nil, &apiError{"busy", "conversation reads are busy"})
 		}
@@ -296,7 +305,6 @@ func (s *Service) handleControl(msg *nats.Msg) {
 }
 
 func (s *Service) handleConversationRead(msg *nats.Msg, caller, verb string) {
-	defer func() { <-s.readSlots }()
 	budget := 10 * time.Second
 	if verb == "unread" {
 		budget = time.Second
@@ -304,25 +312,46 @@ func (s *Service) handleConversationRead(msg *nats.Msg, caller, verb string) {
 	ctx, cancel := controlRequestContext(msg, budget)
 	defer cancel()
 	started := time.Now()
+	if caller == "owner" {
+		response, err := s.fleet(ctx, verb, msg.Data)
+		s.respond(msg, verb, response, err)
+		return
+	}
 	defer func() {
 		if elapsed := time.Since(started); elapsed >= time.Second {
 			s.config.Logger.Info("slow conversation read", "tenant", s.config.Tenant, "operation", verb, "elapsed", elapsed)
 		}
 	}()
-	agent, _, err := s.controlAgent(ctx, caller)
-	if err == nil && !agent.conversational() {
-		err = forbidden(agent.kind() + " identities cannot use ctl." + verb)
+	authorize := func() (Agent, error) {
+		agent, _, err := s.controlAgent(ctx, caller)
+		if err == nil && !agent.conversational() {
+			err = forbidden(agent.kind() + " identities cannot use ctl." + verb)
+		}
+		if err == nil && verb == "status" && agent.Role != "orchestrator" {
+			err = forbidden("status requires the orchestrator role")
+		}
+		return agent, err
 	}
+	agent, err := authorize()
 	if err != nil {
 		s.respond(msg, verb, nil, err)
 		return
 	}
 	var response any
+	var hierarchy preparedHierarchy
+	var hierarchyQuery hierarchyRequest
 	switch verb {
 	case "unread":
 		response, err = s.unread(ctx, caller, msg.Data)
 	case "history":
 		response, err = s.history(ctx, caller, msg.Data)
+	case "status", "versions":
+		response, err = s.fleet(ctx, verb, msg.Data)
+	case "hierarchy":
+		hierarchyQuery, err = parseHierarchyRequest(msg.Data)
+		if err == nil {
+			hierarchy, err = s.prepareHierarchy(ctx)
+		}
 	}
 	if err != nil {
 		s.respond(msg, verb, nil, err)
@@ -332,10 +361,18 @@ func (s *Service) handleConversationRead(msg *nats.Msg, caller, verb string) {
 	// authorization and reply with revocation and identity replacement.
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	current, _, err := s.controlAgent(ctx, caller)
-	if err == nil && (!current.conversational() || !current.RegisteredAt.Equal(agent.RegisteredAt) ||
+	current, err := authorize()
+	if err == nil && (!current.RegisteredAt.Equal(agent.RegisteredAt) ||
 		current.RebindID != agent.RebindID) {
 		err = forbidden("agent identity changed during read")
+	}
+	if err == nil && verb == "hierarchy" {
+		var markdown string
+		var revision uint64
+		markdown, revision, err = s.commitHierarchy(ctx, hierarchy)
+		if err == nil {
+			response, err = s.hierarchyResponse(hierarchyQuery, markdown, revision)
+		}
 	}
 	s.respond(msg, verb, response, err)
 }
@@ -579,26 +616,22 @@ func (s *Service) fleet(ctx context.Context, verb string, body []byte) (any, err
 	if err := decode(body, &struct{}{}); err != nil {
 		return nil, err
 	}
-	keys, err := stateKeys(ctx, s.state, "agent.*")
+	roster, err := s.hierarchyRoster(ctx)
 	if err != nil {
 		return nil, err
 	}
-	slices.Sort(keys)
-	agents := make([]agentStatus, 0, len(keys))
-	for _, key := range keys {
-		name := strings.TrimPrefix(key, "agent.")
-		active, err := s.deliveryAgent(ctx, name)
-		if err != nil {
-			return nil, err
+	names := make([]string, 0, len(roster))
+	for name, agent := range roster {
+		if isRegisteredName(name) && agent.conversational() {
+			names = append(names, name)
 		}
-		if !active {
-			continue
-		}
-		agent, _, err := readState[Agent](ctx, s.state, key)
-		if err != nil {
-			return nil, err
-		}
-		agents = append(agents, agentStatus{Name: name, Agent: agent, OpenSessions: []string{}})
+	}
+	slices.Sort(names)
+	agents := make([]agentStatus, 0, len(names))
+	byName := make(map[string]int, len(names))
+	for _, name := range names {
+		byName[name] = len(agents)
+		agents = append(agents, agentStatus{Name: name, Agent: roster[name], OpenSessions: []string{}})
 	}
 	if verb == "versions" {
 		policy, _, err := readState[VersionPolicy](ctx, s.state, "policy.versions")
@@ -609,29 +642,29 @@ func (s *Service) fleet(ctx context.Context, verb string, body []byte) (any, err
 			ChannelRequests bool          `json:"comms_channel_requests_v1"`
 		}{agents, policy, true, true}, err
 	}
-	pairs, err := stateKeys(ctx, s.state, "session.*.*")
+	now := s.clock()
+	err = s.visitSnapshot(ctx, "session.*.*", func(entry jetstream.KeyValueEntry) error {
+		var session PairSession
+		if err := json.Unmarshal(entry.Value(), &session); err != nil {
+			return err
+		}
+		if !session.isOpen(now) {
+			return nil
+		}
+		names := strings.Split(entry.Key(), ".")
+		if i, exists := byName[names[1]]; exists {
+			agents[i].OpenSessions = append(agents[i].OpenSessions, names[2])
+		}
+		if i, exists := byName[names[2]]; exists && names[1] != names[2] {
+			agents[i].OpenSessions = append(agents[i].OpenSessions, names[1])
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	slices.Sort(pairs)
-	now := s.clock()
-	for _, key := range pairs {
-		session, _, err := readState[PairSession](ctx, s.state, key)
-		if err != nil {
-			return nil, err
-		}
-		if !session.isOpen(now) {
-			continue
-		}
-		names := strings.Split(key, ".")
-		for i := range agents {
-			switch agents[i].Name {
-			case names[1]:
-				agents[i].OpenSessions = append(agents[i].OpenSessions, names[2])
-			case names[2]:
-				agents[i].OpenSessions = append(agents[i].OpenSessions, names[1])
-			}
-		}
+	for i := range agents {
+		slices.Sort(agents[i].OpenSessions)
 	}
 	pending, err := s.pendingUrgent(ctx)
 	if err != nil {

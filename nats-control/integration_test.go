@@ -1245,7 +1245,7 @@ func TestOperatorMode(t *testing.T) {
 			t.Helper()
 			service.mu.Lock()
 			defer service.mu.Unlock()
-			if err := service.advanceWatches(ctx, entries, now); err != nil {
+			if err := service.advanceWatches(ctx, entries, now, false); err != nil {
 				t.Fatal(err)
 			}
 		}

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -80,6 +81,10 @@ func TestMessagePairIndexBroker(t *testing.T) {
 		}
 	}
 	check(second.Envelope.ID, first.Envelope.ID)
+	legacyHistory, err := service.historyRecords(ctx, to, from, "")
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// Feed a bounded first page, then resume using the saved revision.
 	stopPage := errors.New("end first page")
@@ -100,6 +105,19 @@ func TestMessagePairIndexBroker(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(second.Envelope.ID, first.Envelope.ID)
+	indexedHistory, err := service.historyRecords(ctx, to, from, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.SortFunc(legacyHistory, compareHistoryRecords)
+	slices.SortFunc(indexedHistory, compareHistoryRecords)
+	if !reflect.DeepEqual(legacyHistory, indexedHistory) {
+		t.Fatalf("history differs after resume: legacy=%+v indexed=%+v", legacyHistory, indexedHistory)
+	}
+	indexedPrefix, err := service.historyRecords(ctx, to, "", first.Envelope.ID[:8])
+	if err != nil || len(indexedPrefix) != 1 || indexedPrefix[0].ID != first.Envelope.ID {
+		t.Fatalf("indexed prefix scope: %+v %v", indexedPrefix, err)
+	}
 
 	writeReceipt := func(id string, state string) {
 		t.Helper()

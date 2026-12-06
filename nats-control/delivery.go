@@ -429,7 +429,7 @@ func (s *Service) historyRecords(ctx context.Context, caller, peer, id string) (
 		}
 	} else {
 		var err error
-		live, err = s.messages(ctx)
+		live, err = s.liveHistory(ctx, caller, peer, id)
 		if err != nil {
 			return nil, err
 		}
@@ -703,215 +703,19 @@ func digestParts(items []Envelope) ([][]Envelope, error) {
 	return parts, nil
 }
 
-// Tick recovers accepted sends, flushes due grouped messages, and sends one
-// reminder per unanswered counterpart message.
-func (s *Service) Tick(ctx context.Context) error {
-	return errors.Join(s.monitorMirrors(ctx), s.deliveryTick(ctx), s.ApplyRevocations(ctx))
-}
-
-func (s *Service) deliveryTick(ctx context.Context) error {
-	snapshot, err := s.collectDeliverySnapshot(ctx)
-	if err != nil {
-		return err
-	}
-	defer s.lockScheduled("delivery_tick")()
-
-	entries, err := s.deliveryEntries(ctx, snapshot)
-	if err != nil {
-		return err
-	}
-	now := s.clock().UTC()
-	channelHolds, err := s.channelHolds(ctx, "")
-	if err != nil {
-		return err
-	}
-	settleErr := s.advanceSettledChannels(ctx, entries, channelHolds, now)
-	heldErr := s.advanceHeldPairs(ctx, entries, now, "", "")
-	// Digest records list the original message IDs. Recover their membership
-	// before regrouping originals after a crash between publish and bookkeeping.
-	batched := map[string]uint64{}
-	deferred := map[string]bool{}
-	for _, entry := range entries {
-		env := entry.record.Envelope
-		if env.Kind != "digest" {
-			continue
-		}
-		if entry.record.Sequence == 0 {
-			sequence, err := s.recoverPublication(ctx, entry)
-			if err != nil {
-				return err
-			}
-			entry.record.Sequence = sequence
-		}
-		if entry.record.Sequence == 0 {
-			state, _, err := readState[messageState](ctx, s.state, "msg."+env.ID)
-			if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
-				return err
-			}
-			if state.State == "dropped" {
-				continue
-			}
-			if slices.ContainsFunc(env.Items, func(item Envelope) bool {
-				return heldByChannel(item, channelHolds)
-			}) {
-				for _, item := range env.Items {
-					deferred[item.ID] = true
-				}
-				continue
-			}
-			allowed, pending, err := s.canDeliver(ctx, env)
-			if err != nil {
-				return err
-			}
-			if pending {
-				for _, item := range env.Items {
-					deferred[item.ID] = true
-				}
-				continue
-			}
-			if !allowed {
-				if err := s.ensureMessageState(ctx, entry.record); err != nil {
-					return err
-				}
-				if err := s.markDropped(ctx, env.ID, now); err != nil {
-					return err
-				}
-				continue
-			}
-			if err := s.recordServiceMessage(ctx, env); err != nil {
-				return err
-			}
-			record, _, err := readState[messageRecord](ctx, s.state, "message."+env.ID)
-			if err != nil {
-				return err
-			}
-			entry.record.Sequence = record.Sequence
-		}
-		for _, item := range env.Items {
-			batched[item.ID] = entry.record.Sequence
-		}
-	}
-	groups := map[string][]messageEntry{}
-	var dueRecipients []string
-	for _, entry := range entries {
-		env := entry.record.Envelope
-		if entry.record.Sequence != 0 || !entry.record.HeldUntil.IsZero() ||
-			(entry.record.CheckPairRevision == 0 && entry.record.ReadyAt.After(now)) {
-			continue
-		}
-		if sequence, exists := batched[env.ID]; exists {
-			entry.record.Sequence = sequence
-			if _, err := s.writeExpiring(ctx, "message."+env.ID, entry.record, entry.revision, messageAge); err != nil {
-				return err
-			}
-			continue
-		}
-		if env.Kind == "digest" || deferred[env.ID] || heldByChannel(env, channelHolds) {
-			continue
-		}
-		if s.config.DisableDeliveryExpiry && isExpiredDeliveryNotice(env) {
-			continue
-		}
-		state, _, err := readState[messageState](ctx, s.state, "msg."+env.ID)
-		if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
-			return err
-		}
-		if state.State == "dropped" || state.State == "refused" {
-			continue
-		}
-		if entry.record.CheckPairRevision != 0 {
-			if sequence, err := s.recoverPublication(ctx, entry); err != nil {
-				return err
-			} else if sequence != 0 {
-				continue
-			}
-			from := strings.TrimPrefix(entry.record.CheckCaller, channelCheckPrefix)
-			allowed, revision, pending, err := s.pairAllowed(ctx, from, env.To)
-			if err != nil {
-				return err
-			}
-			if pending {
-				continue
-			}
-			source, err := s.pairEndpoint(ctx, "owner", from)
-			if err != nil {
-				return err
-			}
-			target, err := s.pairEndpoint(ctx, "owner", env.To)
-			if err != nil {
-				return err
-			}
-			if !source.managed || !target.managed || !allowed || revision != entry.record.CheckPairRevision {
-				if err := s.ensureMessageState(ctx, entry.record); err != nil {
-					return err
-				}
-				if err := s.markDropped(ctx, env.ID, now); err != nil {
-					return err
-				}
-				continue
-			}
-		}
-		if err := s.ensureMessageState(ctx, entry.record); err != nil {
-			return err
-		}
-		allowed, pending, err := s.canDeliver(ctx, env)
-		if err != nil {
-			return err
-		}
-		if pending {
-			continue
-		}
-		if !allowed {
-			if err := s.markDropped(ctx, env.ID, now); err != nil {
-				return err
-			}
-			continue
-		}
-		if env.Kind == "message" || env.Kind == "reply" {
-			if err := s.mentionPair(ctx, entry.record); err != nil {
-				return err
-			}
-		}
-		if entry.record.CheckPairRevision != 0 || entry.record.ReadyAt.Equal(entry.record.AcceptedAt) {
-			if env.Kind == "system" || entry.record.CheckCaller != "" || entry.record.TeamWait || !entry.record.TeamSlot.IsZero() {
-				if err := s.recordServiceMessage(ctx, env); err != nil {
-					return err
-				}
-				continue
-			}
-			if err := s.publishRecord(ctx, entry.record, entry.revision); err != nil {
-				return err
-			}
-			continue
-		}
-		if groups[env.To] == nil {
-			dueRecipients = append(dueRecipients, env.To)
-		}
-		groups[env.To] = append(groups[env.To], entry)
-	}
-	teamRecipients, err := s.teamStatus(ctx, entries, groups, now)
-	if err != nil {
-		return err
-	}
-	dueRecipients = append(dueRecipients, teamRecipients...)
-	for _, name := range dueRecipients {
-		if err := s.flushGroup(ctx, name, groups[name], now); err != nil {
-			return err
-		}
-	}
-	if err := s.sendReminders(ctx, now, entries); err != nil {
-		return err
-	}
-	return errors.Join(heldErr, settleErr, s.advanceWatches(ctx, entries, now), s.pruneFiles(ctx, entries),
-		s.pruneSettledFiles(ctx, entries),
-		s.noticeQueued(ctx, entries, now, snapshot), s.refreshHierarchy(ctx))
-}
-
 // The publish intent records the earliest possible stream sequence. A
 // confirmed broker write remains authoritative even after pair policy changes.
 func (s *Service) recoverPublication(ctx context.Context, entry messageEntry) (uint64, error) {
-	env := entry.record.Envelope
-	next := entry.record.PublishFrom
+	sequence, err := s.findPublication(ctx, entry.record)
+	if err != nil || sequence == 0 {
+		return sequence, err
+	}
+	return sequence, s.finishPublication(ctx, entry.record, entry.revision, sequence)
+}
+
+func (s *Service) findPublication(ctx context.Context, record messageRecord) (uint64, error) {
+	env := record.Envelope
+	next := record.PublishFrom
 	if next == 0 {
 		return 0, nil
 	}
@@ -925,7 +729,7 @@ func (s *Service) recoverPublication(ctx context.Context, entry messageEntry) (u
 			return 0, err
 		}
 		if msg.Header.Get("Nats-Msg-Id") == env.ID {
-			return msg.Sequence, s.finishPublication(ctx, entry.record, entry.revision, msg.Sequence)
+			return msg.Sequence, nil
 		}
 		next = msg.Sequence + 1
 	}
@@ -967,7 +771,7 @@ func (s *Service) markDropped(ctx context.Context, id string, now time.Time) err
 	return err
 }
 
-func (s *Service) flushGroup(ctx context.Context, recipient string, entries []messageEntry, now time.Time) error {
+func makeDigestParts(entries []messageEntry) ([][]Envelope, map[string]messageEntry, error) {
 	items := make([]Envelope, 0, len(entries))
 	revisions := make(map[string]messageEntry, len(entries))
 	for _, entry := range entries {
@@ -976,104 +780,46 @@ func (s *Service) flushGroup(ctx context.Context, recipient string, entries []me
 		revisions[env.ID] = entry
 	}
 	parts, err := digestParts(items)
+	return parts, revisions, err
+}
+
+func (s *Service) flushGroup(ctx context.Context, recipient string, entries []messageEntry, now time.Time) error {
+	parts, revisions, err := makeDigestParts(entries)
 	if err != nil {
 		return err
 	}
 	for i, part := range parts {
-		var identity strings.Builder
-		identity.WriteString("digest." + recipient)
-		for _, env := range part {
-			identity.WriteString("." + env.ID)
-		}
-		env := serviceEnvelope(stableID(identity.String()), recipient, "digest", "", now)
-		env.Items = part
-		if len(parts) > 1 {
-			env.Part = fmt.Sprintf("%d/%d", i+1, len(parts))
-		}
-		if err := s.recordServiceMessage(ctx, env); err != nil {
+		if err := s.publishDigestPart(ctx, recipient, part, revisions, i+1, len(parts), now); err != nil {
 			return err
-		}
-		record, _, err := readState[messageRecord](ctx, s.state, "message."+env.ID)
-		if err != nil {
-			return err
-		}
-		for _, item := range part {
-			entry := revisions[item.ID]
-			entry.record.Sequence = record.Sequence
-			if _, err := s.writeExpiring(ctx, "message."+item.ID, entry.record, entry.revision, messageAge); err != nil {
-				return err
-			}
 		}
 	}
 	return nil
 }
 
-func (s *Service) sendReminders(ctx context.Context, now time.Time, entries []messageEntry) error {
-	type observation struct {
-		from, to string
-		accepted int64
+func (s *Service) publishDigestPart(ctx context.Context, recipient string, part []Envelope, revisions map[string]messageEntry,
+	position, total int, now time.Time) error {
+	var identity strings.Builder
+	identity.WriteString("digest." + recipient)
+	for _, env := range part {
+		identity.WriteString("." + env.ID)
 	}
-	acknowledgements := make(map[observation]bool)
-	for _, entry := range entries {
-		record := entry.record
-		env := record.Envelope
-		purpose := env.messagePurpose()
-		if (purpose == "task" || purpose == "urgent") && !record.AcceptedAt.Before(now.Add(-pairIdleLimit)) &&
-			len(env.Attachments) == 0 && acknowledgementOnly(env.Body) {
-			acknowledgements[observation{env.From, env.To, record.AcceptedAt.UnixNano()}] = true
-		}
+	env := serviceEnvelope(stableID(identity.String()), recipient, "digest", "", now)
+	env.Items = part
+	if total > 1 {
+		env.Part = fmt.Sprintf("%d/%d", position, total)
 	}
-	keys, err := stateKeys(ctx, s.state, "session.*.*")
+	if err := s.recordServiceMessage(ctx, env); err != nil {
+		return err
+	}
+	record, _, err := readState[messageRecord](ctx, s.state, "message."+env.ID)
 	if err != nil {
 		return err
 	}
-	workers := make(map[string]bool)
-	active := make(map[string]bool)
-	for _, key := range keys {
-		session, _, err := readState[PairSession](ctx, s.state, key)
-		if err != nil {
+	for _, item := range part {
+		entry := revisions[item.ID]
+		entry.record.Sequence = record.Sequence
+		if _, err := s.writeExpiring(ctx, "message."+item.ID, entry.record, entry.revision, messageAge); err != nil {
 			return err
-		}
-		names := strings.Split(key, ".")
-		if len(names) != 3 || (session.LastFrom != names[1] && session.LastFrom != names[2]) {
-			continue
-		}
-		peer, name := session.LastFrom, names[1]
-		if peer == name {
-			name = names[2]
-		}
-		if !session.needsReminder(peer, now) || acknowledgements[observation{peer, name, session.LastMsgAt.UnixNano()}] {
-			continue
-		}
-		for _, endpoint := range names[1:] {
-			if _, checked := active[endpoint]; checked {
-				continue
-			}
-			enabled, err := s.deliveryAgent(ctx, endpoint)
-			if err != nil {
-				return err
-			}
-			active[endpoint] = enabled
-		}
-		if !active[name] || !active[peer] {
-			continue
-		}
-		if _, checked := workers[name]; !checked {
-			agent, _, err := readState[Agent](ctx, s.state, "agent."+name)
-			if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
-				return err
-			}
-			workers[name] = agent.Role == "worker"
-		}
-		if workers[name] {
-			// The accepted timestamp is the pair's activity watermark. It
-			// identifies the same unanswered write across ticks and restarts,
-			// including sessions saved before this rule was introduced.
-			id := stableID("unanswered." + name + "." + peer + "." + session.LastMsgAt.UTC().Format(time.RFC3339Nano))
-			body := "Unanswered message from " + peer + ". If you owe an update, send it now. Do not reply to this reminder."
-			if err := s.recordServiceMessage(ctx, serviceEnvelope(id, name, "reminder", body, now)); err != nil {
-				return err
-			}
 		}
 	}
 	return nil
