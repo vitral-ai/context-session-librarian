@@ -5,7 +5,7 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
 
 from csl_bridge_store import BridgeError
-from csl_comms import add_commands, channel
+from csl_comms import add_commands, channel, change_registry_channel, list_registry_channels
 
 
 class ChannelTests(IsolatedAsyncioTestCase):
@@ -89,3 +89,56 @@ class ChannelTests(IsolatedAsyncioTestCase):
         with patch('csl_comms.run_owner') as run, self.assertRaisesRegex(SystemExit, 'distinct'):
             args.func(args)
         run.assert_not_called()
+
+
+class ChannelRegistryTests(IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.record = {'a': 'worker-a', 'b': 'worker-b', 'created_by': 'worker-b',
+                       'opened_by': 'worker-b', 'opened_at': '2026-12-06T03:00:00Z', 'state': 'open'}
+        self.client = Mock(comms_channels_v1=True, request=AsyncMock(return_value=self.record))
+
+    async def test_create_and_remove_use_authenticated_registry(self):
+        self.assertEqual(await change_registry_channel(self.client, 'worker-b', 'worker-a', remove=False),
+                         self.record)
+        self.assertEqual(self.client.request.await_args.args, (
+            'ctl.channels', {'action': 'create', 'a': 'worker-b', 'b': 'worker-a'},
+        ))
+        self.client.request.return_value = dict(self.record, state='closed')
+        await change_registry_channel(self.client, 'worker-a', 'worker-b', remove=True)
+        self.assertEqual(self.client.request.await_args.args, (
+            'ctl.channels', {'action': 'remove', 'a': 'worker-a', 'b': 'worker-b'},
+        ))
+        self.client.request.return_value = dict(self.record, b='other-worker')
+        with self.assertRaisesRegex(BridgeError, 'not confirmed'):
+            await change_registry_channel(self.client, 'worker-a', 'worker-b', remove=False)
+
+    async def test_created_by_is_exact_and_owner_uses_admin(self):
+        self.client.request.return_value = {'channels': [self.record]}
+        self.assertEqual(await list_registry_channels(self.client, 'worker-b', owner=True), [self.record])
+        self.assertEqual(self.client.request.await_args.args, (
+            'ctl.admin', {'action': 'comms-channels', 'channel_action': 'list', 'created_by': 'worker-b'},
+        ))
+        with self.assertRaisesRegex(BridgeError, 'outside the creator filter'):
+            await list_registry_channels(self.client, 'worker-a')
+        self.assertEqual(self.client.request.await_args.args, (
+            'ctl.channels', {'action': 'list', 'created_by': 'worker-a'},
+        ))
+
+    async def test_owner_mutates_registry_then_checks_both_directions(self):
+        with patch('csl_nats_check.check', new_callable=AsyncMock) as check:
+            async def probe(client, *, agent, directional_from):
+                self.assertNotEqual(agent, directional_from)
+                return {'agents': [{'agent': agent, 'state': 'replied'}]}
+            check.side_effect = probe
+            self.assertEqual(await channel(self.client, 'worker-b', 'worker-a', remove=False),
+                             [True, True])
+        self.assertEqual(self.client.request.await_args.args, (
+            'ctl.admin', {'action': 'comms-channels', 'channel_action': 'create', 'a': 'worker-b', 'b': 'worker-a'},
+        ))
+        self.assertEqual(check.await_count, 2)
+
+    async def test_missing_capability_stops_before_mutation(self):
+        self.client.comms_channels_v1 = False
+        with self.assertRaisesRegex(BridgeError, 'does not support'):
+            await change_registry_channel(self.client, 'worker-a', 'worker-b', remove=False)
+        self.client.request.assert_not_awaited()

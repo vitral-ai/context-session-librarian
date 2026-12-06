@@ -235,6 +235,22 @@ mail itself grants no permission to act or wake a model. These experimental
 commands require explicit setup. See the [communication guide](docs/AGENT_COMMUNICATION.md)
 for setup, tested interfaces and limits.
 
+## CSL Channels
+
+Use your own configured agent identity to create a channel if you are one of
+the endpoints or coordinate both endpoints. The channel records who created it,
+who opened it, and when. The creator can close it with `--remove`. Ask the owner
+to handle other changes.
+
+```sh
+csl comms channel worker-a worker-b --from worker-a --nats-config "$CSL_CONFIG"
+csl comms channels --created-by worker-a --from worker-a --nats-config "$CSL_CONFIG"
+```
+
+If your session already sets `CSL_AGENT`, you can omit `--from`. The listing uses
+the caller's channel scope. Owners can list any creator using `--owner-creds`.
+Older channels without a recorded creator are listed under `owner`.
+
 ## Optional Raw Session Sync — Experimental
 
 Use `csl providers --help` to inspect local Codex, Claude Code and
