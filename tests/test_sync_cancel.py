@@ -3,6 +3,7 @@ import copy
 from contextlib import closing
 import hashlib
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -138,7 +139,23 @@ class CancelCheckpointTests(unittest.TestCase):
                 source_stopped_proof_sha256=digest, target_terminal_evidence_sha256='f'*64,
                 workspace_preparation_sha256='0'*64, evidence_kind='target_terminal_v1')
             registry = Mock()
+            flushed = []
+            synced = []
+            real_fsync = os.fsync
+            def fsync(fd):
+                real_fsync(fd)
+                info = os.fstat(fd)
+                synced.append((info.st_dev, info.st_ino))
+            real_flush = cancel.flush_directory
+            def flush_profile(path):
+                real_flush(path)
+                flushed.append(path)
             def lost_ack(method, path, **options):
+                self.assertIn(state.root, flushed)
+                if os.name != 'nt':
+                    for directory in (state.root, state.root/'standalone-cancel'):
+                        info = directory.stat()
+                        self.assertIn((info.st_dev, info.st_ino), synced)
                 saved = cancel.read_private_json(cancel.recovery_path(state, self.intent()))
                 self.assertEqual(saved['binding']['source_stopped_proof_sha256'], digest)
                 self.assertIsNone(saved['receipt'])
@@ -151,7 +168,9 @@ class CancelCheckpointTests(unittest.TestCase):
                 raise SyncError('network_error', retryable=True)
             registry.call.side_effect = lost_ack
             with patch.object(state, 'save_session', side_effect=AssertionError('fence changed')), \
-                    patch.object(cancel.writer, 'record_writer', side_effect=AssertionError('fence changed')):
+                    patch.object(cancel.writer, 'record_writer', side_effect=AssertionError('fence changed')), \
+                    patch.object(cancel, 'flush_directory', side_effect=flush_profile), \
+                    patch('os.fsync', side_effect=fsync):
                 with self.assertRaises(SyncError):
                     cancel._exchange(state, registry, q, release)
                 self.assertEqual([v.args[0] for v in registry.call.call_args_list], ['GET', 'POST'])

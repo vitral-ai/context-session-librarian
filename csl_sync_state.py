@@ -92,6 +92,11 @@ def exclusive(root, name='collector.lock'):
     except OSError:
         raise SyncError('unsafe_lock_file') from None
     try:
+        info = os.fstat(fd)
+        named = (root / name).lstat()
+        if (not private_file(root / name, info) or reparse(root / name) or
+                (info.st_dev, info.st_ino) != (named.st_dev, named.st_ino)):
+            raise SyncError('unsafe_lock_file')
         try:
             try_lock(fd)
         except BlockingIOError:

@@ -186,6 +186,69 @@ else:
                                 with observe.existing_lock(lock, native_root=root):
                                     self.fail('entered unrelated lock namespace')
 
+    @unittest.skipIf(os.name == 'nt', 'POSIX rename with an open flock')
+    def test_regular_namespace_replacement_cannot_reuse_initial_admission(self):
+        import csl_sync_observe as observe
+        for replace_parent in (True, False):
+            with self.subTest(parent=replace_parent), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                locks = root/'.csl-writers'
+                locks.mkdir(mode=0o700)
+                lock = locks/'native.lock'
+                lock.touch(mode=0o600)
+                original_missing = observe.missing_lock
+                def replace_after_check(*args):
+                    result = original_missing(*args)
+                    if replace_parent:
+                        locks.rename(root/'original')
+                        locks.mkdir(mode=0o700)
+                    else:
+                        lock.rename(locks/'original.lock')
+                    lock.touch(mode=0o600)
+                    return result
+                with observe.existing_lock(lock):
+                    with patch.object(observe, 'missing_lock', side_effect=replace_after_check):
+                        with self.assertRaises(SyncError):
+                            with observe.existing_lock(lock, native_root=root):
+                                self.fail('entered replacement lock')
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX rename with an open flock')
+    def test_lock_leaf_replacement_invalidates_observation_on_exit(self):
+        from csl_sync_observe import existing_lock
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            locks = root/'.csl-writers'
+            locks.mkdir(mode=0o700)
+            lock = locks/'native.lock'
+            lock.touch(mode=0o600)
+            with self.assertRaises(SyncError):
+                with existing_lock(lock, native_root=root):
+                    lock.rename(locks/'original.lock')
+                    lock.touch(mode=0o600)
+                    with existing_lock(lock, native_root=root): pass
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX FIFO lock admission')
+    def test_effectful_native_lock_refuses_fifo_and_nonprivate_file(self):
+        import hashlib
+        from csl_sync_writer import native_lock
+        from csl_sync_observe import existing_lock
+        identifier = 'synthetic'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            locks = root/'.csl-writers'
+            locks.mkdir(mode=0o700)
+            lock = locks/(hashlib.sha256(identifier.encode()).hexdigest()+'.lock')
+            for kind in ('fifo', 'nonprivate'):
+                with self.subTest(kind=kind):
+                    if kind == 'fifo': os.mkfifo(lock, 0o600)
+                    else:
+                        lock.touch()
+                        lock.chmod(0o644)
+                    with patch('csl_sync_providers.provider_home', return_value=root):
+                        with self.assertRaises(SyncError), native_lock('claude', identifier): pass
+                    with self.assertRaises((SyncError, OSError)), existing_lock(lock, native_root=root): pass
+                    lock.unlink()
+
     @unittest.skipUnless(os.name == 'nt', 'Windows deny-delete directory handles')
     def test_native_observation_holds_windows_directory_namespace(self):
         from csl_sync_observe import existing_lock

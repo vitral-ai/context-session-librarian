@@ -5,7 +5,7 @@ import re
 from urllib.parse import urlencode
 
 from csl_sync_state import SyncError, private_json, read_private_json
-from csl_sync_fs import observational_reads
+from csl_sync_fs import observational_reads, flush_directory
 import csl_standalone_writer as writer
 
 INTENT = {'schema_version', 'recovery_id', 'owner', 'recording_id', 'native_id', 'snapshot_id',
@@ -183,6 +183,9 @@ def _exchange(state, registry, q, release):
             raise SyncError('writer_request_conflict')
     if saved['receipt'] is not None:
         return saved
+    # private_json persists the file inside the journal directory. Also make
+    # the directory's link from the profile durable, including on exact replay.
+    flush_directory(state.root)
     # Always look up the exact original attempt first. Only a scoped missing
     # receipt admits a same-recovery POST; uncertainty preserves the journal.
     try:

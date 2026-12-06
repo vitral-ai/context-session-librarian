@@ -189,13 +189,20 @@ def existing_lock(path, *, native_root=None):
         windows_directories = []
         parents = []
         try:
+            # Retain the original namespace observation across admission. A
+            # later regular directory is no more authoritative than a symlink.
+            try:
+                initial = ({p: p.lstat() for p in (native_root, path.parent, path)}
+                           if native_root is not None else {})
+            except FileNotFoundError:
+                raise SyncError('observation_unverified', retryable=True) from None
             if native_root is not None and missing_lock(native_root, path):
                 raise SyncError('observation_unverified', retryable=True)
             if native_root is not None:
                 if path.parent != native_root / '.csl-writers':
                     raise SyncError('observation_unverified', retryable=True)
                 for directory in (native_root, path.parent):
-                    before_directory = directory.lstat()
+                    before_directory = initial[directory]
                     _check_directory(directory, before_directory)
                     if WINDOWS:
                         from csl_sync_windows import hold_observed_directory
@@ -214,6 +221,8 @@ def existing_lock(path, *, native_root=None):
                       if directories else path.lstat())
             if not stat.S_ISREG(before.st_mode) or reparse(path):
                 raise OSError()
+            if initial and _directory_identity(before) != _directory_identity(initial[path]):
+                raise SyncError('observation_unverified', retryable=True)
             if WINDOWS:
                 from csl_sync_windows import open_lock
                 fd = open_lock(path, create=False)
@@ -227,7 +236,15 @@ def existing_lock(path, *, native_root=None):
             try_lock(fd)
             for directory, expected in parents:
                 _check_directory(directory, expected)
+            def check_leaf():
+                current = (os.stat(path.name, dir_fd=directories[-1], follow_symlinks=False)
+                           if directories else path.lstat())
+                if (not private_file(path, current) or reparse(path) or
+                        _directory_identity(current) != _directory_identity(info)):
+                    raise SyncError('observation_unverified', retryable=True)
+            if native_root is not None: check_leaf()
             yield
+            if native_root is not None: check_leaf()
             for directory, expected in parents:
                 _check_directory(directory, expected)
         finally:
