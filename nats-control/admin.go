@@ -65,6 +65,8 @@ func (s *Service) admin(ctx context.Context, body []byte) (response any, err err
 			return s.createCommsInvite(ctx, body, "owner")
 		case "comms-reissue":
 			return s.reissueCommsCredential(ctx, body)
+		case "machine-provision-issue":
+			return s.issueMachineProvisionIdentity(ctx, body)
 		}
 	}
 	return s.adminAs(ctx, body, "owner")
