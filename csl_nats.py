@@ -33,6 +33,7 @@ MAX_DIGEST = 512 * 1024
 CLAUDE_PENDING_LIMIT = 32
 CLAUDE_PROGRESS_INTERVAL = 60
 CODEX_PENDING_LIMIT = 32
+CODEX_OVERFLOW_RETRY_SECONDS = 60
 CODEX_EXPIRY_INTERVAL = 15
 CODEX_PROGRESS_INTERVAL = 60
 CLAUDE_WAKE_TIMEOUT = 60
@@ -1341,6 +1342,10 @@ class CodexPending:
         previous = self.messages.get(envelope['id'])
         if previous is message:
             return
+        if previous is None and len(self.messages) >= CODEX_PENDING_LIMIT:
+            # Leave overflow on the durable. A one-frame pull can still reach checks.
+            await message.nak(delay=CODEX_OVERFLOW_RETRY_SECONDS)
+            return
         if previous and delivery_fingerprint(json.loads(previous.data)) != delivery_fingerprint(envelope):
             raise BridgeError('Pending Codex message ID collision; envelope differs')
         frame = PendingCodexFrame(message.subject, message.reply, message.data, self.client,
@@ -1488,8 +1493,6 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
                 if pending:
                     await pending.settle(client, ledger, deliver, errors)
                     fetch_size = min(fetch_size, CLAUDE_PENDING_LIMIT - len(pending.messages))
-                elif codex_pending:
-                    fetch_size = min(fetch_size, CODEX_PENDING_LIMIT - len(codex_pending.messages))
                 if drain is not None and (request := drain.request) is not None:
                     fetch_size = 0
                     carry = claude is not None and drain.carry_claude
