@@ -8,6 +8,34 @@ The version records below refer to their original published tags, which are unch
 
 ## Version records
 
+### v0.5.27 — standalone eligibility and authorized cancellation
+
+#373 adds a target eligibility probe and source stopped-and-released evidence
+bound to the exact installed profile, transfer intent, nonce and expiry. These
+observations create no journal, lock, SQLite sidecar or provider file and never
+refresh credentials. Eligibility reserves nothing and does not prove incoming
+transcript ancestry; staging still performs full validation under its native lock.
+
+Explicit cancellation requires the paired broker's scoped authorization and the
+Registry's atomic released-but-unacquired check. The exact recovery journal is
+durable before exchange. Source authority is reconciled only when the cancellation
+receipt and a fresh current writer read agree; lost acknowledgements reuse the
+same recovery ID. Cancel readback reports only already-reconciled state and never
+performs repair. Ambiguous or conflicting authority stays locally fenced, and the
+source workspace pin remains retained.
+
+The release also validates lock identity after acquisition and protects bounded
+observational file reads and existing lock namespaces. It retains the v0.5.26
+return-support and comms scope below. Inherited #380 lets the Codex connector
+settle later independent frames while an old-thread-fenced operation remains
+unacknowledged; it preserves the old frame and handoff rather than blocking the
+whole queue. Collector-only installs without comms enrollment are unaffected.
+Paired Host/Registry deployment and installed product qualification are separate.
+No parked transfer is automatically recovered. v0.5.21 remains DO NOT USE.
+
+Upgrade from the exact archive using the original retained prefix. Verify the
+full installed commit, binding/workspace/Resume help and the new recovery actions.
+
 ### v0.5.26 — proven standalone return to a retired checkpoint
 
 Standalone staging can return Codex or Claude to the same native checkpoint only
