@@ -217,6 +217,19 @@ class MachineTests(unittest.TestCase):
         self.assertEqual(self.store.agents(), {'worker': self.thread})
         self.assertEqual(self.receivers.paused('worker')['state'], 'paused')
         self.machine = Machine(self.receivers, self.metadata)
+        self.connector.attach_loaded_thread.reset_mock()
+        self.connector.attach_loaded_thread.return_value = False
+        self.receivers.start.reset_mock()
+        self.assertEqual(self.rebind(request, 'commit'), {
+            'operation_id': request['operation_id'], 'state': 'pending', 'step': 'native_thread_not_loaded',
+        })
+        self.connector.attach_loaded_thread.assert_called_once_with(request['thread'])
+        self.receivers.start.assert_not_called()
+        self.assertEqual(self.store.agents(), {'worker': self.thread})
+        self.assertEqual(self.receivers.paused('worker')['operation'], request['operation_id'])
+        self.assertEqual(self.store.rows('SELECT phase FROM nats_codex_rebinds WHERE id=?',
+                                         (request['operation_id'],))[0]['phase'], 'committing')
+        self.connector.attach_loaded_thread.return_value = True
         self.assertEqual(self.rebind(request, 'commit')['state'], 'ready')
         self.assertEqual(self.store.agents(), {'worker': request['thread']})
         self.assertIsNone(self.receivers.paused('worker'))

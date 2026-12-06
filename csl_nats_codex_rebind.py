@@ -84,11 +84,9 @@ def apply(machine, name, request):
             saved('aborted')
             return reply('aborted', 'complete')
         if phase == 'committed':
-            if action == 'rebind-prepare':
-                return reply('ready', 'complete')
             machine.step = 'native_attachment'
             if not machine.connector.attach_loaded_thread(target):
-                return reply('failed', 'native_thread_not_loaded')
+                return reply('pending', 'native_thread_not_loaded')
             return ready(raw)
         if action == 'rebind-prepare':
             if phase == 'prepared':
@@ -110,10 +108,12 @@ def apply(machine, name, request):
             return reply('prepared', 'complete')
         if phase not in ('prepared', 'committing'):
             return reply('failed', 'not_prepared')
+        machine.step = 'native_attachment'
+        if not machine.connector.attach_loaded_thread(target):
+            # Once the source is paused, the same operation must retry. A
+            # terminal failure here would invite control to abort its claim.
+            return reply('pending' if phase == 'committing' else 'failed', 'native_thread_not_loaded')
         if phase == 'prepared':
-            machine.step = 'native_attachment'
-            if not machine.connector.attach_loaded_thread(target):
-                return reply('failed', 'native_thread_not_loaded')
             machine.step = 'source_drain'
             if receivers.move_pause(name, source, operation)['state'] != 'paused':
                 return reply('failed', 'source_busy')
