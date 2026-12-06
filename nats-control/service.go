@@ -390,6 +390,8 @@ func (s *Service) control(ctx context.Context, caller, verb string, body []byte)
 		return s.requestMove(ctx, caller, agent, body)
 	case "move_retention":
 		return s.moveRetention(ctx, caller, agent, body)
+	case "channels":
+		return s.channels(ctx, caller, agent.Role, body)
 	case "pairs":
 		var request pairRequest
 		if err := decode(body, &request); err != nil {
@@ -513,7 +515,8 @@ func (s *Service) clientVersion(ctx context.Context, name, verb string, body []b
 		MessageKinds    bool   `json:"message_kinds"`
 		TurnCompletion  bool   `json:"turn_completion_v1"`
 		NativeWindow    bool   `json:"native_window_v1"`
-	}{request.ClientVersion, agent.Status, true, true, true, true}, nil
+		CommsChannels   bool   `json:"comms_channels_v1"`
+	}{request.ClientVersion, agent.Status, true, true, true, true, true}, nil
 }
 
 func (s *Service) checkVersion(ctx context.Context, caller, target, client string) (bool, error) {
@@ -570,9 +573,10 @@ func (s *Service) fleet(ctx context.Context, verb string, body []byte) (any, err
 	if verb == "versions" {
 		policy, _, err := readState[VersionPolicy](ctx, s.state, "policy.versions")
 		return struct {
-			Agents []agentStatus `json:"agents"`
-			Policy VersionPolicy `json:"policy"`
-		}{agents, policy}, err
+			Agents        []agentStatus `json:"agents"`
+			Policy        VersionPolicy `json:"policy"`
+			CommsChannels bool          `json:"comms_channels_v1"`
+		}{agents, policy, true}, err
 	}
 	pairs, err := stateKeys(ctx, s.state, "session.*.*")
 	if err != nil {

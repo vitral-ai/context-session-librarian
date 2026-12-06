@@ -154,6 +154,14 @@ func (s *Service) pairsAs(ctx context.Context, caller, role, actor string, reque
 	if !pairInScope(left, right) {
 		return nil, forbidden("the pair is outside the caller's coordinator scope")
 	}
+	creator := "owner"
+	if caller == "owner" || (left.managed && right.managed) {
+		creator = caller
+	}
+	return s.applyPairDecision(ctx, caller, creator, actor, request, left, right)
+}
+
+func (s *Service) applyPairDecision(ctx context.Context, caller, creator, actor string, request pairRequest, left, right pairEndpoint) (any, error) {
 	if s.config.VerifyPairs == nil {
 		return nil, invalid("pair mirror verification is unavailable")
 	}
@@ -165,14 +173,23 @@ func (s *Service) pairsAs(ctx context.Context, caller, role, actor string, reque
 	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
 		return nil, err
 	}
+	allowed := request.Action == "allow"
+	now := s.clock().UTC()
+	channel, channelRevision, err := s.channelForPairDecision(ctx, request.A, request.B, allowed, creator, actor, now)
+	if err != nil {
+		return nil, err
+	}
 	if !pending {
 		gateRevision, err = s.writeExpiring(ctx, gate, true, gateRevision, 0)
 		if err != nil {
 			return nil, err
 		}
 	}
-	allowed := request.Action == "allow"
-	now := s.clock().UTC()
+	if channel.State != "" {
+		if err := writeState(ctx, s.state, channelKey(request.A, request.B), channel, channelRevision); err != nil {
+			return nil, err
+		}
+	}
 	revisions := make([]PairReadback, 0, 2)
 	for _, key := range []string{"pair." + request.A + "." + request.B, "pair." + request.B + "." + request.A} {
 		value, rev, err := readState[bool](ctx, s.state, key)
