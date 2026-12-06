@@ -226,6 +226,23 @@ func (s *Service) advanceHeldPair(ctx context.Context, entry messageEntry, now t
 		}
 		confirmed[pairKey] = true
 	}
+	hold, err := s.holdForEnvelope(ctx, env)
+	if err != nil {
+		return err
+	}
+	if hold.Creator != "" {
+		if err := s.pinSettledFiles(ctx, env); err != nil {
+			return err
+		}
+		state.State, state.At = "queued", now
+		if _, err := s.writeExpiring(ctx, stateKey, state, rev, 0); err != nil {
+			return err
+		}
+		record.SettleCreator, record.SettleSince, record.ReadyAt = hold.Creator, hold.SettledAt, settledReadyAt
+		record.HeldUntil, record.HeldApproval = time.Time{}, nil
+		_, err = s.writeExpiring(ctx, "message."+env.ID, record, entry.revision, 0)
+		return err
+	}
 	if state.State != "queued" {
 		if _, err := s.writeExpiring(ctx, stateKey, messageState{State: "queued", At: now, Times: map[string]time.Time{"queued": now}}, rev, messageAge); err != nil {
 			return err

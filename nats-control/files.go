@@ -82,20 +82,43 @@ func (s *Service) performFileOperation(ctx context.Context, caller, verb string,
 	case "put":
 		return s.putChunk(ctx, caller, request, existing)
 	case "fetch":
-		if existing == nil || !existing.allows(caller) {
+		held, revision, err := readState[fileInfo](ctx, s.state, settledFileRoot(request.ID)+"meta")
+		if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+			return nil, err
+		}
+		if existing == nil || (revision != 0 && !held.allows(caller)) || !existing.allows(caller) {
 			return nil, missing("file unavailable")
 		}
 		return s.fetchChunk(ctx, request, *existing)
 	case "file-acl":
-		if existing == nil || (existing.From != caller && caller != "owner") {
+		heldKey := settledFileRoot(request.ID) + "meta"
+		held, heldRevision, err := readState[fileInfo](ctx, s.state, heldKey)
+		if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+			return nil, err
+		}
+		current := existing
+		if heldRevision != 0 {
+			current = &held
+		}
+		if current == nil || (current.From != caller && caller != "owner") {
 			return nil, missing("file unavailable")
 		}
 		allowed, err := s.validateACL(ctx, request.Allowed)
 		if err != nil {
 			return nil, err
 		}
-		existing.Allowed = allowed
-		return *existing, s.files.UpdateMeta(ctx, request.ID, objectMeta(request.ID, *existing))
+		current.Allowed = allowed
+		if heldRevision != 0 {
+			if err := writeState(ctx, s.state, heldKey, *current, heldRevision); err != nil {
+				return nil, err
+			}
+		}
+		if existing != nil {
+			if err := s.files.UpdateMeta(ctx, request.ID, objectMeta(request.ID, *current)); err != nil {
+				return nil, err
+			}
+		}
+		return *current, nil
 	default:
 		return nil, missing("unknown file operation")
 	}

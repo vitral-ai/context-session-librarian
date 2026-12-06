@@ -67,6 +67,10 @@ type messageRecord struct {
 	CheckCaller       string           `json:"check_caller,omitempty"`
 	CheckPairRevision uint64           `json:"check_pair_revision,omitempty"`
 	TeamSlot          time.Time        `json:"team_slot,omitzero"`
+	SettleSince       time.Time        `json:"settle_since,omitzero"`
+	SettleCreator     string           `json:"settle_creator,omitempty"`
+	SettleReleasedAt  time.Time        `json:"settle_released_at,omitzero"`
+	SettleDropped     bool             `json:"settle_dropped,omitempty"`
 
 	TeamOffline   map[string]time.Time `json:"team_offline,omitempty"`
 	TeamStillOnly bool                 `json:"team_still_only,omitempty"`
@@ -248,7 +252,20 @@ func (s *Service) send(ctx context.Context, caller string, body []byte) (deliver
 		if envelope.MessageKind == "task" && interval != 0 {
 			record.ReadyAt = now.Truncate(interval).Add(interval)
 		}
-		revision, err = s.writeExpiring(ctx, key, record, 0, messageAge)
+		ttl := messageAge
+		if allowed {
+			hold, err := s.holdForEnvelope(ctx, envelope)
+			if err != nil {
+				return deliveryReceipt{}, err
+			}
+			if hold.Creator != "" {
+				if err := s.pinSettledFiles(ctx, envelope); err != nil {
+					return deliveryReceipt{}, err
+				}
+				record.SettleCreator, record.SettleSince, record.ReadyAt, ttl = hold.Creator, hold.SettledAt, settledReadyAt, 0
+			}
+		}
+		revision, err = s.writeExpiring(ctx, key, record, 0, ttl)
 		if err != nil {
 			return deliveryReceipt{}, err
 		}
@@ -266,7 +283,7 @@ func (s *Service) send(ctx context.Context, caller string, body []byte) (deliver
 		if err := s.requestPairApproval(ctx, messageEntry{record, revision}, s.clock().UTC()); err != nil {
 			return deliveryReceipt{}, err
 		}
-	} else if record.Sequence == 0 && allowed {
+	} else if record.Sequence == 0 && allowed && record.SettleCreator == "" {
 		delivery, _, err := readState[messageState](ctx, s.state, "msg."+record.Envelope.ID)
 		if err != nil {
 			return deliveryReceipt{}, err
@@ -278,8 +295,14 @@ func (s *Service) send(ctx context.Context, caller string, body []byte) (deliver
 			return deliveryReceipt{}, err
 		}
 		if record.ReadyAt.Equal(record.AcceptedAt) {
-			if err := s.publishRecord(ctx, record, revision); err != nil {
+			hold, err := s.holdForEnvelope(ctx, record.Envelope)
+			if err != nil {
 				return deliveryReceipt{}, err
+			}
+			if hold.Creator == "" {
+				if err := s.publishRecord(ctx, record, revision); err != nil {
+					return deliveryReceipt{}, err
+				}
 			}
 		}
 	}
@@ -291,7 +314,7 @@ func (s *Service) send(ctx context.Context, caller string, body []byte) (deliver
 	if err := writeState(ctx, s.state, "agent."+caller, agent, rev); err != nil {
 		return deliveryReceipt{}, err
 	}
-	if record.Envelope.MessageKind != "dialog" && allowed && record.HeldUntil.IsZero() &&
+	if record.Envelope.MessageKind != "dialog" && allowed && record.HeldUntil.IsZero() && record.SettleCreator == "" &&
 		agent.Role == "worker" && recipient.Role == "orchestrator" &&
 		slices.Contains(agent.Coordinators, envelope.To) {
 		s.trackTeamMessage(ctx, caller, envelope.To, agent, record, now)
@@ -473,6 +496,9 @@ func (s *Service) ensureMessageState(ctx context.Context, record messageRecord) 
 		if !record.HeldUntil.IsZero() {
 			state, ttl = "pending_pair", max(time.Second, record.HeldUntil.Sub(s.clock()))
 		}
+		if record.SettleCreator != "" {
+			ttl = 0
+		}
 		_, err = s.writeExpiring(ctx, key, messageState{State: state, At: record.AcceptedAt}, 0, ttl)
 	}
 	return err
@@ -513,14 +539,18 @@ func (s *Service) publish(ctx context.Context, envelope Envelope) (uint64, error
 
 func (s *Service) publishRecord(ctx context.Context, record messageRecord, revision uint64) error {
 	if (record.Envelope.Kind == "digest" || record.Envelope.Kind == "system" || record.Envelope.MessageKind == "dialog" ||
-		!record.HeldUntil.IsZero() || record.TeamWait ||
+		!record.HeldUntil.IsZero() || record.SettleCreator != "" || record.TeamWait ||
 		!record.TeamSlot.IsZero() || record.OnboardKey != "" || record.CheckCaller != "") && record.PublishFrom == 0 {
 		info, err := s.stream.Info(ctx)
 		if err != nil {
 			return err
 		}
 		record.PublishFrom = info.State.LastSeq + 1
-		revision, err = s.writeExpiring(ctx, "message."+record.Envelope.ID, record, revision, messageAge)
+		ttl := messageAge
+		if record.SettleCreator != "" {
+			ttl = 0
+		}
+		revision, err = s.writeExpiring(ctx, "message."+record.Envelope.ID, record, revision, ttl)
 		if err != nil {
 			return err
 		}

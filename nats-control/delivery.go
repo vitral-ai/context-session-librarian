@@ -699,6 +699,11 @@ func (s *Service) deliveryTick(ctx context.Context) error {
 		return err
 	}
 	now := s.clock().UTC()
+	channelHolds, err := s.channelHolds(ctx, "")
+	if err != nil {
+		return err
+	}
+	settleErr := s.advanceSettledChannels(ctx, entries, channelHolds, now)
 	heldErr := s.advanceHeldPairs(ctx, entries, now, "", "")
 	// Digest records list the original message IDs. Recover their membership
 	// before regrouping originals after a crash between publish and bookkeeping.
@@ -722,6 +727,14 @@ func (s *Service) deliveryTick(ctx context.Context) error {
 				return err
 			}
 			if state.State == "dropped" {
+				continue
+			}
+			if slices.ContainsFunc(env.Items, func(item Envelope) bool {
+				return heldByChannel(item, channelHolds)
+			}) {
+				for _, item := range env.Items {
+					deferred[item.ID] = true
+				}
 				continue
 			}
 			allowed, pending, err := s.canDeliver(ctx, env)
@@ -771,7 +784,7 @@ func (s *Service) deliveryTick(ctx context.Context) error {
 			}
 			continue
 		}
-		if env.Kind == "digest" || deferred[env.ID] {
+		if env.Kind == "digest" || deferred[env.ID] || heldByChannel(env, channelHolds) {
 			continue
 		}
 		if s.config.DisableDeliveryExpiry && isExpiredDeliveryNotice(env) {
@@ -867,7 +880,8 @@ func (s *Service) deliveryTick(ctx context.Context) error {
 	if err := s.sendReminders(ctx, now, entries); err != nil {
 		return err
 	}
-	return errors.Join(heldErr, s.advanceWatches(ctx, entries, now), s.pruneFiles(ctx, entries),
+	return errors.Join(heldErr, settleErr, s.advanceWatches(ctx, entries, now), s.pruneFiles(ctx, entries),
+		s.pruneSettledFiles(ctx, entries),
 		s.noticeQueued(ctx, entries, now, snapshot), s.refreshHierarchy(ctx))
 }
 

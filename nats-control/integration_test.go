@@ -4192,6 +4192,127 @@ func TestOperatorMode(t *testing.T) {
 			t.Fatalf("snapshot missed %d records", len(want))
 		}
 	})
+	t.Run("CommsChannelSettle", func(t *testing.T) {
+		service.mu.Lock()
+		verify, previousClock := service.config.VerifyPairs, service.clock
+		service.config.VerifyPairs = func(context.Context, []PairReadback) error { return nil }
+		service.clock = time.Now
+		service.mu.Unlock()
+		defer func() {
+			service.mu.Lock()
+			service.config.VerifyPairs, service.clock = verify, previousClock
+			service.mu.Unlock()
+		}()
+		const a, b, c = "settle-member-a", "settle-member-b", "settle-member-c"
+		creator, peer, other := register(a, "worker"), register(b, "worker"), register(c, "worker")
+		for _, pair := range []settleChannel{{a, b}, {a, c}} {
+			call(creator, "ctl.channels."+a, channelRequest{Action: "create", A: pair.A, B: pair.B}, "")
+		}
+		call(peer, "ctl.channels."+b, channelRequest{Action: "create", A: b, B: c}, "")
+		pair := []settleChannel{{a, b}}
+		settle := func(conn *nats.Conn, verb string, request settleRequest) settleStatus {
+			t.Helper()
+			var response settleStatus
+			raw := call(conn, verb, request, "")
+			if err := json.Unmarshal(raw, &response); err != nil || response.CreatedBy != a || response.Channels == nil {
+				t.Fatalf("unexpected settle response: %s", raw)
+			}
+			return response
+		}
+		var lastAccepted time.Time
+		send := func(conn *nats.Conn, from, to, body, urgency, reason string, attachments ...attachment) string {
+			t.Helper()
+			id := randomID()
+			lastAccepted = time.Now().UTC()
+			env := Envelope{V: 1, ID: id, From: from, To: to, Kind: "message", Urgency: urgency, Reason: reason,
+				CreatedAt: lastAccepted, ClientVersion: "1.3.0+fixture", Body: body, Attachments: attachments}
+			call(conn, "send."+from, env, "")
+			return id
+		}
+		read := func(id string) messageRecord {
+			t.Helper()
+			record, _, err := readState[messageRecord](ctx, service.state, "message."+id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return record
+		}
+		admin(map[string]any{"action": "settings", "name": a, "delivery": "grouped:60"})
+		scheduled := send(peer, b, a, "already scheduled before settle", "normal", "")
+		if read(scheduled).Sequence != 0 {
+			t.Fatal("grouped fixture published before settle")
+		}
+		settle(creator, "ctl.settle."+a, settleRequest{Action: "settle", CreatedBy: a, Channels: pair})
+		call(peer, "ctl.settle."+b, settleRequest{Action: "status", CreatedBy: a}, "forbidden")
+		content := []byte("held attachment fixture")
+		fileID := fmt.Sprintf("%x", sha256.Sum256(content))
+		file := fileInfo{Name: "held.txt", Size: int64(len(content)), From: b, Allowed: []string{a}, Created: time.Now().UTC()}
+		if _, err := service.files.Put(ctx, objectMeta(fileID, file), bytes.NewReader(content)); err != nil {
+			t.Fatal(err)
+		}
+		first := send(peer, b, a, "first lane update", "now", "", attachment{ID: fileID, Name: file.Name, Size: file.Size})
+		stale := send(peer, b, a, "stale lane update", "now", "")
+		last := send(peer, b, a, "latest lane update", "now", "")
+		unheld := send(other, c, a, "same creator other channel", "now", "")
+		unrelated := send(other, c, b, "other creator", "now", "")
+		urgent := send(peer, b, a, "person needed", "urgent", "needs_approval")
+		if read(first).Sequence != 0 || read(stale).Sequence != 0 || read(last).Sequence != 0 ||
+			read(unheld).Sequence == 0 || read(unrelated).Sequence == 0 || read(urgent).Sequence == 0 {
+			t.Fatal("channel hold leaked delivery or blocked another lane")
+		}
+		status := settle(creator, "ctl.settle."+a, settleRequest{Action: "status", CreatedBy: a})
+		if status.HeldCount != 4 || len(status.Channels) != 1 || !status.Channels[0].ExpiresAt.IsZero() ||
+			len(status.LatestStatus) != 1 || status.LatestStatus[0].ID != last {
+			t.Fatalf("indefinite hold status mismatch: %+v", status)
+		}
+		held := settle(creator, "ctl.settle."+a, settleRequest{Action: "held", CreatedBy: a})
+		if held.Held == nil || len(*held.Held) != 4 || len(held.LatestStatus) != 0 {
+			t.Fatal("held list did not retain exact IDs as metadata only")
+		}
+		ownerStatus := settle(owner, "ctl.admin.owner", settleRequest{Action: "comms-settle", SettleAction: "status", CreatedBy: a})
+		if ownerStatus.HeldCount != 4 || len(ownerStatus.LatestStatus) != 0 {
+			t.Fatal("owner status exposed a creator's private update")
+		}
+		call(creator, "ctl.settle."+a, settleRequest{Action: "resume", CreatedBy: a, Mode: "select", DropIDs: []string{stale, unrelated}}, "invalid")
+		if read(stale).SettleDropped {
+			t.Fatal("invalid selection changed a held message")
+		}
+		selected := settle(creator, "ctl.settle."+a, settleRequest{Action: "resume", CreatedBy: a, Mode: "select", DropIDs: []string{stale}})
+		if selected.HeldCount != 3 || !slices.Equal(selected.Dropped, []string{stale}) {
+			t.Fatalf("selective resume changed unselected rows: %+v", selected)
+		}
+
+		// Simulate expiry of the normal object during a long hold. The
+		// durable copy must restore the exact payload before publication.
+		if err := service.files.Delete(ctx, fileID); err != nil {
+			t.Fatal(err)
+		}
+		released := settle(creator, "ctl.settle."+a, settleRequest{Action: "resume", CreatedBy: a, Mode: "all"})
+		if released.HeldCount != 0 || len(released.Channels) != 0 || !slices.Equal(released.Delivered, []string{scheduled, first, last}) ||
+			read(scheduled).Sequence == 0 || read(scheduled).Sequence >= read(first).Sequence || read(first).Sequence >= read(last).Sequence || read(stale).Sequence != 0 {
+			t.Fatalf("full resume did not publish the original messages in order: %+v", released)
+		}
+		restored, err := service.files.GetBytes(ctx, fileID)
+		if err != nil || !bytes.Equal(restored, content) {
+			t.Fatal("held attachment did not survive normal file expiry")
+		}
+		seconds := int64(60)
+		settle(creator, "ctl.settle."+a, settleRequest{Action: "settle", CreatedBy: a, Channels: pair, TTLSeconds: &seconds})
+		timed := send(peer, b, a, "timed hold", "now", "")
+		if read(timed).Sequence != 0 {
+			t.Fatal("timed hold did not defer delivery")
+		}
+		service.mu.Lock()
+		service.clock = func() time.Time { return lastAccepted.Add(2 * time.Minute) }
+		service.mu.Unlock()
+		if err := service.deliveryTick(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if read(timed).Sequence == 0 {
+			t.Fatal("timed hold did not resume when it expired")
+		}
+	})
+
 	t.Run("CommsChannelRegistry", func(t *testing.T) {
 		service.mu.Lock()
 		verify := service.config.VerifyPairs

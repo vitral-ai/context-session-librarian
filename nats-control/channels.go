@@ -155,6 +155,13 @@ func (s *Service) channels(ctx context.Context, caller, role string, body []byte
 }
 
 func (s *Service) listChannels(ctx context.Context, caller, role, creator string) (any, error) {
+	rows, err := s.channelRecords(ctx, creator, caller, role)
+	return struct {
+		Channels []channelRecord `json:"channels"`
+	}{rows}, err
+}
+
+func (s *Service) channelRecords(ctx context.Context, creator, caller, role string) ([]channelRecord, error) {
 	rows := []channelRecord{}
 	err := s.visitSnapshot(ctx, "channel.*.*", func(entry jetstream.KeyValueEntry) error {
 		var record channelRecord
@@ -191,9 +198,7 @@ func (s *Service) listChannels(ctx context.Context, caller, role, creator string
 	slices.SortFunc(rows, func(a, b channelRecord) int {
 		return strings.Compare(channelKey(a.A, a.B), channelKey(b.A, b.B))
 	})
-	return struct {
-		Channels []channelRecord `json:"channels"`
-	}{rows}, err
+	return rows, err
 }
 
 func (s *Service) backfillChannels(ctx context.Context, after string) (any, error) {

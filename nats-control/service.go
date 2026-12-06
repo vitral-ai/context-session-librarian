@@ -392,6 +392,8 @@ func (s *Service) control(ctx context.Context, caller, verb string, body []byte)
 		return s.moveRetention(ctx, caller, agent, body)
 	case "channels":
 		return s.channels(ctx, caller, agent.Role, body)
+	case "settle":
+		return s.settleRPC(ctx, caller, body)
 	case "pairs":
 		var request pairRequest
 		if err := decode(body, &request); err != nil {
@@ -516,7 +518,8 @@ func (s *Service) clientVersion(ctx context.Context, name, verb string, body []b
 		TurnCompletion  bool   `json:"turn_completion_v1"`
 		NativeWindow    bool   `json:"native_window_v1"`
 		CommsChannels   bool   `json:"comms_channels_v1"`
-	}{request.ClientVersion, agent.Status, true, true, true, true, true}, nil
+		CommsSettle     bool   `json:"comms_settle_v1"`
+	}{request.ClientVersion, agent.Status, true, true, true, true, true, true}, nil
 }
 
 func (s *Service) checkVersion(ctx context.Context, caller, target, client string) (bool, error) {
