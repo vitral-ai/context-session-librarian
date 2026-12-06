@@ -249,6 +249,32 @@ else:
                     with self.assertRaises((SyncError, OSError)), existing_lock(lock, native_root=root): pass
                     lock.unlink()
 
+    @unittest.skipIf(os.name == 'nt', 'POSIX rename at flock admission')
+    def test_effectful_native_lock_rechecks_name_after_flock(self):
+        import hashlib
+        from contextlib import ExitStack
+        import csl_sync_state as state_module
+        from csl_sync_writer import native_lock
+        from csl_sync_observe import existing_lock
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as observers:
+            root = Path(directory)
+            locks = root/'.csl-writers'
+            locks.mkdir(mode=0o700)
+            lock = locks/(hashlib.sha256(b'synthetic').hexdigest()+'.lock')
+            lock.touch(mode=0o600)
+            original_try_lock = state_module.try_lock
+            def replace_at_flock(fd):
+                lock.rename(locks/'retired.lock')
+                lock.touch(mode=0o600)
+                observers.enter_context(existing_lock(lock, native_root=root))
+                original_try_lock(fd)
+            with patch('csl_sync_providers.provider_home', return_value=root), \
+                    patch.object(state_module, 'try_lock', side_effect=replace_at_flock):
+                with self.assertRaises(SyncError) as raised:
+                    with native_lock('claude', 'synthetic'):
+                        self.fail('effectful lock entered alongside replacement observer')
+                self.assertEqual(raised.exception.code, 'unsafe_lock_file')
+
     @unittest.skipUnless(os.name == 'nt', 'Windows deny-delete directory handles')
     def test_native_observation_holds_windows_directory_namespace(self):
         from csl_sync_observe import existing_lock
