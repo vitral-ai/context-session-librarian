@@ -81,7 +81,8 @@ class MachineTests(unittest.TestCase):
         self.launcher = Path(__file__).resolve().parents[1] / 'csl'
         self.connector = SimpleNamespace(store=self.store, agents={}, locks={}, waiters={}, ready=Mock(),
                                          client_only=False, spawn=Mock(), nats_turn_routes={},
-                                         attached_threads={self.thread}, changed=Condition())
+                                         attached_threads={self.thread}, changed=Condition(),
+                                         attach_loaded_thread=Mock(return_value=True))
         runtime = self.connector.ready.return_value
         runtime.call.return_value = {'thread': {'id': self.thread, 'status': {'type': 'idle'}}}
         self.receivers = SimpleNamespace(connector=self.connector, path=self.config, stop=Mock(), start=Mock())
@@ -123,6 +124,21 @@ class MachineTests(unittest.TestCase):
         self.assertEqual(self.store.agents(), {})
         self.assertEqual(read_private(self.config)['agents'], {})
         self.assertEqual(read_private(self.routes)['senders'], {})
+
+    def test_codex_onboard_requires_exact_attachment_before_local_changes(self):
+        self.connector.attach_loaded_thread.return_value = False
+        original = self.config.read_bytes()
+
+        self.assertEqual(self.apply('onboard', 'codex'),
+                         {'state': 'failed', 'step': 'native_thread_not_loaded'})
+        self.connector.attach_loaded_thread.assert_called_once_with(self.thread)
+        self.receivers.stop.assert_not_called()
+        self.receivers.start.assert_not_called()
+        self.assertEqual(self.config.read_bytes(), original)
+        self.assertEqual(self.store.agents(), {})
+        self.assertEqual(self.store.rows('SELECT * FROM nats_provisioning'), [])
+        self.assertFalse((self.root / 'creds' / 'worker.creds').exists())
+        self.assertFalse(self.routes.exists())
 
     def test_move_pause_is_operation_bound_and_survives_adapter_reopen(self):
         endpoint = {'session': self.thread}
