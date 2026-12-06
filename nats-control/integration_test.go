@@ -3670,7 +3670,11 @@ func TestOperatorMode(t *testing.T) {
 		if err != nil || same.Sequence != record.Sequence {
 			t.Fatalf("check retry published a second envelope: %#v, %v", same, err)
 		}
-		for _, step := range []string{"agent_not_loaded", "hierarchy_instructions_missing", windowDuplicate, windowMissing, "reopen_required"} {
+		hello := call(worker, "ctl.hello.check-worker", map[string]string{"client_version": "1.3.0+fixture"}, "")
+		if !bytes.Contains(hello, []byte(`"queue_stalled_v1":true`)) {
+			t.Fatal("hello did not advertise stalled queue checks")
+		}
+		for _, step := range []string{"agent_not_loaded", "hierarchy_instructions_missing", windowDuplicate, windowMissing, "reopen_required", "queue_stalled"} {
 			failed := randomID()
 			call(coordinator, "ctl.check.check-orch", checkRequest{ID: failed, To: "check-worker"}, "")
 			call(worker, "ctl.receipt.check-worker", sendResult{failed, "delivered"}, "")
@@ -3679,6 +3683,7 @@ func TestOperatorMode(t *testing.T) {
 			call(worker, "ctl.receipt.check-worker", sendResult{failed, "acked"}, "")
 			call(outsider, "ctl.check_result.check-other", outcome, "not_found")
 			call(worker, "ctl.check_result.check-worker", outcome, "")
+			call(worker, "ctl.check_result.check-worker", map[string]string{"id": failed, "state": "replied"}, "")
 			raw := call(coordinator, "ctl.check.check-orch", checkRequest{ID: failed}, "")
 			receipt := checkReceipt{}
 			if err := json.Unmarshal(raw, &receipt); err != nil || receipt.State != "failed" ||
