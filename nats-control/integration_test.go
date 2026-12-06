@@ -2034,6 +2034,138 @@ func TestOperatorMode(t *testing.T) {
 		})
 	})
 
+	t.Run("SameMachineRebind", func(t *testing.T) {
+		const machine = "hot-rebind-fixture"
+		const name = "hot-rebind-worker"
+		admin(map[string]any{"action": "register", "name": name, "role": "worker", "cli": "codex", "machine": machine})
+		before, revision, err := readState[Agent](ctx, service.state, "agent."+name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		old := randomID()
+		if err := writeState(ctx, service.state, "session."+old, name, 0); err != nil {
+			t.Fatal(err)
+		}
+		subject := "csl.vi.adapter." + machine + ".provision"
+		adapter := fixtureConnect(t, url, machine, fixtureCredentials(t, account, machine,
+			[]string{"_INBOX.csl.vi.csl-control.provision.>"}, []string{subject}))
+		requesterCreds := fixtureCredentials(t, account, "same-machine-requester", []string{subject},
+			[]string{"_INBOX.csl.vi.csl-control.provision.>"})
+		requester, err := nats.Connect(url, nats.UserJWTAndSeed(requesterCreds.JWT, requesterCreds.Seed),
+			nats.CustomInboxPrefix("_INBOX.csl.vi.csl-control.provision"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer requester.Close()
+		service.mu.Lock()
+		priorConn, priorMachines := service.config.ProvisionConn, service.config.RebindMachines
+		service.config.ProvisionConn, service.config.RebindMachines = requester, []string{machine}
+		service.mu.Unlock()
+		defer func() {
+			service.mu.Lock()
+			service.config.ProvisionConn, service.config.RebindMachines = priorConn, priorMachines
+			service.mu.Unlock()
+		}()
+		missing, busy, vanished, target := randomID(), randomID(), randomID(), randomID()
+		admin(map[string]any{"action": "register", "name": "hot-rebind-other", "role": "worker", "cli": "codex", "machine": machine})
+		if err := writeState(ctx, service.state, "session."+busy, "hot-rebind-other", 0); err != nil {
+			t.Fatal(err)
+		}
+		var prepareCount, commitCount, abortCount atomic.Int32
+		sub, err := adapter.Subscribe(subject, func(msg *nats.Msg) {
+			var request provisionRequest
+			if err := json.Unmarshal(msg.Data, &request); err != nil || request.Name != name ||
+				request.CLI != "codex" || request.FromThread != old || request.JWT != "" || request.Seed != "" {
+				t.Error("unexpected provision request")
+				return
+			}
+			result := provisionResult{OperationID: request.OperationID}
+			switch request.Action {
+			case "rebind-prepare":
+				prepareCount.Add(1)
+				result.State = "prepared"
+				if request.Thread == missing {
+					result.State, result.Step = "failed", "native_attachment"
+				}
+			case "rebind-commit":
+				result.State = "ready"
+				count := commitCount.Add(1)
+				if request.Thread == vanished {
+					result.State, result.Step = "failed", "native_thread_not_loaded"
+				} else if count == 2 {
+					result.OperationID = randomID()
+				}
+			case "rebind-abort":
+				abortCount.Add(1)
+				result.State = "aborted"
+			default:
+				t.Error("unexpected provision action")
+			}
+			body, _ := json.Marshal(result)
+			if err := msg.Respond(body); err != nil {
+				t.Error(err)
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sub.Unsubscribe()
+		if err := adapter.FlushWithContext(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		input := rebindRequest{Action: "rebind", ID: randomID(), Name: name, Machine: machine,
+			FromMachine: machine, FromThread: old}
+		check := func(request rebindRequest, state, step string) {
+			t.Helper()
+			var response enrollmentResult
+			if err := json.Unmarshal(fixtureRequest(t, ctx, owner, "csl.vi.ctl.admin.owner", request), &response); err != nil ||
+				response.State != state || response.Step != step || response.ID != request.ID {
+				t.Fatalf("rebind response = %+v, %v", response, err)
+			}
+		}
+		claim := func(thread, want string) {
+			t.Helper()
+			held, _, err := readState[string](ctx, service.state, "session."+thread)
+			if want == "" {
+				if !errors.Is(err, jetstream.ErrKeyNotFound) {
+					t.Fatalf("expected no claim, got %s: %v", held, err)
+				}
+			} else if err != nil || held != want {
+				t.Fatalf("expected claim %s, got %s: %v", want, held, err)
+			}
+		}
+
+		input.Thread = missing
+		check(input, "failed", "native_attachment")
+		claim(missing, "")
+		claim(old, name)
+		input.ID, input.Thread = randomID(), busy
+		check(input, "failed", "session_owned")
+		claim(busy, "hot-rebind-other")
+		claim(old, name)
+		input.ID, input.Thread = randomID(), vanished
+		check(input, "failed", "native_thread_not_loaded")
+		claim(vanished, "")
+		claim(old, name)
+		input.ID, input.Thread = randomID(), target
+		check(input, "pending", "rebind_commit")
+		claim(target, name)
+		claim(old, name)
+		competing := input
+		competing.ID = randomID()
+		assertResponseCode(t, fixtureRequest(t, ctx, owner, "csl.vi.ctl.admin.owner", competing), "forbidden")
+		check(input, "rebound", "complete")
+		check(input, "rebound", "complete")
+		claim(target, name)
+		claim(old, "")
+		after, updatedRevision, err := readState[Agent](ctx, service.state, "agent."+name)
+		if err != nil || revision != updatedRevision || before.RegisteredAt != after.RegisteredAt ||
+			before.RebindID != after.RebindID || prepareCount.Load() != 4 || commitCount.Load() != 3 || abortCount.Load() != 2 {
+			t.Fatalf("unexpected route handoff or registry change: %v", err)
+		}
+	})
+
 	for _, cli := range []string{"claude", "codex"} {
 		t.Run("OwnerEnrollment/"+cli, func(t *testing.T) {
 			provisionCred := fixtureCredentials(t, account, "provision",

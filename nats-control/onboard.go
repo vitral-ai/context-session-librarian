@@ -44,12 +44,20 @@ type enrollmentResult struct {
 }
 
 type provisionRequest struct {
-	Action string `json:"action"`
-	Name   string `json:"name"`
-	CLI    string `json:"cli,omitempty"`
-	Thread string `json:"thread,omitempty"`
-	JWT    string `json:"jwt,omitempty"`
-	Seed   string `json:"seed,omitempty"`
+	Action      string `json:"action"`
+	Name        string `json:"name"`
+	CLI         string `json:"cli,omitempty"`
+	Thread      string `json:"thread,omitempty"`
+	JWT         string `json:"jwt,omitempty"`
+	Seed        string `json:"seed,omitempty"`
+	OperationID string `json:"operation_id,omitempty"`
+	FromThread  string `json:"from_thread,omitempty"`
+}
+
+type provisionResult struct {
+	State       string `json:"state"`
+	Step        string `json:"step"`
+	OperationID string `json:"operation_id"`
 }
 
 func (s *Service) validateEnrollment(ctx context.Context, request enrollmentRequest) error {
@@ -126,28 +134,33 @@ func (s *Service) provision(ctx context.Context, machine string, request provisi
 // provisionStep sends one request to the machine adapter and returns the
 // machine's own failure step, so a failed enrollment names it.
 func (s *Service) provisionStep(ctx context.Context, machine string, request provisionRequest) (bool, string) {
+	result := s.exchangeProvision(ctx, machine, request)
+	return result.State == "ready", result.Step
+}
+
+func (s *Service) exchangeProvision(ctx context.Context, machine string, request provisionRequest) provisionResult {
 	if s.config.ProvisionConn == nil || !provisionMachineName.MatchString(machine) {
-		return false, "machine_adapter"
+		return provisionResult{Step: "machine_adapter"}
 	}
 	call, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	body, err := json.Marshal(request)
 	if err != nil {
-		return false, "encode"
+		return provisionResult{Step: "encode"}
 	}
 	defer clear(body)
 	response, err := s.config.ProvisionConn.RequestWithContext(call, s.subject("adapter."+machine+".provision"), body)
 	if errors.Is(err, nats.ErrNoResponders) {
-		return false, "machine_unreachable"
+		return provisionResult{Step: "machine_unreachable"}
 	}
 	if err != nil {
-		return false, "provisioning_unconfirmed"
+		return provisionResult{Step: "provisioning_unconfirmed"}
 	}
-	var result struct{ State, Step string }
+	var result provisionResult
 	if json.Unmarshal(response.Data, &result) != nil {
-		return false, "machine_reply"
+		return provisionResult{Step: "machine_reply"}
 	}
-	return result.State == "ready", result.Step
+	return result
 }
 
 // Machine replies that mean "not now": the adapter is still applying an
@@ -228,6 +241,11 @@ func (s *Service) enrollmentAs(ctx context.Context, body []byte, actor string) (
 		return failed("enrollment_in_progress"), nil
 	}
 	defer s.enrollmentMu.Unlock()
+	if isRegisteredName(request.Name) {
+		if err := s.requireNoLocalRebind(ctx, request.Name); err != nil {
+			return enrollmentResult{}, err
+		}
+	}
 	if request.Action == "offboard" {
 		if !isRegisteredName(request.Name) {
 			return failed("validate"), nil
