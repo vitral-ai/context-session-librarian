@@ -4404,10 +4404,23 @@ func TestOperatorMode(t *testing.T) {
 		}()
 		const a, b, c = "settle-member-a", "settle-member-b", "settle-member-c"
 		creator, peer, other := register(a, "worker"), register(b, "worker"), register(c, "worker")
-		for _, pair := range []settleChannel{{a, b}, {a, c}} {
-			call(creator, "ctl.channels."+a, channelRequest{Action: "create", A: pair.A, B: pair.B}, "")
+		openChannel := func(from, to *nats.Conn, a, b string) {
+			t.Helper()
+			raw := fixtureRequest(t, ctx, from, "csl.vi.ctl.channels."+a, channelRequest{Action: "create", A: a, B: b})
+			var proposal channelProposal
+			if err := json.Unmarshal(raw, &proposal); err != nil || proposal.State != "pending" ||
+				proposal.CreatedBy != a || proposal.Recipient != b || proposal.RequestID == "" {
+				t.Fatalf("expected a cross-team proposal, got %s", raw)
+			}
+			raw = fixtureRequest(t, ctx, to, "csl.vi.ctl.channels."+b, channelRequest{Action: "accept", RequestID: proposal.RequestID})
+			var record channelRecord
+			if err := json.Unmarshal(raw, &record); err != nil || record.State != "open" || record.CreatedBy != a || record.OpenedBy != b {
+				t.Fatalf("expected accepted channel, got %s", raw)
+			}
 		}
-		call(peer, "ctl.channels."+b, channelRequest{Action: "create", A: b, B: c}, "")
+		openChannel(creator, peer, a, b)
+		openChannel(creator, other, a, c)
+		openChannel(peer, other, b, c)
 		pair := []settleChannel{{a, b}}
 		settle := func(conn *nats.Conn, verb string, request settleRequest) settleStatus {
 			t.Helper()
