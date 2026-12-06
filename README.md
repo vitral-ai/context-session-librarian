@@ -258,6 +258,21 @@ can see a pending request in status. Owners can see the fleet's pending
 requests and list any creator using `--owner-creds`. Older channels without a
 recorded creator are listed under `owner`.
 
+Hold all channels you created, or select specific pairs from that listing.
+Use `--for` for a timed hold. Without it, the hold stays until you resume.
+Other channels remain available.
+
+```sh
+csl comms settle --created-by worker-a --channel worker-a:worker-b --for 2h --nats-config "$CSL_CONFIG"
+csl comms settle status --created-by worker-a --nats-config "$CSL_CONFIG"
+csl comms settle held --created-by worker-a --nats-config "$CSL_CONFIG"
+csl comms resume --created-by worker-a --all --nats-config "$CSL_CONFIG"
+```
+
+Repeat `--channel` to select multiple pairs. Use `A:B` if a dash-separated name
+matches more than one pair. To choose what to resume, use `--deliver UUID` and
+`--drop UUID` with IDs from the held list. Other held messages stay queued.
+
 ## Optional Raw Session Sync — Experimental
 
 Use `csl providers --help` to inspect local Codex, Claude Code and

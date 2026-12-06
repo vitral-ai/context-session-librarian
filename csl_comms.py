@@ -21,6 +21,8 @@ def add_commands(sub):
     channels.add_argument('--created-by', required=True, metavar='NAME')
     add_actor_options(channels)
     channels.set_defaults(func=channels_command)
+    from csl_comms_settle import add_settle
+    add_settle(actions)
     from csl_comms_invite import add_invite
     add_invite(actions)
     join = actions.add_parser('join', help='Redeem an invite supplied on stdin.')
