@@ -1095,6 +1095,16 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(post.await_args.args[4]['id'], sent_id)
         self.assertEqual(json.loads(stdout.getvalue()), {'id': sent_id, 'state': 'queued'})
 
+    async def test_unread_passes_caller_deadline_to_control(self):
+        headers = {'Trace-ID': 'fixture'}
+        self.connection.request.return_value = SimpleNamespace(data=b'{"ids":[],"count":0}')
+        with patch('csl_nats.time.time', return_value=100.25):
+            result = await self.client.request('ctl.unread', {'with': 'bob'}, headers=headers, timeout=1)
+        self.assertEqual(result, {'ids': [], 'count': 0})
+        self.assertEqual(headers, {'Trace-ID': 'fixture'})
+        self.assertEqual(self.connection.request.await_args.kwargs['headers'],
+                         {'Trace-ID': 'fixture', 'CSL-Deadline': '101250'})
+
     async def test_unread_is_quiet_for_empty_invalid_and_unavailable_results(self):
         cases = ({'ids': [], 'count': 0}, {'ids': ['bad ID'], 'count': 1}, TimeoutError())
         for result in cases:

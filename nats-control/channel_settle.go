@@ -235,7 +235,7 @@ func (s *Service) settleRPC(ctx context.Context, caller, role string, body []byt
 	}
 	var backlog []messageEntry
 	if action == "settle" && len(pairs) != 0 {
-		backlog, err = s.messages(ctx)
+		backlog, err = s.settleBacklog(ctx, pairs)
 		if err != nil {
 			return nil, err
 		}
@@ -401,7 +401,7 @@ func selectedHolds(pairs []settleChannel, holds map[string]channelHold) map[stri
 func (s *Service) settledStatus(ctx context.Context, creator string, pairs []settleChannel, holds map[string]channelHold, list, latest bool) (settleStatus, error) {
 	result := settleStatus{CreatedBy: creator, Channels: []settledChannelStatus{}}
 	selected := selectedHolds(pairs, holds)
-	entries, err := s.messages(ctx)
+	entries, err := s.settleBacklog(ctx, pairs)
 	if err != nil {
 		return result, err
 	}
@@ -531,7 +531,7 @@ func (s *Service) drainSettledChannels(ctx context.Context, entries []messageEnt
 func (s *Service) resumeChannelHolds(ctx context.Context, request settleRequest, pairs []settleChannel, holds map[string]channelHold, now time.Time) (settleStatus, error) {
 	selected := selectedHolds(pairs, holds)
 	result := settleStatus{CreatedBy: request.CreatedBy, Channels: []settledChannelStatus{}}
-	entries, err := s.messages(ctx)
+	entries, err := s.settleBacklog(ctx, pairs)
 	if err != nil {
 		return result, err
 	}

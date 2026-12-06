@@ -471,7 +471,17 @@ func (s *Service) admitUrgent(ctx context.Context, envelope *Envelope, now time.
 	return err
 }
 
-func (s *Service) writeExpiring(ctx context.Context, key string, value any, revision uint64, ttl time.Duration) (uint64, error) {
+func (s *Service) writeExpiring(ctx context.Context, key string, value any, revision uint64, ttl time.Duration) (written uint64, failure error) {
+	if s.messageIndex != nil && (strings.HasPrefix(key, "message.") || strings.HasPrefix(key, "msg.")) {
+		defer func() {
+			if failure == nil {
+				s.messageIndex.observe(key, value, written)
+			} else {
+				s.messageIndex.invalidate()
+			}
+		}()
+	}
+
 	body, err := json.Marshal(value)
 	if err != nil {
 		return 0, err

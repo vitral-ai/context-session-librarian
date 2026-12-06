@@ -100,7 +100,7 @@ func (s *Service) publishPairApproval(ctx context.Context, key string, request a
 }
 
 func (s *Service) listHeldPairs(ctx context.Context, caller string) ([]pendingPair, error) {
-	entries, err := s.messages(ctx)
+	entries, err := s.heldMessages(ctx, "", "")
 	if err != nil {
 		return nil, err
 	}
