@@ -1510,8 +1510,8 @@ func TestOperatorMode(t *testing.T) {
 		register("other-worker", "worker")
 		admin(map[string]any{"action": "set-coordinators", "name": "other-worker", "coordinators": []string{"other-coordinator"}})
 		crossTeam := pairRequest{Action: "allow", A: "other-worker", B: "pair-worker-a"}
-		call(sender, "ctl.pairs.sender", crossTeam, "")
-		call(sender, "ctl.pairs.sender", crossTeam, "")
+		call(sender, "ctl.pairs.sender", crossTeam, "forbidden")
+		admin(map[string]any{"action": "pairs", "pair_action": "allow", "a": crossTeam.A, "b": crossTeam.B})
 		listed := call(sender, "ctl.pairs.sender", pairRequest{Action: "list"}, "")
 		if !strings.Contains(string(listed), "other-worker") {
 			t.Fatalf("cross-team pair missing from list: %s", listed)
@@ -1529,11 +1529,9 @@ func TestOperatorMode(t *testing.T) {
 				notices[env.Body]++
 			}
 		}
-		for _, action := range []string{"allow", "deny"} {
-			body := "sender applied " + action + " to the pair other-worker ↔ pair-worker-a."
-			if notices[body] != 1 {
-				t.Fatalf("expected one cross-team %s notice, got %d", action, notices[body])
-			}
+		body := "sender applied deny to the pair other-worker ↔ pair-worker-a."
+		if notices[body] != 1 {
+			t.Fatalf("expected one cross-team deny notice, got %d", notices[body])
 		}
 	})
 
@@ -4393,6 +4391,175 @@ func TestOperatorMode(t *testing.T) {
 			t.Fatalf("snapshot missed %d records", len(want))
 		}
 	})
+	t.Run("CommsChannelRegistry", func(t *testing.T) {
+		service.mu.Lock()
+		verify := service.config.VerifyPairs
+		service.config.VerifyPairs = func(context.Context, []PairReadback) error { return nil }
+		service.mu.Unlock()
+		defer func() {
+			service.mu.Lock()
+			service.config.VerifyPairs = verify
+			service.mu.Unlock()
+		}()
+		const a, b, c, leader = "channel-member-a", "channel-member-b", "channel-member-c", "channel-lead"
+		member := register(a, "worker")
+		other := register(b, "worker")
+		unrelated := register(c, "worker")
+		coordinator := register(leader, "orchestrator")
+		for _, name := range []string{a, b} {
+			admin(map[string]any{"action": "set-coordinators", "name": name, "coordinators": []string{leader}})
+		}
+
+		ownerVerb := "csl.vi.ctl.admin.owner"
+		assertResponseCode(t, fixtureRequest(t, ctx, unrelated, "csl.vi.ctl.channels."+c, channelRequest{Action: "create", A: a, B: b}), "forbidden")
+		assertResponseCode(t, fixtureRequest(t, ctx, coordinator, "csl.vi.ctl.channels."+leader, channelRequest{Action: "create", A: b, B: c}), "forbidden")
+		mutation := func(conn *nats.Conn, name string, request channelRequest, creator, opener, state string) channelRecord {
+			t.Helper()
+			var record channelRecord
+			raw := fixtureRequest(t, ctx, conn, "csl.vi.ctl.channels."+name, request)
+			if err := json.Unmarshal(raw, &record); err != nil || record.CreatedBy != creator ||
+				record.OpenedBy != opener || record.State != state || record.OpenedAt.IsZero() {
+				t.Fatalf("unexpected channel record: %s", raw)
+			}
+			return record
+		}
+		created := mutation(coordinator, leader, channelRequest{Action: "create", A: b, B: a}, leader, leader, "open")
+		if retried := mutation(member, a, channelRequest{Action: "create", A: a, B: b}, leader, leader, "open"); retried != created {
+			t.Fatal("repeated create changed the creator or opener")
+		}
+		assertResponseCode(t, fixtureRequest(t, ctx, other, "csl.vi.ctl.channels."+b, channelRequest{Action: "remove", A: a, B: b}), "forbidden")
+		mutation(coordinator, leader, channelRequest{Action: "remove", A: a, B: b}, leader, leader, "closed")
+		mutation(member, a, channelRequest{Action: "create", A: a, B: b}, leader, a, "open")
+		propose := func(conn *nats.Conn, caller, a, b string) channelProposal {
+			t.Helper()
+			raw := fixtureRequest(t, ctx, conn, "csl.vi.ctl.channels."+caller, channelRequest{Action: "create", A: a, B: b})
+			var proposal channelProposal
+			if err := json.Unmarshal(raw, &proposal); err != nil || proposal.State != "pending" ||
+				proposal.CreatedBy != caller || proposal.ExpiresAt.Sub(proposal.RequestedAt) != 24*time.Hour {
+				t.Fatalf("unexpected channel proposal: %s", raw)
+			}
+			return proposal
+		}
+		requireClosed := func(a, b string) {
+			t.Helper()
+			for _, pair := range [][2]string{{a, b}, {b, a}} {
+				allowed, _, _, err := service.pairAllowed(ctx, pair[0], pair[1])
+				if err != nil || allowed {
+					t.Fatalf("unaccepted channel allowed %v: %v", pair, err)
+				}
+			}
+		}
+		proposal := propose(member, a, a, c)
+		if proposal.Recipient != c || propose(member, a, c, a) != proposal {
+			t.Fatal("proposal changed on retry")
+		}
+		requireClosed(a, c)
+		noticeID := stableID("channel-request." + proposal.RequestID)
+		notice, _, err := readState[messageRecord](ctx, service.state, "message."+noticeID)
+		if err != nil || notice.Envelope.To != c || notice.Sequence == 0 {
+			t.Fatalf("expected one published notice to the requested peer: %v", err)
+		}
+		accept := channelRequest{Action: "accept", RequestID: proposal.RequestID}
+		for _, witness := range []struct {
+			conn *nats.Conn
+			name string
+			want int
+		}{{member, a, 1}, {unrelated, c, 1}, {other, b, 0}, {coordinator, leader, 0}} {
+			raw := fixtureRequest(t, ctx, witness.conn, "csl.vi.ctl.channels."+witness.name, channelRequest{Action: "requests"})
+			var result struct{ Requests []channelProposal }
+			if err := json.Unmarshal(raw, &result); err != nil || len(result.Requests) != witness.want {
+				t.Fatalf("unexpected request list for %s: %s", witness.name, raw)
+			}
+		}
+		assertResponseCode(t, fixtureRequest(t, ctx, member, "csl.vi.ctl.channels."+a, accept), "forbidden")
+		assertResponseCode(t, fixtureRequest(t, ctx, coordinator, "csl.vi.ctl.channels."+leader, accept), "forbidden")
+		opened := mutation(unrelated, c, accept, a, c, "open")
+		if mutation(unrelated, c, accept, a, c, "open") != opened {
+			t.Fatal("accepted replay changed provenance")
+		}
+
+		const declineName, expiryName = "channel-decline", "channel-expiry"
+		decliner := register(declineName, "worker")
+		expirer := register(expiryName, "worker")
+		declined := propose(member, a, a, declineName)
+		decline := channelRequest{Action: "decline", RequestID: declined.RequestID}
+		assertResponseCode(t, fixtureRequest(t, ctx, other, "csl.vi.ctl.channels."+b, decline), "forbidden")
+		raw := fixtureRequest(t, ctx, decliner, "csl.vi.ctl.channels."+declineName, decline)
+		var response channelProposal
+		if err := json.Unmarshal(raw, &response); err != nil || response.State != "declined" {
+			t.Fatalf("unexpected decline: %s", raw)
+		}
+		requireClosed(a, declineName)
+		assertResponseCode(t, fixtureRequest(t, ctx, decliner, "csl.vi.ctl.channels."+declineName, channelRequest{Action: "accept", RequestID: declined.RequestID}), "forbidden")
+
+		expired := propose(member, a, a, expiryName)
+		service.mu.Lock()
+		oldClock := service.clock
+		service.clock = func() time.Time { return expired.ExpiresAt }
+		service.mu.Unlock()
+		raw = fixtureRequest(t, ctx, expirer, "csl.vi.ctl.channels."+expiryName, channelRequest{Action: "accept", RequestID: expired.RequestID})
+		service.mu.Lock()
+		service.clock = oldClock
+		service.mu.Unlock()
+		assertResponseCode(t, raw, "not_found")
+		requireClosed(a, expiryName)
+		for _, pair := range [][2]string{{a, b}, {b, a}, {a, c}, {c, a}} {
+			allowed, _, pending, err := service.pairAllowed(ctx, pair[0], pair[1])
+			if err != nil || pending || !allowed {
+				t.Fatalf("channel mutation left pair %v inconsistent: %v", pair, err)
+			}
+		}
+		list := channelRequest{Action: "list", CreatedBy: leader}
+		for _, witness := range []struct {
+			conn *nats.Conn
+			name string
+			want int
+		}{{member, a, 1}, {coordinator, leader, 1}, {unrelated, c, 0}} {
+			var result struct{ Channels []channelRecord }
+			raw := fixtureRequest(t, ctx, witness.conn, "csl.vi.ctl.channels."+witness.name, list)
+			if err := json.Unmarshal(raw, &result); err != nil || len(result.Channels) != witness.want {
+				t.Fatalf("unexpected scoped list for %s: %s", witness.name, raw)
+			}
+		}
+		hello := call(member, "ctl.hello."+a, map[string]string{"client_version": "1.3.0+fixture"}, "")
+		if !bytes.Contains(hello, []byte(`"comms_channel_requests_v1":true`)) ||
+			!bytes.Contains(hello, []byte(`"comms_channels_v1":true`)) ||
+			!bytes.Contains(admin(map[string]any{"action": "versions"}), []byte(`"comms_channels_v1":true`)) {
+			t.Fatal("channel capability missing")
+		}
+
+		for _, names := range [][2]string{{b, c}, {c, b}} {
+			if err := writeState(ctx, service.state, "pair."+names[0]+"."+names[1], true, 0); err != nil {
+				t.Fatal(err)
+			}
+		}
+		after := ""
+		for {
+			var page struct {
+				NextAfter string `json:"next_after"`
+			}
+			raw := fixtureRequest(t, ctx, owner, ownerVerb, channelRequest{Action: "comms-channels", ChannelAction: "backfill", After: after})
+			if err := json.Unmarshal(raw, &page); err != nil {
+				t.Fatal(err)
+			}
+			if page.NextAfter == "" {
+				break
+			}
+			if page.NextAfter <= after {
+				t.Fatal("backfill page did not advance")
+			}
+			after = page.NextAfter
+		}
+		fixtureRequest(t, ctx, owner, ownerVerb, channelRequest{Action: "comms-channels", ChannelAction: "remove", A: a, B: c})
+		assertResponseCode(t, fixtureRequest(t, ctx, unrelated, "csl.vi.ctl.channels."+c, accept), "forbidden")
+		requireClosed(a, c)
+
+		legacy, _, err := readState[channelRecord](ctx, service.state, channelKey(b, c))
+		if err != nil || legacy.CreatedBy != "owner" || legacy.OpenedBy != "owner" || legacy.OpenedAt.IsZero() {
+			t.Fatalf("unexpected legacy channel record: %+v, %v", legacy, err)
+		}
+	})
+
 	t.Run("CommsInvite", func(t *testing.T) {
 		service.mu.Lock()
 		previousClock := service.clock

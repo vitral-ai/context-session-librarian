@@ -65,6 +65,8 @@ func (s *Service) admin(ctx context.Context, body []byte) (response any, err err
 			return s.createCommsInvite(ctx, body, "owner")
 		case "comms-reissue":
 			return s.reissueCommsCredential(ctx, body)
+		case "comms-channels":
+			return s.channels(ctx, "owner", "", body)
 		case "machine-provision-issue":
 			return s.issueMachineProvisionIdentity(ctx, body)
 		}
@@ -93,7 +95,7 @@ func (s *Service) adminAs(ctx context.Context, body []byte, actor string) (respo
 	case "delegations-show", "delegations-set":
 		return s.delegations(ctx, request.Action, request.Delegations)
 	case "pairs":
-		return s.pairsAs(ctx, "owner", "", actor, pairRequest{request.PairAction, request.A, request.B, request.Pending})
+		return s.pairsAs(ctx, "owner", "", actor, pairRequest{Action: request.PairAction, A: request.A, B: request.B, Pending: request.Pending})
 	case "set-coordinators":
 		if request.Coordinators == nil {
 			return nil, invalid("coordinators array is required")

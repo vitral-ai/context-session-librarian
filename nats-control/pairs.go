@@ -12,10 +12,11 @@ import (
 )
 
 type pairRequest struct {
-	Action  string `json:"action"`
-	A       string `json:"a,omitempty"`
-	B       string `json:"b,omitempty"`
-	Pending bool   `json:"pending,omitempty"`
+	Action           string `json:"action"`
+	A                string `json:"a,omitempty"`
+	B                string `json:"b,omitempty"`
+	Pending          bool   `json:"pending,omitempty"`
+	channelRequestID string
 }
 
 type pairApproval struct {
@@ -154,15 +155,44 @@ func (s *Service) pairsAs(ctx context.Context, caller, role, actor string, reque
 	if !pairInScope(left, right) {
 		return nil, forbidden("the pair is outside the caller's coordinator scope")
 	}
+	if caller != "owner" && request.Action == "allow" &&
+		(!slices.Contains(left.Coordinators, caller) || !slices.Contains(right.Coordinators, caller)) {
+		sameTeam, err := s.channelSameTeam(ctx, left.Agent, right.Agent)
+		if err != nil {
+			return nil, err
+		}
+		if !sameTeam || caller != request.A && caller != request.B {
+			return nil, forbidden("cross-team channel creation requires the peer to accept the request")
+		}
+	}
+	creator := "owner"
+	if caller == "owner" || (left.managed && right.managed) {
+		creator = caller
+	}
+	return s.applyPairDecision(ctx, caller, creator, actor, request, left, right)
+}
+
+func (s *Service) applyPairDecision(ctx context.Context, caller, creator, actor string, request pairRequest, left, right pairEndpoint) (any, error) {
 	if s.config.VerifyPairs == nil {
 		return nil, invalid("pair mirror verification is unavailable")
 	}
 	if err := s.config.VerifyPairs(ctx, nil); err != nil {
 		return nil, err
 	}
+	if request.channelRequestID == "" {
+		if err := s.cancelChannelRequest(ctx, request.A, request.B); err != nil {
+			return nil, err
+		}
+	}
 	gate := pairWriteKey(request.A, request.B)
 	pending, gateRevision, err := readState[bool](ctx, s.state, gate)
 	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+		return nil, err
+	}
+	allowed := request.Action == "allow"
+	now := s.clock().UTC()
+	channel, channelRevision, err := s.channelForPairDecision(ctx, request.A, request.B, allowed, creator, actor, now)
+	if err != nil {
 		return nil, err
 	}
 	if !pending {
@@ -171,8 +201,14 @@ func (s *Service) pairsAs(ctx context.Context, caller, role, actor string, reque
 			return nil, err
 		}
 	}
-	allowed := request.Action == "allow"
-	now := s.clock().UTC()
+	if channel.State != "" {
+		if request.channelRequestID != "" {
+			channel.CreatedBy = creator
+		}
+		if err := writeState(ctx, s.state, channelKey(request.A, request.B), channel, channelRevision); err != nil {
+			return nil, err
+		}
+	}
 	revisions := make([]PairReadback, 0, 2)
 	for _, key := range []string{"pair." + request.A + "." + request.B, "pair." + request.B + "." + request.A} {
 		value, rev, err := readState[bool](ctx, s.state, key)
