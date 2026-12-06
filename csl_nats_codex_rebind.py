@@ -8,7 +8,7 @@ ACTIONS = {'rebind-prepare', 'rebind-commit', 'rebind-abort'}
 def prepare_schema(db):
     db.execute('''CREATE TABLE IF NOT EXISTS nats_codex_rebinds (
         id TEXT PRIMARY KEY, name TEXT NOT NULL, source TEXT NOT NULL,
-        target TEXT NOT NULL, phase TEXT NOT NULL)''')
+        target TEXT NOT NULL, phase TEXT NOT NULL, failure_step TEXT)''')
     db.execute('''CREATE UNIQUE INDEX IF NOT EXISTS nats_codex_rebind_name
         ON nats_codex_rebinds(name) WHERE phase IN ('preparing','prepared','committing')''')
     db.execute('''CREATE UNIQUE INDEX IF NOT EXISTS nats_codex_rebind_target
@@ -34,21 +34,25 @@ def apply(machine, name, request):
     store = machine.connector.store
     reply = lambda state, step: {'operation_id': operation, 'state': state, 'step': step}
     machine.step = 'rebind_preflight'
-    rows = store.rows('SELECT name,source,target,phase FROM nats_codex_rebinds WHERE id=?', (operation,))
+    rows = store.rows('SELECT name,source,target,phase,failure_step FROM nats_codex_rebinds WHERE id=?', (operation,))
     record = rows[0] if rows else None
     if record and (record['name'], record['source'], record['target']) != (name, source, target):
         raise BridgeError('Rebind operation is bound to another mapping')
     phase = record['phase'] if record else None
     if phase == 'aborted':
+        if action == 'rebind-prepare' and record['failure_step']:
+            return reply('failed', record['failure_step'])
         return reply('aborted', 'complete')
     if phase == 'committed' and action == 'rebind-abort':
         return reply('failed', 'already_committed')
 
-    def saved(phase):
+    def saved(phase, failure_step=None):
         with store.transaction() as db:
-            db.execute('UPDATE nats_codex_rebinds SET phase=? WHERE id=?', (phase, operation))
+            db.execute('UPDATE nats_codex_rebinds SET phase=?,failure_step=? WHERE id=?',
+                       (phase, failure_step, operation))
 
     receivers = machine.receivers
+    reserved = phase == 'preparing'
 
     def ready(raw):
         machine.step = 'receiver_ready'
@@ -95,11 +99,12 @@ def apply(machine, name, request):
                 if protected(store, name, target) or receivers.paused(name):
                     return reply('failed', 'source_busy')
                 with store.transaction() as db:
-                    db.execute("INSERT INTO nats_codex_rebinds VALUES(?,?,?,?,'preparing')",
+                    db.execute("INSERT INTO nats_codex_rebinds VALUES(?,?,?,?,'preparing',NULL)",
                                (operation, name, source, target))
+                reserved = True
             machine.step = 'native_attachment'
             if not machine.connector.attach_loaded_thread(target):
-                saved('aborted')
+                saved('aborted', 'native_thread_not_loaded')
                 return reply('failed', 'native_thread_not_loaded')
             saved('prepared')
             return reply('prepared', 'complete')
@@ -132,4 +137,9 @@ def apply(machine, name, request):
             db.execute("UPDATE nats_codex_rebinds SET phase='committed' WHERE id=?", (operation,))
         return ready(raw)
     except APPLY_ERRORS:
+        if action == 'rebind-prepare' and reserved:
+            try:
+                saved('aborted', machine.step)
+            except APPLY_ERRORS:
+                return reply('pending', 'rebind_prepare')
         return reply('failed', machine.step)

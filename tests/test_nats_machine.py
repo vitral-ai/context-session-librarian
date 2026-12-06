@@ -185,6 +185,7 @@ class MachineTests(unittest.TestCase):
         request = self.prepare_rebind_fixture()
         self.connector.attach_loaded_thread.return_value = False
         self.assertEqual(self.rebind(request, 'prepare')['step'], 'native_thread_not_loaded')
+        self.assertEqual(self.rebind(request, 'prepare')['step'], 'native_thread_not_loaded')
         self.connector.attach_loaded_thread.return_value = True
         request['operation_id'] = str(uuid.uuid4())
         self.assertEqual(self.rebind(request, 'prepare')['state'], 'prepared')
@@ -192,6 +193,15 @@ class MachineTests(unittest.TestCase):
         self.assertEqual(self.rebind(request, 'commit')['state'], 'aborted')
         self.assertEqual(self.store.agents(), {'worker': self.thread})
         self.receivers.move_pause.assert_not_called()
+
+    def test_rebind_failed_attachment_replays_failure_and_releases_local_reservation(self):
+        request = self.prepare_rebind_fixture()
+        self.connector.attach_loaded_thread.side_effect = OSError('synthetic disconnect')
+        first = self.rebind(request, 'prepare')
+        self.assertEqual((first['state'], first['step']), ('failed', 'native_attachment'))
+        self.assertEqual(self.rebind(request, 'prepare'), first)
+        self.connector.attach_loaded_thread.side_effect = None
+        self.assertEqual(self.rebind(dict(request, operation_id=str(uuid.uuid4())), 'prepare')['state'], 'prepared')
 
     def test_interrupted_rebind_finishes_with_same_id_after_reopen(self):
         request = self.prepare_rebind_fixture()
