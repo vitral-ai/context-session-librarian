@@ -1369,7 +1369,6 @@ class CodexPending:
                     self.messages.pop(message_id, None)
                 else:
                     LOG.debug('Held Codex message %s still pending', message_id)
-                    return
 
 
 async def receive_loop(connector, settings, agent, thread, config_path, claude=None, *,

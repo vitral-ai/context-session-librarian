@@ -155,6 +155,40 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.native_operation(old_id, old_thread), original_operation)
         self.assertEqual(dict(old_ledger.handoff(old_id, fingerprint)), original_handoff)
 
+    async def test_codex_retries_failed_frame_without_blocking_later_admission(self):
+        earlier_id = str(uuid.uuid4())
+        earlier = dict(json.loads(self.message.data), id=earlier_id)
+        earlier_frame = SimpleNamespace(subject=self.message.subject,
+                                        reply='$JS.ACK.CSL_MSG.agent-alice.1.41.1.1234.0',
+                                        data=encode(earlier).encode())
+        pending = CodexPending()
+        self.connection.publish = AsyncMock()
+        pending.bind(self.client)
+        self.client.request = AsyncMock(side_effect=[
+            OSError('admit reply lost'), {'expired': [], 'busy': []}, {'expired': [], 'busy': []},
+        ])
+        self.client.receipt = AsyncMock()
+        for frame in (earlier_frame, self.message):
+            await receive_one(self.client, self.ledger, frame, self.deliver, defer=pending.hold)
+
+        async def settle():
+            await pending.settle(self.client, self.ledger, self.deliver, None,
+                                 lambda: None, (OSError,), lambda: False)
+
+        await settle()
+        self.assertEqual(list(pending.messages), [earlier_id])
+        self.connection.request.assert_awaited_once_with(self.message.reply, b'+ACK', timeout=3)
+        self.deliver.assert_called_once_with(json.loads(self.message.data),
+                                            delivery_fingerprint(json.loads(self.message.data)))
+        initial_admit = self.client.request.await_args_list[0]
+
+        await settle()
+        self.assertEqual(pending.messages, {})
+        self.assertEqual(self.client.request.await_args, initial_admit)
+        self.connection.request.assert_awaited_with(earlier_frame.reply, b'+ACK', timeout=3)
+        self.assertEqual({row['id']: row['ack_state'] for row in self.rows()},
+                         {earlier_id: 'acked', self.id: 'acked'})
+
     async def test_codex_never_sends_old_progress_to_a_recreated_consumer(self):
         pending = CodexPending()
         self.client.consumer_created = 'old-consumer'
