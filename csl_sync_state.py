@@ -92,10 +92,21 @@ def exclusive(root, name='collector.lock'):
     except OSError:
         raise SyncError('unsafe_lock_file') from None
     try:
+        info = os.fstat(fd)
+        named = (root / name).lstat()
+        if (not private_file(root / name, info) or reparse(root / name) or
+                (info.st_dev, info.st_ino) != (named.st_dev, named.st_ino)):
+            raise SyncError('unsafe_lock_file')
         try:
             try_lock(fd)
         except BlockingIOError:
             raise SyncError('collector_busy') from None
+        # The name can be replaced while acquiring the descriptor's lock.
+        # Admit effects only while it still names that same private inode.
+        named = (root / name).lstat()
+        if (not private_file(root / name, os.fstat(fd)) or reparse(root / name) or
+                (info.st_dev, info.st_ino) != (named.st_dev, named.st_ino)):
+            raise SyncError('unsafe_lock_file')
         yield fd
     finally:
         os.close(fd)

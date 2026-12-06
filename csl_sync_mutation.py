@@ -97,8 +97,11 @@ def submit(state, request):
                             raise SyncError('writer_outcome_unknown', retryable=True)
                         raise SyncError(code, retryable=answer['retryable'] is True)
                     from csl_sync_host_binding import queued as host_binding_request
+                    from csl_standalone_cancel import queued as cancel_request
                     if host_binding_request(request):
                         from csl_sync_host_binding import validate_response
+                    elif cancel_request(request):
+                        from csl_standalone_cancel import validate_response
                     elif workspace_request(request):
                         from csl_workspace_response import validate as validate_response
                     else:
@@ -210,9 +213,13 @@ def worker(root):
             if not valid_envelope(state, envelope): raise SyncError('writer_watch_changed')
             raw_request = envelope['request']
             from csl_sync_host_binding import queued as host_binding_request
+            from csl_standalone_cancel import queued as cancel_request
             if host_binding_request(raw_request):
                 from csl_sync_host_binding import validate_queued, execute
                 request = validate_queued(raw_request)
+            elif cancel_request(raw_request):
+                from csl_standalone_cancel import validate, execute
+                request = validate(raw_request)
             elif workspace_request(raw_request):
                 from csl_workspace import validate_push, validate_fetch
                 from csl_workspace_worker import execute

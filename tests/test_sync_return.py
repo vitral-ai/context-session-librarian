@@ -108,6 +108,19 @@ class ReturnTests(unittest.TestCase):
     def posts(self):
         return [c for c in self.calls if c[0]=='POST']
 
+    def test_retirement_inspection_is_observational_and_does_not_prepare(self):
+        self.fixture()
+        before = {str(p): p.read_bytes() for p in self.root.rglob('*') if p.is_file()}
+        with patch.object(returns, 'save', side_effect=AssertionError('probe persisted')), \
+                patch.object(writer, 'record_writer', side_effect=AssertionError('writer effect')):
+            value = returns.inspect_retirement(self.state, self, self.q, self.target)
+        self.assertEqual(value['retired']['binding'], writer.binding(self.old_q))
+        self.assertEqual(value['prior_receipt'], self.old_receipt)
+        self.assertFalse(returns.return_path(self.state, self.q).exists())
+        self.assertEqual(before, {str(p): p.read_bytes() for p in self.root.rglob('*') if p.is_file()})
+        self.assertTrue(self.calls)
+        self.assertTrue(all(method == 'GET' for method, _, _ in self.calls))
+
     def test_codex_return_and_exact_replay_archive_retired_bytes(self):
         self.fixture()
         self.assertEqual(writer.execute(self.state,self.q)['state'],'staged')

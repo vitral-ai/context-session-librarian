@@ -217,6 +217,22 @@ def command(args, csl):
     workspace = args.sync_action in ('workspace-push', 'workspace-fetch')
     workspace_request = None
     try:
+        standalone_request = None
+        if args.sync_action == 'standalone-writer':
+            from csl_sync_mutation import read_wire
+            standalone_request = read_wire(sys.stdin.buffer)
+            if standalone_request.get('action') == 'source-release-evidence':
+                from csl_standalone_preflight import observe_source
+                print(json.dumps(observe_source(args.sync_home, standalone_request), separators=(',', ':')), flush=True)
+                return
+            if standalone_request.get('action') == 'target-probe':
+                from csl_standalone_preflight import observe
+                print(json.dumps(observe(args.sync_home, standalone_request), separators=(',', ':')), flush=True)
+                return
+            if standalone_request.get('action') == 'cancel-readback':
+                from csl_standalone_cancel import observe
+                print(json.dumps(observe(args.sync_home, standalone_request), separators=(',', ':')), flush=True)
+                return
         if workspace:
             from csl_sync_mutation import read_wire
             from csl_workspace import validate_push, validate_fetch
@@ -242,8 +258,11 @@ def command(args, csl):
             return
         if action == 'standalone-writer':
             from csl_sync_mutation import read_wire, submit
-            from csl_standalone_writer import validate
-            request = validate(read_wire(sys.stdin.buffer))
+            if standalone_request.get('action') == 'cancel':
+                from csl_standalone_cancel import validate
+            else:
+                from csl_standalone_writer import validate
+            request = validate(standalone_request)
             receipt = submit(state, request)
             print(json.dumps(receipt, separators=(',', ':')), flush=True)
             if 'error' in receipt:

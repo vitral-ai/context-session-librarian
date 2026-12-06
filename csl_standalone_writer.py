@@ -162,17 +162,44 @@ def installed_host(state):
         raise SyncError('standalone_host_binding_required') from None
 
 
-def probe(state, q):
+def probe(state, q, *, observational=False):
     from csl_sync_mutation import read_wire
     home, binary = installed_host(state)
     env = dict(os.environ, VITRAL_TUNNEL_HOME=str(home))
     try:
-        with tempfile.TemporaryFile() as output:
-            child = subprocess.run([str(binary), 'standalone-keeper-receipt', '--provider', q['provider'],
-                                    '--native-id', q['native_id']], env=env, stdin=subprocess.DEVNULL,
-                                   stdout=output, stderr=subprocess.DEVNULL, timeout=7)
-            output.seek(0)
-            value = read_wire(output)
+        if observational:
+            # Memory-only bounded capture: never create a temporary file on the
+            # zero-write eligibility path. Kill a producer that exceeds the cap.
+            import io
+            import threading
+            from csl_sync_mutation import MAX_WIRE
+            child = subprocess.Popen([str(binary), 'standalone-keeper-receipt', '--provider', q['provider'],
+                                      '--native-id', q['native_id'], '--observe'], env=env, stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            captured = []
+            def consume():
+                raw = child.stdout.read(MAX_WIRE + 1)
+                captured.append(raw)
+                if len(raw) > MAX_WIRE: child.kill()
+            reader = threading.Thread(target=consume, daemon=True)
+            reader.start()
+            try:
+                child.wait(timeout=7)
+                reader.join(timeout=1)
+                if reader.is_alive() or not captured: raise ValueError()
+                value = read_wire(io.BytesIO(captured[0]))
+            finally:
+                if child.poll() is None: child.kill()
+                child.wait()
+                reader.join(timeout=1)
+                if not reader.is_alive(): child.stdout.close()
+        else:
+            with tempfile.TemporaryFile() as output:
+                child = subprocess.run([str(binary), 'standalone-keeper-receipt', '--provider', q['provider'],
+                                        '--native-id', q['native_id']], env=env, stdin=subprocess.DEVNULL,
+                                       stdout=output, stderr=subprocess.DEVNULL, timeout=7)
+                output.seek(0)
+                value = read_wire(output)
         if (child.returncode or set(value) != {'schema_version', 'host_id', 'environment_id', 'collector', 'provider',
                 'native_id', 'keeper_session_id', 'process', 'end'} or
                 type(value['schema_version']) is not int or value['schema_version'] != 1):

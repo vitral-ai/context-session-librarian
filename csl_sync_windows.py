@@ -110,10 +110,29 @@ def open_read(path):
     return file_descriptor(handle, os.O_RDONLY)
 
 
-def open_lock(path):
+def hold_observed_directory(path):
+    """Hold an existing non-reparse directory against rename/delete, without writes."""
+    # FILE_READ_ATTRIBUTES, share read/write but NOT delete; OPEN_EXISTING,
+    # BACKUP_SEMANTICS | OPEN_REPARSE_POINT. Keep the handle until observation ends.
+    handle = create_file(str(path), 0x80, 3, None, 3, 0x02200000, None)
+    if handle == INVALID_HANDLE:
+        raise c.WinError(c.get_last_error())
+    try:
+        info = (w.DWORD * 2)()
+        if not file_info(handle, 9, c.byref(info), c.sizeof(info)):
+            raise c.WinError(c.get_last_error())
+        if info[0] & REPARSE or not info[0] & stat.FILE_ATTRIBUTE_DIRECTORY:
+            raise OSError('unsafe observation directory')
+        return handle
+    except BaseException:
+        close_handle(handle)
+        raise
+
+
+def open_lock(path, *, create=True):
     # One writable file object, shared only by handle inheritance. If the
     # supervisor dies while a pass is running, the child still owns the lock.
-    handle = create_file(str(path), 0xc0000000, 1, None, 4, 0x00200000, None)
+    handle = create_file(str(path), 0xc0000000, 1, None, 4 if create else 3, 0x00200000, None)
     if handle == INVALID_HANDLE and c.get_last_error() == 32:  # ERROR_SHARING_VIOLATION
         raise BlockingIOError()
     fd = file_descriptor(handle, os.O_RDWR)
