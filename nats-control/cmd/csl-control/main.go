@@ -55,6 +55,7 @@ func run() (string, error) {
 	pairPeerInbox := flag.String("pair-peer-inbox-prefix", "", "scoped peer reply prefix")
 	unprovisioned := flag.String("unprovisioned-machines", "", "comma-separated machines without provisioning, where the owner delegate may issue credentials")
 	rebindMachines := flag.String("rebind-machines", "", "comma-separated destination machine handlers verified for rebind")
+	provisionIdentityMachines := flag.String("provision-identity-machines", "", "comma-separated existing machines eligible for owner-issued provision listener credentials")
 	provisionCreds := flag.String("provision-credentials", "", "scoped machine provisioning RPC credential")
 	commsJoinCreds := flag.String("comms-join-credentials", "", "scoped control responder credential for the private comms join relay")
 	ownerDelegate := flag.String("owner-delegate", "", "registered orchestrator on the scoped delegated admin subject")
@@ -128,6 +129,9 @@ func run() (string, error) {
 	config.DisableDeliveryExpiry = *disableDeliveryExpiry
 	config.TelemetryPlacement = placement
 	config.EnableOutageLatch = *outageLatch
+	if *provisionIdentityMachines != "" {
+		config.ProvisionIdentityMachines = strings.Split(*provisionIdentityMachines, ",")
+	}
 	if *provisionCreds != "" {
 		if err := verifyCredentialAccount(*provisionCreds, *account); err != nil {
 			return *tenant, err

@@ -7,7 +7,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/nats-io/jwt/v2"
 	"github.com/nats-io/nats.go/jetstream"
 )
 
@@ -161,6 +160,13 @@ func (s *Service) ensureCommsEnrollmentTest(ctx context.Context, id string, invi
 }
 
 func (s *Service) reserveCommsMachine(ctx context.Context, invite commsInvite) error {
+	_, _, err := readState[machineProvisionIdentity](ctx, s.state, "machine-provision-identity."+invite.Machine)
+	if err == nil {
+		return forbidden("machine already has a provisioning identity")
+	}
+	if !errors.Is(err, jetstream.ErrKeyNotFound) {
+		return err
+	}
 	key := "comms-machine." + invite.Machine
 	want := commsMachineReservation{InviteID: invite.ID, PublicKey: invite.Binding.MachineKey, ExpiresAt: invite.ExpiresAt}
 	current, revision, err := readState[commsMachineReservation](ctx, s.state, key)
@@ -219,18 +225,7 @@ func (s *Service) commsJoinCredentials(ctx context.Context, invite commsInvite, 
 		if err != nil {
 			return result, err
 		}
-		machine := jwt.NewUserClaims(invite.Binding.MachineKey)
-		machine.Name = "csl-adapter-" + invite.Machine + "-provision"
-		machine.Sub.Allow = jwt.StringList{s.subject("adapter." + invite.Machine + ".provision")}
-		machine.Resp = &jwt.ResponsePermission{MaxMsgs: 1, Expires: 15 * time.Second}
-		issuer, err := s.config.Signer.PublicKey()
-		if err != nil {
-			return result, err
-		}
-		if issuer != s.config.Account {
-			machine.IssuerAccount = s.config.Account
-		}
-		machineJWT, err := machine.Encode(s.config.Signer)
+		machineJWT, err := s.signMachineProvisionIdentity(invite.Machine, invite.Binding.MachineKey)
 		if err != nil {
 			return result, err
 		}

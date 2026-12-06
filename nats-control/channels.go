@@ -27,6 +27,7 @@ type channelRequest struct {
 	B             string `json:"b,omitempty"`
 	CreatedBy     string `json:"created_by,omitempty"`
 	After         string `json:"after,omitempty"`
+	RequestID     string `json:"request_id,omitempty"`
 }
 
 func channelKey(a, b string) string {
@@ -93,6 +94,12 @@ func (s *Service) channels(ctx context.Context, caller, role string, body []byte
 	} else if request.ChannelAction != "" {
 		return nil, invalid("channel_action is reserved for the owner route")
 	}
+	if action == "requests" || action == "accept" || action == "decline" {
+		return s.channelRequestAction(ctx, caller, action, request)
+	}
+	if request.RequestID != "" {
+		return nil, invalid("request_id requires accept or decline")
+	}
 	if action == "list" {
 		if request.A != "" || request.B != "" || request.After != "" || request.CreatedBy != "owner" && !isRegisteredName(request.CreatedBy) {
 			return nil, invalid("channel list requires a creator ID")
@@ -123,9 +130,19 @@ func (s *Service) channels(ctx context.Context, caller, role string, body []byte
 	key := channelKey(request.A, request.B)
 	pairAction := "allow"
 	if action == "create" {
-		if caller != "owner" && caller != request.A && caller != request.B &&
-			(role != "orchestrator" || !left.managed || !right.managed) {
-			return nil, forbidden("channel creation requires an endpoint, their common coordinator, or the owner")
+		coordinatesBoth := role == "orchestrator" &&
+			slices.Contains(left.Coordinators, caller) && slices.Contains(right.Coordinators, caller)
+		if caller != "owner" && !coordinatesBoth {
+			if caller != request.A && caller != request.B {
+				return nil, forbidden("channel creation requires an endpoint, their common coordinator, or the owner")
+			}
+			sameTeam, err := s.channelSameTeam(ctx, left.Agent, right.Agent)
+			if err != nil {
+				return nil, err
+			}
+			if !sameTeam {
+				return s.requestChannel(ctx, caller, request.A, request.B, left.Agent, right.Agent)
+			}
 		}
 	} else {
 		pairAction = "deny"

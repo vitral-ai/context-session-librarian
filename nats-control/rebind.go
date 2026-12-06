@@ -17,6 +17,7 @@ type rebindRequest struct {
 	ID          string `json:"id"`
 	Name        string `json:"name"`
 	FromMachine string `json:"from_machine"`
+	FromThread  string `json:"from_thread,omitempty"`
 	Machine     string `json:"machine"`
 	Thread      string `json:"thread"`
 }
@@ -94,16 +95,30 @@ func (s *Service) runEnrollment(ctx context.Context, action string, body []byte,
 		return enrollmentResult{}, err
 	}
 	if !messageID.MatchString(request.ID) || !messageID.MatchString(request.Thread) ||
-		!isRegisteredName(request.Name) || request.FromMachine == request.Machine ||
+		!isRegisteredName(request.Name) ||
 		!provisionMachineName.MatchString(request.FromMachine) || !provisionMachineName.MatchString(request.Machine) {
-		return enrollmentResult{}, invalid("rebind requires operation and thread UUIDs, an agent and distinct machines")
+		return enrollmentResult{}, invalid("rebind requires operation and thread UUIDs, an agent and machine labels")
+	}
+	local := request.FromMachine == request.Machine
+	if local && (!messageID.MatchString(request.FromThread) || request.FromThread == request.Thread) ||
+		!local && request.FromThread != "" {
+		return enrollmentResult{}, invalid("same-machine rebind requires distinct source and target threads")
 	}
 	if !s.enrollmentMu.TryLock() {
 		return enrollmentResult{ID: request.ID, State: "pending", Step: "enrollment_in_progress"}, nil
 	}
 	defer s.enrollmentMu.Unlock()
 
-	result, err := s.rebind(ctx, request)
+	var result enrollmentResult
+	var err error
+	if local {
+		result, err = s.localRebind(ctx, request)
+	} else {
+		if err := s.requireNoLocalRebind(ctx, request.Name); err != nil {
+			return enrollmentResult{}, err
+		}
+		result, err = s.rebind(ctx, request)
+	}
 	s.config.Logger.Info("control rebind", "tenant", s.config.Tenant, "actor", actor,
 		"agent", request.Name, "operation_id", request.ID, "state", result.State, "step", result.Step)
 	return result, err
