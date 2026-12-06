@@ -194,7 +194,7 @@ the selected transport. A retry using `--id` requires the printed config pin
 and `retry_from` option on either transport.
 For a pinned NATS retry, use the printed full parent ID and `--to`. An ordinary NATS reply can use `--to` to target another approved peer.
 
-Use `--now` on send or reply to bypass grouping, or `--urgent --reason REASON` for an urgent message. A repeated body to the same recipient within 60 seconds requires `--again` for a new message or the original `--id` and retry options.
+Choose the kind by purpose: plain send (task) for implementation work on a tracked task list; `--dialog` (alias `--now`) for a live conversation, meaning questions or anything that needs an immediate answer; `--urgent --reason REASON` only for exceptions (blocker, approval, security, failure). A repeated body to the same recipient within 60 seconds requires `--again` for a new message or the original `--id` and retry options.
 
 Before a NATS send or reply, the CLI reports unread messages from the recipient
 and lists their IDs on stderr. The send still proceeds if the unread lookup
