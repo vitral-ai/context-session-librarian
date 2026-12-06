@@ -20,6 +20,7 @@ REASONS = {
     'no_live_window': 'no live window',
     'reopen_required': 'Claude turn owner unknown',
     'adapter_down': 'adapter down',
+    'queue_stalled': 'delivery queue stalled',
     'revoked': 'revoked',
     'hierarchy_instructions_missing': 'hierarchy instructions missing',
     'request_unconfirmed': 'check unconfirmed',
@@ -74,6 +75,8 @@ def diagnosis(row, probe, owner_options):
         command = open_command(row)
         fix = ('Close all windows for this registered session, then reopen it once. '
                + (command or 'Use its configured folder and Claude profile.'))
+    elif reason == 'queue_stalled':
+        fix = 'Ask the machine operator to inspect the held deliveries in the connector journal.'
     elif reason == 'revoked':
         fix = 'Owner approval and a new invite are required.'
     return ('failed', REASONS.get(reason, 'delivery check failed'), fix)

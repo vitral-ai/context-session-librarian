@@ -148,6 +148,8 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
                              (BridgeError,), lambda: False, recover=partial(deliver, recover_only=True))
 
         self.assertEqual(list(pending.messages), [old_id])
+        self.assertEqual(pending.check_step(lambda: None), 'queue_stalled')
+        self.assertEqual(pending.check_step(lambda: 'agent_not_loaded'), 'agent_not_loaded')
         native.invoke.assert_called_once()
         self.assertEqual(native.invoke.call_args.args[1]['id'], self.id)
         self.connection.request.assert_awaited_once_with(self.message.reply, b'+ACK', timeout=3)
@@ -177,6 +179,7 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
 
         await settle()
         self.assertEqual(list(pending.messages), [earlier_id])
+        self.assertEqual(pending.check_step(lambda: None), 'queue_stalled')
         self.connection.request.assert_awaited_once_with(self.message.reply, b'+ACK', timeout=3)
         self.deliver.assert_called_once_with(json.loads(self.message.data),
                                             delivery_fingerprint(json.loads(self.message.data)))
@@ -184,6 +187,7 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
 
         await settle()
         self.assertEqual(pending.messages, {})
+        self.assertIsNone(pending.check_step(lambda: None))
         self.assertEqual(self.client.request.await_args, initial_admit)
         self.connection.request.assert_awaited_with(earlier_frame.reply, b'+ACK', timeout=3)
         self.assertEqual({row['id']: row['ack_state'] for row in self.rows()},

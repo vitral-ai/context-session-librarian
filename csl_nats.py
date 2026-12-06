@@ -559,6 +559,7 @@ class Client:
                 client.message_kinds = isinstance(hello, dict) and hello.get('message_kinds') is True
                 client.turn_completion_v1 = isinstance(hello, dict) and hello.get('turn_completion_v1') is True
                 client.native_window_v1 = isinstance(hello, dict) and hello.get('native_window_v1') is True
+                client.queue_stalled_v1 = isinstance(hello, dict) and hello.get('queue_stalled_v1') is True
                 return client
             except (Error, OSError):
                 if client:
@@ -1295,9 +1296,19 @@ class PendingCodexFrame:
 class CodexPending:
     def __init__(self):
         self.messages = {}
+        self.failed = set()
         self.client = None
         self.consumer = None
         self.next_expiry = 0
+
+    def check_step(self, native_probe):
+        return native_probe() or ('queue_stalled' if self.failed else None)
+
+    def mark_failed(self, agent, message_id, error):
+        if message_id not in self.failed:
+            LOG.warning('NATS Codex queue for %s retains failed message %s (%s)',
+                        agent, message_id, type(error).__name__)
+            self.failed.add(message_id)
 
     def bind(self, client):
         created = getattr(client, 'consumer_created', None)
@@ -1306,6 +1317,7 @@ class CodexPending:
             # Raw ACK subjects belong to the JetStream consumer incarnation.
             # The other broker must deliver its own copy before we can settle it.
             self.messages.clear()
+            self.failed.clear()
         self.client = client
         self.consumer = consumer
         self.next_expiry = 0
@@ -1319,6 +1331,7 @@ class CodexPending:
         consumer = (self.client.broker, created) if self.client.broker and created else None
         if consumer is None or consumer != self.consumer:
             self.messages.clear()
+            self.failed.clear()
             self.client.consumer_created = created
             self.consumer = consumer
             return False
@@ -1362,13 +1375,15 @@ class CodexPending:
                     if not settled:
                         continue
                 self.messages.pop(message_id, None)
-            except NativeOperationThreadMismatch:
-                LOG.debug('Held Codex message %s is pinned to a different thread', message_id)
-            except expected_errors:
+                self.failed.discard(message_id)
+            except NativeOperationThreadMismatch as error:
+                self.mark_failed(client.agent, message_id, error)
+            except expected_errors as error:
                 if ledger.broker_confirmed(message_id, client.broker):
                     self.messages.pop(message_id, None)
+                    self.failed.discard(message_id)
                 else:
-                    LOG.debug('Held Codex message %s still pending', message_id)
+                    self.mark_failed(client.agent, message_id, error)
 
 
 async def receive_loop(connector, settings, agent, thread, config_path, claude=None, *,
@@ -1400,8 +1415,9 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
     endpoint = settings['agents'][agent]
     credentials = endpoint['credentials']
     windows = WindowReporter(endpoint['claude_config'], thread) if claude else None
-    check_probe = partial(readiness, connector, agent, endpoint, claude=claude)
+    native_probe = partial(readiness, connector, agent, endpoint, claude=claude)
     codex_pending = CodexPending() if claude is None else None
+    check_probe = partial(codex_pending.check_step, native_probe) if codex_pending else native_probe
     if codex_pending:
         recover = partial(deliver, recover_only=True)
         uninvoked = partial(codex_uninvoked, connector.store, thread)
@@ -1452,7 +1468,7 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
                 if await check_renewal(client):
                     break
                 if codex_pending:
-                    await codex_pending.settle(client, ledger, deliver, woken_ids, check_probe, errors, stopping,
+                    await codex_pending.settle(client, ledger, deliver, woken_ids, native_probe, errors, stopping,
                                                recover=recover, uninvoked=uninvoked)
                 if time.monotonic() >= next_recovery:
                     await recover_acks(client, ledger, errors)

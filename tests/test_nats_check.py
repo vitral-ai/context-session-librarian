@@ -92,6 +92,25 @@ class CheckTests(unittest.IsolatedAsyncioTestCase):
         self.client.request.assert_awaited_once_with('ctl.check_result',
             {'id': self.message_id, 'state': 'failed', 'step': 'agent_not_loaded'})
 
+    async def test_queue_stall_is_failed_after_ack_with_or_without_capability(self):
+        self.client.queue_stalled_v1 = True
+        terminal = {'id': self.message_id, 'state': 'failed', 'step': 'queue_stalled'}
+        self.client.request.side_effect = [TimeoutError, dict(terminal, step='no_reply')]
+        with self.assertRaises(TimeoutError):
+            await receive_one(self.client, self.ledger, self.message, self.deliver,
+                              check_probe=lambda: 'queue_stalled')
+        self.message.ack_sync.assert_awaited_once()
+        self.assertEqual(self.client.receipt.await_args_list,
+                         [call(self.message_id, 'delivered'), call(self.message_id, 'acked')])
+        [held] = self.ledger.pending('east')
+        self.assertEqual(held['check_step'], 'queue_stalled')
+        self.client.queue_stalled_v1 = False
+        await recover_acks(self.client, self.ledger, (TimeoutError,))
+        self.assertEqual(self.client.request.await_args_list, [
+            call('ctl.check_result', terminal), call('ctl.check_result', dict(terminal, step='no_reply')),
+        ])
+        self.deliver.assert_not_called()
+
     async def test_missing_instructions_reported_after_delivered_and_ack(self):
         steps = []
         self.client.receipt.side_effect = lambda _id, state: steps.append(state)
