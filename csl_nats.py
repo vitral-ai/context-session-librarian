@@ -573,6 +573,10 @@ class Client:
         raise OSError('No configured NATS broker answered the control hello')
 
     async def request(self, operation, body, *, headers=None, timeout=12):
+        if operation in ('ctl.unread', 'ctl.history', 'ctl.latest', 'ctl.delivery_status',
+                         'ctl.hierarchy', 'ctl.receipt', 'ctl.status', 'ctl.channels',
+                         'ctl.pairs', 'ctl.settle', 'ctl.admin'):
+            headers = {**(headers or {}), 'CSL-Deadline': str(int((time.time() + timeout) * 1000))}
         message = await self.connection.request(
             f'{self.root}.{operation}.{self.agent}', encode(body).encode('utf-8'), headers=headers, timeout=timeout,
         )

@@ -41,11 +41,15 @@ func stateKeys(ctx context.Context, kv jetstream.KeyValue, filter string) ([]str
 	}
 	defer list.Stop()
 	var keys []string
-	for key := range list.Keys() {
-		keys = append(keys, key)
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case key, open := <-list.Keys():
+			if !open {
+				return keys, ctx.Err()
+			}
+			keys = append(keys, key)
+		}
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return keys, nil
 }

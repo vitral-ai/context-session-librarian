@@ -95,11 +95,21 @@ func sortMessageEntries(entries []messageEntry) {
 }
 
 func (s *Service) pendingUrgent(ctx context.Context) (map[string]int, error) {
-	entries, err := s.messages(ctx)
+	entries, ready, err := s.indexedMessages(ctx, urgentMessages)
 	if err != nil {
 		return nil, err
 	}
 	pending := make(map[string]int)
+	if ready {
+		for _, entry := range entries {
+			pending[entry.record.Envelope.To]++
+		}
+		return pending, nil
+	}
+	entries, err = s.messages(ctx)
+	if err != nil {
+		return nil, err
+	}
 	for _, entry := range entries {
 		envelope := entry.record.Envelope
 		if envelope.Urgency != "urgent" {
@@ -189,9 +199,15 @@ func (s *Service) unread(ctx context.Context, caller string, body []byte) (any, 
 	if !isRegisteredName(request.With) || request.With == caller {
 		return nil, invalid("unread requires a distinct peer")
 	}
-	entries, err := s.messages(ctx)
+	entries, ready, err := s.indexedMessages(ctx, unreadMessages, messageDirection{request.With, caller})
 	if err != nil {
 		return nil, err
+	}
+	if !ready {
+		entries, err = s.messages(ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
 	var unread []historyRecord
 	for _, entry := range entries {
@@ -199,16 +215,19 @@ func (s *Service) unread(ctx context.Context, caller string, body []byte) (any, 
 		if envelope.From != request.With || envelope.To != caller {
 			continue
 		}
-		state, _, err := readState[messageState](ctx, s.state, "msg."+envelope.ID)
-		if errors.Is(err, jetstream.ErrKeyNotFound) {
-			continue
+		if !ready {
+			state, _, err := readState[messageState](ctx, s.state, "msg."+envelope.ID)
+			if errors.Is(err, jetstream.ErrKeyNotFound) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			if !unreadState(state.State) || entry.record.SettleCreator != "" && entry.record.Sequence == 0 {
+				continue
+			}
 		}
-		if err != nil {
-			return nil, err
-		}
-		if state.State == "queued" || state.State == "delivered" || state.State == "woken" {
-			unread = append(unread, historyRecord{historyEntry: historyEntry{Envelope: envelope}, acceptedAt: entry.record.AcceptedAt})
-		}
+		unread = append(unread, historyRecord{historyEntry: historyEntry{Envelope: envelope}, acceptedAt: entry.record.AcceptedAt})
 	}
 	slices.SortFunc(unread, compareHistoryRecords)
 	ids := make([]string, min(maxUnreadIDs, len(unread)))
@@ -418,6 +437,9 @@ func (s *Service) historyRecords(ctx context.Context, caller, peer, id string) (
 	matches := make([]historyRecord, 0)
 	liveIDs := make(map[string]bool, len(live))
 	for _, item := range live {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		record := item.record
 		liveIDs[record.Envelope.ID] = true
 		if historyMatches(record.Envelope, caller, peer, id) {

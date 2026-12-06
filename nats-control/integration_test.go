@@ -1291,6 +1291,10 @@ func TestOperatorMode(t *testing.T) {
 	verifyQueuedRevocations(t, ctx, service, owner)
 
 	t.Run("CoordinatedPairs", func(t *testing.T) {
+		if err := service.BackfillMessageIndexes(ctx); err != nil {
+			t.Fatal(err)
+		}
+		defer service.messageIndex.invalidate()
 		pairSender := register("pair-worker-a", "worker")
 		pairRecipient := register("pair-worker-b", "worker")
 		for _, name := range []string{"pair-worker-a", "pair-worker-b"} {
@@ -4392,6 +4396,10 @@ func TestOperatorMode(t *testing.T) {
 		}
 	})
 	t.Run("CommsChannelSettle", func(t *testing.T) {
+		if err := service.BackfillMessageIndexes(ctx); err != nil {
+			t.Fatal(err)
+		}
+		defer service.messageIndex.invalidate()
 		service.mu.Lock()
 		verify, previousClock := service.config.VerifyPairs, service.clock
 		service.config.VerifyPairs = func(context.Context, []PairReadback) error { return nil }

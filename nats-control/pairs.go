@@ -247,7 +247,7 @@ func (s *Service) applyPairDecision(ctx context.Context, caller, creator, actor 
 	if err := writeState(ctx, s.state, gate, false, gateRevision); err != nil {
 		return nil, err
 	}
-	entries, err := s.messages(ctx)
+	entries, err := s.heldMessages(ctx, request.A, request.B)
 	if err != nil {
 		return nil, err
 	}

@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -66,6 +67,7 @@ type Service struct {
 	revocationHelperMu sync.Mutex
 	enrollmentMu       sync.Mutex
 	hierarchyAnnounced uint64
+	messageIndex       *messagePairIndex
 	leaseClock         func() (leaseStamp, error)
 }
 
@@ -97,7 +99,7 @@ func Open(ctx context.Context, conn *nats.Conn, config Config) (*Service, error)
 		return nil, fmt.Errorf("open CSL_FILES: %w", err)
 	}
 	return &Service{config: config, conn: conn, js: js, state: kv, stream: stream, files: files, clock: time.Now,
-		revocationWake: make(chan struct{}, 1), readSlots: make(chan struct{}, 2)}, nil
+		revocationWake: make(chan struct{}, 1), readSlots: make(chan struct{}, 2), messageIndex: newMessagePairIndex()}, nil
 }
 
 type apiError struct {
@@ -212,6 +214,18 @@ func (s *Service) Subscribe() ([]*nats.Subscription, error) {
 // subscribes ctl.*.* without a queue group, so it must stay silent on this verb.
 const secretsVerb = "secrets"
 
+// A NATS reply inbox does not expose requester cancellation to responders.
+// Honor its optional deadline, capped at the server's existing budget.
+func controlRequestContext(msg *nats.Msg, budget time.Duration) (context.Context, context.CancelFunc) {
+	deadline := time.Now().Add(budget)
+	if millis, err := strconv.ParseInt(msg.Header.Get("CSL-Deadline"), 10, 64); err == nil {
+		if requested := time.UnixMilli(millis); requested.Before(deadline) {
+			deadline = requested
+		}
+	}
+	return context.WithDeadline(context.Background(), deadline)
+}
+
 func (s *Service) handleControl(msg *nats.Msg) {
 	tokens := strings.Split(msg.Subject, ".")
 	caller, verb := tokens[4], tokens[3]
@@ -239,7 +253,7 @@ func (s *Service) handleControl(msg *nats.Msg) {
 		if json.Unmarshal(msg.Data, &request) == nil {
 			if isInspection(request.Action) {
 				go func() {
-					ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+					ctx, cancel := controlRequestContext(msg, 45*time.Second)
 					defer cancel()
 					result, err := s.runInspection(ctx, request.Action, msg.Data)
 					s.respond(msg, request.Action, result, err)
@@ -263,12 +277,16 @@ func (s *Service) handleControl(msg *nats.Msg) {
 			}
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := controlRequestContext(msg, timeout)
 	defer cancel()
 	started := time.Now()
 	s.mu.Lock()
 	acquired := time.Now()
-	response, err := s.control(ctx, caller, verb, msg.Data)
+	var response any
+	err := ctx.Err()
+	if err == nil {
+		response, err = s.control(ctx, caller, verb, msg.Data)
+	}
 	s.mu.Unlock()
 	if elapsed := time.Since(started); elapsed >= time.Second {
 		s.config.Logger.Info("slow control request", "tenant", s.config.Tenant, "operation", verb,
@@ -279,7 +297,11 @@ func (s *Service) handleControl(msg *nats.Msg) {
 
 func (s *Service) handleConversationRead(msg *nats.Msg, caller, verb string) {
 	defer func() { <-s.readSlots }()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	budget := 10 * time.Second
+	if verb == "unread" {
+		budget = time.Second
+	}
+	ctx, cancel := controlRequestContext(msg, budget)
 	defer cancel()
 	started := time.Now()
 	defer func() {

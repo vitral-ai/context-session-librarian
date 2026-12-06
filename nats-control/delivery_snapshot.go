@@ -48,6 +48,9 @@ func (s *Service) collectDeliverySnapshot(ctx context.Context) (*deliverySnapsho
 		messages: make(map[string]messageEntry), receipts: make(map[string]jetstream.KeyValueEntry),
 	}
 	err = s.visitStateSnapshot(ctx, []string{"message.*", "msg.*"}, snapshot.add, jetstream.IgnoreDeletes())
+	if err == nil && s.messageIndex != nil {
+		s.messageIndex.prune(snapshot)
+	}
 	return snapshot, err
 }
 
