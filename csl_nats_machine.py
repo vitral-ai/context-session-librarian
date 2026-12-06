@@ -1018,8 +1018,8 @@ class Machine:
             mailbox = Path(previous['mailbox_home']).expanduser() if previous else self.mailbox_dir / name
             endpoint.update(claude_config=str(profile), mailbox_home=str(mailbox))
         else:
-            thread = self.connector.ready().call('thread/read', {'threadId': session}, timeout=1)['thread']
-            if thread.get('id') != session or thread['status']['type'] not in ('idle', 'active'):
+            self.step = 'native_attachment'
+            if not self.connector.attach_loaded_thread(session):
                 return {'state': 'failed', 'step': 'native_thread_not_loaded'}
         self.step = 'receiver_stop'
         self.receivers.stop(name)
@@ -1027,13 +1027,6 @@ class Machine:
         write_private(credentials, credential)
         self.save_change(action, name, endpoint)
         self.complete_change(action, name, endpoint)
-        if cli == 'codex':
-            self.step = 'native_attachment'
-            with self.connector.changed:
-                attached = self.connector.changed.wait_for(
-                    lambda: session in (self.connector.attached_threads or ()), timeout=3)
-            if not attached:
-                return {'state': 'failed', 'step': self.step}
         self.step = 'receiver_ready'
         settings = config(self.receivers.path, excluded_agents=set(raw['agents']) - {name})
         ready = self.receivers.start(settings, name, settings['agents'][name])
