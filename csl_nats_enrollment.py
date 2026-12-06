@@ -106,7 +106,9 @@ async def with_owner(path, credentials, operation):
         client = None
         try:
             client = await Client.connect(settings, 'owner', server=server)
-            await client.request('ctl.admin', {'action': 'versions'})
+            versions = await client.request('ctl.admin', {'action': 'versions'})
+            client.comms_channels_v1 = versions.get('comms_channels_v1') is True
+            client.comms_channel_requests_v1 = versions.get('comms_channel_requests_v1') is True
         except (Error, OSError):
             if client is not None:
                 await close_best_effort(client.connection)
