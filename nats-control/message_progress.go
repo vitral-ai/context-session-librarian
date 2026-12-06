@@ -138,7 +138,7 @@ func (s *Service) noticeQueued(ctx context.Context, entries []messageEntry, now 
 	enabled := make(map[string]bool)
 	published := make(map[uint64]time.Time)
 	sessions := make(map[string]PairSession)
-	return s.visitQueuedReceipts(ctx, snapshot, candidates, func(entry jetstream.KeyValueEntry) error {
+	visit := func(entry jetstream.KeyValueEntry) error {
 		id := strings.TrimPrefix(entry.Key(), "msg.")
 		record, found := candidates[id]
 		if !found {
@@ -207,5 +207,20 @@ func (s *Service) noticeQueued(ctx context.Context, entries []messageEntry, now 
 		body := fmt.Sprintf("Message %s not delivered to %s for 10 min; its adapter may be down.", id, env.To)
 		notice := serviceEnvelope(stableID("queued-notice."+id), env.From, "system", body, now)
 		return s.recordServiceMessage(ctx, notice)
+	}
+	if snapshot != nil {
+		return s.visitQueuedReceipts(ctx, snapshot, candidates, visit)
+	}
+	return s.visitQueuedReceipts(ctx, nil, candidates, func(entry jetstream.KeyValueEntry) error {
+		id := strings.TrimPrefix(entry.Key(), "msg.")
+		return s.withDeliveryLock(ctx, "delivery_notice_commit", func() error {
+			if !s.messageIndex.noticeCurrent(id, candidates[id], entry.Revision()) {
+				return nil
+			}
+			// Session state and active identity can change between commits.
+			clear(sessions)
+			clear(enabled)
+			return visit(entry)
+		})
 	})
 }

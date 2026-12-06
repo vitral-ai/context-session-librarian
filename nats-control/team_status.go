@@ -46,24 +46,7 @@ func later(a, b time.Time) time.Time {
 	return a
 }
 
-func (s *Service) teamStatus(ctx context.Context, entries []messageEntry, groups map[string][]messageEntry, now time.Time) ([]string, error) {
-	agents := make(map[string]Agent)
-	var workers []teamWorker
-	err := s.visitSnapshot(ctx, "agent.*", func(entry jetstream.KeyValueEntry) error {
-		var agent Agent
-		if err := json.Unmarshal(entry.Value(), &agent); err != nil {
-			return err
-		}
-		name := strings.TrimPrefix(entry.Key(), "agent.")
-		agents[name] = agent
-		if agent.Role == "worker" && len(agent.Coordinators) != 0 {
-			workers = append(workers, teamWorker{name, agent, entry.Revision()})
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
+func (s *Service) deliveryActivity(ctx context.Context, now time.Time) (map[string]time.Time, error) {
 	broker := s.stream.ListConsumers(ctx)
 	activity := make(map[string]time.Time)
 	for info := range broker.Info() {
@@ -84,25 +67,70 @@ func (s *Service) teamStatus(ctx context.Context, entries []messageEntry, groups
 	if err := broker.Err(); err != nil {
 		return nil, err
 	}
-	expectations := make(map[string]teamExpectation)
-	if err := s.visitSnapshot(ctx, "team-expect.*.*", func(entry jetstream.KeyValueEntry) error {
-		var expectation teamExpectation
-		if err := json.Unmarshal(entry.Value(), &expectation); err != nil {
+	return activity, nil
+}
+
+func (s *Service) teamReportSnapshot(ctx context.Context) (map[string]teamReport, error) {
+	reports := make(map[string]teamReport)
+	err := s.visitSnapshot(ctx, "team-report.*", func(entry jetstream.KeyValueEntry) error {
+		var report teamReport
+		if err := json.Unmarshal(entry.Value(), &report); err != nil {
 			return err
 		}
-		expectations[entry.Key()] = expectation
+		reports[strings.TrimPrefix(entry.Key(), "team-report.")] = report
 		return nil
-	}); err != nil {
+	})
+	return reports, err
+}
+
+func (s *Service) teamStatus(ctx context.Context, entries []messageEntry, groups map[string][]messageEntry, now time.Time) ([]string, error) {
+	activity, err := s.deliveryActivity(ctx, now)
+	if err != nil {
+		return nil, err
+	}
+	return s.teamStatusWithActivity(ctx, entries, groups, now, activity)
+}
+
+func (s *Service) teamStatusWithActivity(ctx context.Context, entries []messageEntry, groups map[string][]messageEntry,
+	now time.Time, activity map[string]time.Time) ([]string, error) {
+	agents := make(map[string]Agent)
+	var workers []teamWorker
+	blocked := make(map[string]bool)
+	expectations := make(map[string]teamExpectation)
+	err := s.visitStateSnapshot(ctx, []string{"agent.*", "revoked.*", "team-expect.*.*"}, func(entry jetstream.KeyValueEntry) error {
+		kind, name, _ := strings.Cut(entry.Key(), ".")
+		switch kind {
+		case "agent":
+			var agent Agent
+			if err := json.Unmarshal(entry.Value(), &agent); err != nil {
+				return err
+			}
+			agents[name] = agent
+			if agent.Role == "worker" && len(agent.Coordinators) != 0 {
+				workers = append(workers, teamWorker{name, agent, entry.Revision()})
+			}
+		case "revoked":
+			var value revocation
+			if err := json.Unmarshal(entry.Value(), &value); err != nil {
+				return err
+			}
+			blocked[name] = value.Blocked
+		case "team-expect":
+			var expectation teamExpectation
+			if err := json.Unmarshal(entry.Value(), &expectation); err != nil {
+				return err
+			}
+			expectations[entry.Key()] = expectation
+		}
+		return nil
+	}, jetstream.IgnoreDeletes())
+	if err != nil {
 		return nil, err
 	}
 	teams := make(map[string][]teamWorker)
 	member := make(map[[2]string]bool)
 	for _, worker := range workers {
-		active, err := s.deliveryAgent(ctx, worker.name)
-		if err != nil {
-			return nil, err
-		}
-		if !active {
+		if blocked[worker.name] || !isRegisteredName(worker.name) || !worker.agent.conversational() {
 			continue
 		}
 		agent := worker.agent
@@ -200,7 +228,8 @@ func (s *Service) teamStatus(ctx context.Context, entries []messageEntry, groups
 		}
 		for _, worker := range team {
 			sent := lastSent[[2]string{worker.name, name}]
-			if sent.Envelope.ID != "" && !replied[[3]string{worker.name, name, sent.Envelope.ID}] {
+			if sent.Envelope.ID != "" && !replied[[3]string{worker.name, name, sent.Envelope.ID}] &&
+				!s.messageIndex.hasPublished(stableID("team.waiting."+name+"."+worker.name+"."+sent.Envelope.ID)) {
 				last := newTeamMessage(sent)
 				if err := s.notifyTeamWaiting(ctx, worker.name, name, worker.agent, last, now); err != nil {
 					return nil, err

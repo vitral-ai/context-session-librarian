@@ -105,18 +105,27 @@ func (s *Service) deliveryEntries(ctx context.Context, snapshot *deliverySnapsho
 }
 
 func (s *Service) visitQueuedReceipts(ctx context.Context, snapshot *deliverySnapshot, candidates map[string]messageRecord, visit func(jetstream.KeyValueEntry) error) error {
-	if snapshot == nil {
-		return s.visitSnapshot(ctx, "msg.*", visit)
-	}
-	// Pick up receipt writes made since the scan, including changes earlier in
-	// this tick. Holds, expiry and notices use the refreshed revision under mu.
-	if err := s.refreshDeliverySnapshot(ctx, snapshot, "msg.*"); err != nil {
-		return err
-	}
 	entries := make([]jetstream.KeyValueEntry, 0, len(candidates))
-	for id := range candidates {
-		if entry, ok := snapshot.receipts[id]; ok {
+	if snapshot == nil {
+		for id := range candidates {
+			entry, err := s.state.Get(ctx, "msg."+id)
+			if errors.Is(err, jetstream.ErrKeyNotFound) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
 			entries = append(entries, entry)
+		}
+	} else {
+		// The reference snapshot is used by the integration tests.
+		if err := s.refreshDeliverySnapshot(ctx, snapshot, "msg.*"); err != nil {
+			return err
+		}
+		for id := range candidates {
+			if entry, ok := snapshot.receipts[id]; ok {
+				entries = append(entries, entry)
+			}
 		}
 	}
 	slices.SortFunc(entries, func(a, b jetstream.KeyValueEntry) int {

@@ -99,21 +99,35 @@ func hierarchyText(value string, limit int) bool {
 		})
 }
 
-func (s *Service) hierarchy(ctx context.Context, body []byte) (any, error) {
-	var request struct {
-		Revision uint64 `json:"revision,omitempty"`
-		Offset   int    `json:"offset,omitempty"`
-	}
+type hierarchyRequest struct {
+	Revision uint64 `json:"revision,omitempty"`
+	Offset   int    `json:"offset,omitempty"`
+}
+
+func parseHierarchyRequest(body []byte) (hierarchyRequest, error) {
+	var request hierarchyRequest
 	if err := decode(body, &request); err != nil {
-		return nil, err
+		return request, err
 	}
 	if request.Offset < 0 || (request.Offset != 0 && request.Revision == 0) {
-		return nil, invalid("hierarchy offset requires a revision and must be nonnegative")
+		return request, invalid("hierarchy offset requires a revision and must be nonnegative")
+	}
+	return request, nil
+}
+
+func (s *Service) hierarchy(ctx context.Context, body []byte) (any, error) {
+	request, err := parseHierarchyRequest(body)
+	if err != nil {
+		return nil, err
 	}
 	markdown, revision, err := s.currentHierarchy(ctx)
 	if err != nil {
 		return nil, err
 	}
+	return s.hierarchyResponse(request, markdown, revision)
+}
+
+func (s *Service) hierarchyResponse(request hierarchyRequest, markdown string, revision uint64) (any, error) {
 	if revision == 0 {
 		return nil, missing("hierarchy has not been published")
 	}
@@ -126,24 +140,73 @@ func (s *Service) hierarchy(ctx context.Context, body []byte) (any, error) {
 	return hierarchyPage(markdown, revision, request.Offset, int(min(maxHierarchy, s.conn.MaxPayload())))
 }
 
-func (s *Service) refreshHierarchy(ctx context.Context) error {
-	_, _, err := s.currentHierarchy(ctx)
-	return err
+type preparedHierarchy struct {
+	watermark uint64
+	fenced    bool
+	agents    map[string]Agent
+	markdown  string
 }
 
-func (s *Service) currentHierarchy(ctx context.Context) (string, uint64, error) {
-	policy, _, err := readState[hierarchyPolicy](ctx, s.state, delegationsKey)
-	if errors.Is(err, jetstream.ErrKeyNotFound) {
-		return "", 0, nil
+func (s *Service) hierarchyWatermark(ctx context.Context) (uint64, bool, error) {
+	status, err := s.state.Status(ctx)
+	if err != nil {
+		return 0, false, err
 	}
+	bucket, ok := status.(*jetstream.KeyValueBucketStatus)
+	if !ok {
+		return 0, false, nil
+	}
+	return bucket.StreamInfo().State.LastSeq, true, nil
+}
+
+func (s *Service) prepareHierarchy(ctx context.Context) (preparedHierarchy, error) {
+	var plan preparedHierarchy
+	var err error
+	plan.watermark, plan.fenced, err = s.hierarchyWatermark(ctx)
+	if err != nil {
+		return plan, err
+	}
+	plan.agents, plan.markdown, err = s.hierarchyContents(ctx)
+	return plan, err
+}
+
+// Publish a precomputed document only if the snapshot has survived every KV
+// write since preparation. On contention rebuild under the writer lock.
+func (s *Service) commitHierarchy(ctx context.Context, plan preparedHierarchy) (string, uint64, error) {
+	watermark, fenced, err := s.hierarchyWatermark(ctx)
 	if err != nil {
 		return "", 0, err
+	}
+	if !fenced || !plan.fenced || watermark != plan.watermark {
+		return s.currentHierarchy(ctx)
+	}
+	if plan.agents == nil {
+		return "", 0, nil
+	}
+	revision, err := s.publishHierarchy(ctx, plan.agents, plan.markdown)
+	return plan.markdown, revision, err
+}
+
+func (s *Service) hierarchyContents(ctx context.Context) (map[string]Agent, string, error) {
+	policy, _, err := readState[hierarchyPolicy](ctx, s.state, delegationsKey)
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		return nil, "", nil
+	}
+	if err != nil {
+		return nil, "", err
 	}
 	agents, err := s.hierarchyRoster(ctx)
 	if err != nil {
+		return nil, "", err
+	}
+	return agents, renderHierarchy(policy, agents), nil
+}
+
+func (s *Service) currentHierarchy(ctx context.Context) (string, uint64, error) {
+	agents, markdown, err := s.hierarchyContents(ctx)
+	if err != nil || agents == nil {
 		return "", 0, err
 	}
-	markdown := renderHierarchy(policy, agents)
 	revision, err := s.publishHierarchy(ctx, agents, markdown)
 	return markdown, revision, err
 }
@@ -192,28 +255,31 @@ func hierarchyPage(markdown string, revision uint64, offset, limit int) (hierarc
 
 func (s *Service) hierarchyRoster(ctx context.Context) (map[string]Agent, error) {
 	agents := map[string]Agent{}
-	err := s.visitSnapshot(ctx, "agent.*", func(entry jetstream.KeyValueEntry) error {
-		var agent Agent
-		if err := json.Unmarshal(entry.Value(), &agent); err != nil {
-			return err
+	blocked := map[string]bool{}
+	err := s.visitStateSnapshot(ctx, []string{"agent.*", "revoked.*"}, func(entry jetstream.KeyValueEntry) error {
+		kind, name, _ := strings.Cut(entry.Key(), ".")
+		if kind == "agent" {
+			var agent Agent
+			if err := json.Unmarshal(entry.Value(), &agent); err != nil {
+				return err
+			}
+			agents[name] = agent
+		} else {
+			var record revocation
+			if err := json.Unmarshal(entry.Value(), &record); err != nil {
+				return err
+			}
+			blocked[name] = record.Blocked
 		}
-		agents[strings.TrimPrefix(entry.Key(), "agent.")] = agent
 		return nil
-	})
+	}, jetstream.IgnoreDeletes())
 	if err != nil {
 		return nil, err
 	}
-	if err := s.visitSnapshot(ctx, "revoked.*", func(entry jetstream.KeyValueEntry) error {
-		var record revocation
-		if err := json.Unmarshal(entry.Value(), &record); err != nil {
-			return err
+	for name, isBlocked := range blocked {
+		if isBlocked {
+			delete(agents, name)
 		}
-		if record.Blocked {
-			delete(agents, strings.TrimPrefix(entry.Key(), "revoked."))
-		}
-		return nil
-	}); err != nil {
-		return nil, err
 	}
 	return agents, nil
 }

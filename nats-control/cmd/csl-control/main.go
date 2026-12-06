@@ -294,7 +294,6 @@ func run() (string, error) {
 				slog.Error("control machine telemetry failed", "tenant", *tenant, "error", err)
 			}
 		}
-		runWork(service.BackfillMessageIndexes)
 		runWork(service.Tick)
 	}
 	runMinute()

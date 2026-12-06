@@ -153,14 +153,14 @@ func (s *Service) advanceHeldPairs(ctx context.Context, entries []messageEntry, 
 	})
 	confirmed := make(map[string]bool)
 	for _, entry := range held {
-		if err := s.advanceHeldPair(ctx, entry, now, confirmed); err != nil {
+		if err := s.advanceHeldPair(ctx, entry, now, confirmed, nil); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (s *Service) advanceHeldPair(ctx context.Context, entry messageEntry, now time.Time, confirmed map[string]bool) error {
+func (s *Service) advanceHeldPair(ctx context.Context, entry messageEntry, now time.Time, confirmed map[string]bool, verified map[string]uint64) error {
 	record := entry.record
 	env := record.Envelope
 	if sequence, err := s.recoverPublication(ctx, entry); err != nil || sequence != 0 {
@@ -220,7 +220,11 @@ func (s *Service) advanceHeldPair(ctx context.Context, entry messageEntry, now t
 		}
 		return s.requestPairApproval(ctx, entry, now)
 	}
-	if !confirmed[pairKey] {
+	if verified != nil && verified[pairKey] != pairRev {
+		// A newly allowed or revised grant needs its own mirror readback.
+		return nil
+	}
+	if verified == nil && !confirmed[pairKey] {
 		if err := s.config.VerifyPairs(ctx, []PairReadback{{pairKey, pairRev, true}}); err != nil {
 			return err
 		}
@@ -299,4 +303,49 @@ func (s *Service) notifyHeldDrop(ctx context.Context, record messageRecord, stat
 	notice := serviceEnvelope(stableID("held.dropped."+env.ID), env.From, "system", body, state.At)
 	notice.Urgency = "urgent"
 	return s.recordServiceMessage(ctx, notice)
+}
+
+// Scheduled releases read the mirror before taking the delivery lock, then
+// check the exact same grant revision when committing each original.
+func (s *Service) advanceIndexedPairHolds(ctx context.Context, entries []messageEntry, now time.Time) error {
+	if s.config.VerifyPairs == nil {
+		return nil
+	}
+	var held []messageEntry
+	for _, entry := range entries {
+		if !entry.record.HeldUntil.IsZero() {
+			held = append(held, entry)
+		}
+	}
+	slices.SortStableFunc(held, func(a, b messageEntry) int {
+		return a.record.Envelope.CreatedAt.Compare(b.record.Envelope.CreatedAt)
+	})
+	verified := make(map[string]uint64)
+	checked := make(map[string]bool)
+	for _, entry := range held {
+		env := entry.record.Envelope
+		key := "pair." + env.From + "." + env.To
+		if !checked[key] && now.Before(entry.record.HeldUntil) {
+			checked[key] = true
+			allowed, revision, pending, err := s.pairAllowed(ctx, env.From, env.To)
+			if err != nil {
+				return err
+			}
+			if allowed && !pending {
+				if err := s.config.VerifyPairs(ctx, []PairReadback{{key, revision, true}}); err != nil {
+					return err
+				}
+				verified[key] = revision
+			}
+		}
+		if err := s.withDeliveryLock(ctx, "delivery_pair_hold_commit", func() error {
+			if !s.messageIndex.deliveryRowCurrent(entry) {
+				return nil
+			}
+			return s.advanceHeldPair(ctx, entry, now, nil, verified)
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }

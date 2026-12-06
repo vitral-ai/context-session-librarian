@@ -2,6 +2,7 @@ package control
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -90,24 +91,18 @@ func (s *Service) holdForEnvelope(ctx context.Context, env Envelope) (channelHol
 }
 
 func (s *Service) channelHolds(ctx context.Context, creator string) (map[string]channelHold, error) {
-	keys, err := stateKeys(ctx, s.state, "channel-hold.*.*")
-	if err != nil {
-		return nil, err
-	}
-	holds := make(map[string]channelHold, len(keys))
-	for _, key := range keys {
-		hold, _, err := readState[channelHold](ctx, s.state, key)
-		if errors.Is(err, jetstream.ErrKeyNotFound) {
-			continue
-		}
-		if err != nil {
-			return nil, err
+	holds := make(map[string]channelHold)
+	err := s.visitSnapshot(ctx, "channel-hold.*.*", func(entry jetstream.KeyValueEntry) error {
+		var hold channelHold
+		if err := json.Unmarshal(entry.Value(), &hold); err != nil {
+			return err
 		}
 		if creator == "" || creator == hold.Creator {
-			holds[key] = hold
+			holds[entry.Key()] = hold
 		}
-	}
-	return holds, nil
+		return nil
+	})
+	return holds, err
 }
 
 func (s *Service) settleSelection(ctx context.Context, request settleRequest, action string, holds map[string]channelHold) ([]settleChannel, error) {
@@ -305,74 +300,82 @@ func (s *Service) captureChannelBacklog(ctx context.Context, entries []messageEn
 	published := map[string]bool{}
 	for _, entry := range entries {
 		env := entry.record.Envelope
-		if env.Kind != "digest" {
-			continue
-		}
-		relevant := slices.ContainsFunc(env.Items, func(item Envelope) bool {
-			return eligibleForChannelHold(item) && holds[holdKey(item.From, item.To)].Creator != ""
-		})
-		if !relevant {
-			continue
-		}
-		sequence := entry.record.Sequence
-		if sequence == 0 {
-			var err error
-			sequence, err = s.recoverPublication(ctx, entry)
-			if err != nil {
+		if env.Kind == "digest" && slices.ContainsFunc(env.Items, func(item Envelope) bool { return heldByChannel(item, holds) }) {
+			if err := s.captureSettledDigest(ctx, entry, published); err != nil {
 				return err
-			}
-			if sequence == 0 {
-				if err := s.ensureMessageState(ctx, entry.record); err != nil {
-					return err
-				}
-				if err := s.markDropped(ctx, env.ID, s.clock().UTC()); err != nil {
-					return err
-				}
-			}
-		}
-		if sequence != 0 {
-			for _, item := range env.Items {
-				published[item.ID] = true
 			}
 		}
 	}
 	for i := range entries {
 		entry := &entries[i]
-		record, env := &entry.record, entry.record.Envelope
-		hold := holds[holdKey(env.From, env.To)]
-		if hold.Creator == "" || !eligibleForChannelHold(env) || record.Sequence != 0 ||
-			record.SettleCreator != "" || !record.HeldUntil.IsZero() || published[env.ID] {
-			continue
-		}
-		if sequence, err := s.recoverPublication(ctx, *entry); err != nil {
-			return err
-		} else if sequence != 0 {
-			record.Sequence = sequence
-			continue
-		}
-		state, stateRevision, err := readState[messageState](ctx, s.state, "msg."+env.ID)
-		if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+		env := entry.record.Envelope
+		if err := s.captureSettledOriginal(ctx, entry, holds[holdKey(env.From, env.To)], published); err != nil {
 			return err
 		}
-		if state.State == "dropped" || state.State == "refused" {
-			continue
-		}
-		if err := s.pinSettledFiles(ctx, env); err != nil {
-			return err
-		}
-		if stateRevision != 0 {
-			if _, err := s.writeExpiring(ctx, "msg."+env.ID, state, stateRevision, 0); err != nil {
-				return err
-			}
-		}
-		record.SettleCreator, record.SettleSince, record.ReadyAt = hold.Creator, hold.SettledAt, settledReadyAt
-		entry.revision, err = s.writeExpiring(ctx, "message."+env.ID, *record, entry.revision, 0)
+	}
+	return nil
+}
+
+func (s *Service) captureSettledDigest(ctx context.Context, entry messageEntry, published map[string]bool) error {
+	env := entry.record.Envelope
+	sequence := entry.record.Sequence
+	if sequence == 0 {
+		var err error
+		sequence, err = s.recoverPublication(ctx, entry)
 		if err != nil {
 			return err
 		}
-		if err := s.ensureMessageState(ctx, *record); err != nil {
+		if sequence == 0 {
+			if err := s.ensureMessageState(ctx, entry.record); err != nil {
+				return err
+			}
+			if err := s.markDropped(ctx, env.ID, s.clock().UTC()); err != nil {
+				return err
+			}
+		}
+	}
+	if sequence != 0 {
+		for _, item := range env.Items {
+			published[item.ID] = true
+		}
+	}
+	return nil
+}
+
+func (s *Service) captureSettledOriginal(ctx context.Context, entry *messageEntry, hold channelHold, published map[string]bool) error {
+	record, env := &entry.record, entry.record.Envelope
+	if hold.Creator == "" || !eligibleForChannelHold(env) || record.Sequence != 0 ||
+		record.SettleCreator != "" || !record.HeldUntil.IsZero() || published[env.ID] {
+		return nil
+	}
+	if sequence, err := s.recoverPublication(ctx, *entry); err != nil {
+		return err
+	} else if sequence != 0 {
+		record.Sequence = sequence
+		return nil
+	}
+	state, stateRevision, err := readState[messageState](ctx, s.state, "msg."+env.ID)
+	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+		return err
+	}
+	if state.State == "dropped" || state.State == "refused" {
+		return nil
+	}
+	if err := s.pinSettledFiles(ctx, env); err != nil {
+		return err
+	}
+	if stateRevision != 0 {
+		if _, err := s.writeExpiring(ctx, "msg."+env.ID, state, stateRevision, 0); err != nil {
 			return err
 		}
+	}
+	record.SettleCreator, record.SettleSince, record.ReadyAt = hold.Creator, hold.SettledAt, settledReadyAt
+	entry.revision, err = s.writeExpiring(ctx, "message."+env.ID, *record, entry.revision, 0)
+	if err != nil {
+		return err
+	}
+	if err := s.ensureMessageState(ctx, *record); err != nil {
+		return err
 	}
 	return nil
 }
