@@ -37,6 +37,11 @@ jobs:
         run: python -m unittest discover -s tests -p test_sync_host_binding.py -v
       - name: Verify native watcher mutation serialization
         run: python -m unittest discover -s tests -p test_sync_mutation.py -v
+      - name: Verify observational state, target eligibility and cancellation
+        run: |
+          python -m unittest discover -s tests -p test_sync_observe.py -v
+          python -m unittest discover -s tests -p test_sync_preflight.py -v
+          python -m unittest discover -s tests -p test_sync_cancel.py -v
       - name: Verify retired native return, held conflicts and crash recovery
         run: python -m unittest discover -s tests -p test_sync_return.py -v
       - name: Preserve synced checkpoints while the Host holds the native lock
@@ -64,6 +69,11 @@ jobs:
         run: python -m unittest discover -s tests -p test_sync_host_binding.py -v
       - name: Verify native watcher mutation serialization
         run: python -m unittest discover -s tests -p test_sync_mutation.py -v
+      - name: Verify observational state, target eligibility and cancellation
+        run: |
+          python -m unittest discover -s tests -p test_sync_observe.py -v
+          python -m unittest discover -s tests -p test_sync_preflight.py -v
+          python -m unittest discover -s tests -p test_sync_cancel.py -v
       - name: Verify retired native return, held conflicts and crash recovery
         run: python -m unittest discover -s tests -p test_sync_return.py -v
       - name: Verify Claude transfer and explicit same-ID import paths
