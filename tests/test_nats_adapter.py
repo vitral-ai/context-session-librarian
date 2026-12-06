@@ -118,6 +118,43 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.calls, ['delivered', 'broker ACK', 'acked'])
         self.assertEqual(pending.messages, {})
 
+    async def test_codex_old_thread_fence_keeps_first_frame_and_settles_second(self):
+        native, _ = self.dual_transport()
+        old_id, old_thread = str(uuid.uuid4()), str(uuid.uuid4())
+        old_envelope = {'v': 1, 'id': old_id, 'from': 'bob', 'to': 'alice',
+                        'body': 'Old thread item', 'kind': 'message'}
+        old_frame = SimpleNamespace(subject=self.message.subject,
+                                    reply='$JS.ACK.CSL_MSG.agent-alice.2.41.1.1234.0',
+                                    data=encode(old_envelope).encode())
+        old_ledger = Ledger(self.store, 'vi', 'alice', old_thread)
+        with self.store.transaction() as db:
+            db.execute("UPDATE agents SET thread=? WHERE name='alice'", (old_thread,))
+            self.store.reserve(NATIVE_PEER, {'id': old_id, 'op': 'followup', 'target': 'alice'},
+                               transaction=db)
+            db.execute("UPDATE agents SET thread=? WHERE name='alice'", (self.thread,))
+        self.store.operation(old_id, 'uncertain', {'state': 'uncertain'})
+        fingerprint = delivery_fingerprint(old_envelope)
+        original_handoff = dict(old_ledger.handoff(old_id, fingerprint, [old_id]))
+        original_operation = self.store.native_operation(old_id, old_thread)
+
+        pending = CodexPending()
+        self.connection.publish = AsyncMock()
+        pending.bind(self.client)
+        self.client.request = AsyncMock(return_value={'expired': [], 'busy': []})
+        deliver = partial(deliver_codex, native, self.thread, config_path=self.config_path)
+        for frame in (old_frame, self.message):
+            self.assertFalse(await receive_one(self.client, self.ledger, frame, deliver, defer=pending.hold))
+        await pending.settle(self.client, self.ledger, deliver, None, lambda: None,
+                             (BridgeError,), lambda: False, recover=partial(deliver, recover_only=True))
+
+        self.assertEqual(list(pending.messages), [old_id])
+        native.invoke.assert_called_once()
+        self.assertEqual(native.invoke.call_args.args[1]['id'], self.id)
+        self.connection.request.assert_awaited_once_with(self.message.reply, b'+ACK', timeout=3)
+        self.assertEqual([(row['id'], row['ack_state']) for row in self.rows()], [(self.id, 'acked')])
+        self.assertEqual(self.store.native_operation(old_id, old_thread), original_operation)
+        self.assertEqual(dict(old_ledger.handoff(old_id, fingerprint)), original_handoff)
+
     async def test_codex_never_sends_old_progress_to_a_recreated_consumer(self):
         pending = CodexPending()
         self.client.consumer_created = 'old-consumer'

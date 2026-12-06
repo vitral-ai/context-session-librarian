@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 import uuid
 
 from csl_bridge_rpc import RuntimeRejected, RuntimeUnavailable
-from csl_bridge_store import BridgeError, Store, contains_findings, encode, frame_message, identifier
+from csl_bridge_store import BridgeError, NativeOperationThreadMismatch, Store, contains_findings, encode, frame_message, identifier
 import csl_nats_turns
 from csl_version import build_version
 
@@ -1362,6 +1362,8 @@ class CodexPending:
                     if not settled:
                         continue
                 self.messages.pop(message_id, None)
+            except NativeOperationThreadMismatch:
+                LOG.debug('Held Codex message %s is pinned to a different thread', message_id)
             except expected_errors:
                 if ledger.broker_confirmed(message_id, client.broker):
                     self.messages.pop(message_id, None)

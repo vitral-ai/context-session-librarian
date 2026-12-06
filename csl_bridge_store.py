@@ -22,6 +22,10 @@ class BridgeError(ValueError):
     pass
 
 
+class NativeOperationThreadMismatch(BridgeError):
+    """An existing operation is pinned to a different native thread."""
+
+
 def message_header(source, task, session=None):
     """Header for text injected into a native turn: sender name, its registered
     conversation when the peer supplied one, and the task/request ID."""
@@ -249,8 +253,10 @@ class Store:
         if not rows:
             return None
         row = rows[0]
+        if row['pinned_thread'] is None:
+            raise BridgeError('Native operation ID collision; original thread is unpinned')
         if row['pinned_thread'] != thread:
-            raise BridgeError('Native operation ID collision; original thread differs or is unpinned')
+            raise NativeOperationThreadMismatch('Native operation ID collision; original thread differs')
         row['request'] = decode(row['request'])
         row['result'] = decode(row['result']) if row['result'] else None
         return row
