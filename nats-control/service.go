@@ -34,6 +34,10 @@ type Config struct {
 	CommsJoinConn         *nats.Conn
 	EnableCommsEnrollment bool
 	RebindMachines        []string
+
+	// ProvisionIdentityMachines lists existing hosts eligible for listener migration.
+	ProvisionIdentityMachines []string
+
 	// UnprovisionedMachines have no machine adapter (today: the laptop).
 	// Only for these may the owner delegate issue a credential directly.
 	UnprovisionedMachines []string

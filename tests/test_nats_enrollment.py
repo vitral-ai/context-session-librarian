@@ -55,3 +55,23 @@ class EnrollmentTests(unittest.TestCase):
             'action': 'rebind', 'name': 'worker', 'from_machine': 'laptop',
             'machine': 'threadripper', 'thread': self.thread, 'id': operation_id,
         }, timeout=90)
+
+    def test_same_machine_owner_rebind_binds_source_and_retries_only_by_exact_id(self):
+        operation_id, old = str(uuid.uuid4()), str(uuid.uuid4())
+        argv = ['agents', 'rebind', 'worker', '--from-machine', 'laptop', '--machine', 'laptop',
+                '--from-thread', old, '--thread', self.thread, '--id', operation_id,
+                '--nats-config', str(self.path), '--owner-creds', str(self.credential)]
+        with (patch('csl_nats_enrollment.call_owner', new_callable=AsyncMock) as call,
+              redirect_stdout(io.StringIO())):
+            call.return_value = {'state': 'pending', 'step': 'rebind_commit', 'id': operation_id}
+            with self.assertRaisesRegex(SystemExit, 'Retry with the same --id'):
+                main(argv)
+            self.assertEqual(call.await_count, 1)
+            expected = {'action': 'rebind', 'name': 'worker', 'from_machine': 'laptop',
+                        'machine': 'laptop', 'from_thread': old, 'thread': self.thread, 'id': operation_id}
+            call.assert_awaited_once_with(self.path, self.credential, expected)
+            call.return_value = {'state': 'rebound', 'step': 'complete', 'id': operation_id}
+            self.assertEqual(main(argv), 0)
+            call.return_value['id'] = str(uuid.uuid4())
+            with self.assertRaisesRegex(SystemExit, 'unexpected operation ID'):
+                main(argv)

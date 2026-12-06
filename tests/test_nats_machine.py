@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
-from threading import Condition, Event
+from threading import Condition, Event, RLock
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 import uuid
@@ -81,7 +81,8 @@ class MachineTests(unittest.TestCase):
         self.launcher = Path(__file__).resolve().parents[1] / 'csl'
         self.connector = SimpleNamespace(store=self.store, agents={}, locks={}, waiters={}, ready=Mock(),
                                          client_only=False, spawn=Mock(), nats_turn_routes={},
-                                         attached_threads={self.thread}, changed=Condition())
+                                         attached_threads={self.thread}, changed=Condition(),
+                                         attach_loaded_thread=Mock(return_value=True))
         runtime = self.connector.ready.return_value
         runtime.call.return_value = {'thread': {'id': self.thread, 'status': {'type': 'idle'}}}
         self.receivers = SimpleNamespace(connector=self.connector, path=self.config, stop=Mock(), start=Mock())
@@ -123,6 +124,115 @@ class MachineTests(unittest.TestCase):
         self.assertEqual(self.store.agents(), {})
         self.assertEqual(read_private(self.config)['agents'], {})
         self.assertEqual(read_private(self.routes)['senders'], {})
+
+    def test_codex_onboard_requires_exact_attachment_before_local_changes(self):
+        self.connector.attach_loaded_thread.return_value = False
+        original = self.config.read_bytes()
+
+        self.assertEqual(self.apply('onboard', 'codex'),
+                         {'state': 'failed', 'step': 'native_thread_not_loaded'})
+        self.connector.attach_loaded_thread.assert_called_once_with(self.thread)
+        self.receivers.stop.assert_not_called()
+        self.receivers.start.assert_not_called()
+        self.assertEqual(self.config.read_bytes(), original)
+        self.assertEqual(self.store.agents(), {})
+        self.assertEqual(self.store.rows('SELECT * FROM nats_provisioning'), [])
+        self.assertFalse((self.root / 'creds' / 'worker.creds').exists())
+        self.assertFalse(self.routes.exists())
+
+    def prepare_rebind_fixture(self):
+        self.assertEqual(self.apply('onboard', 'codex')['state'], 'ready')
+        with self.store.transaction() as db:
+            db.execute('CREATE TABLE nats_move_pauses(agent PRIMARY KEY, session, operation, state)')
+        self.receivers.lock = RLock()
+        self.receivers.paused = lambda name: next(iter(self.store.rows(
+            'SELECT * FROM nats_move_pauses WHERE agent=?', (name,))), None)
+
+        def move_pause(name, session, operation, *, resume=False):
+            with self.store.transaction() as db:
+                if resume:
+                    db.execute('DELETE FROM nats_move_pauses WHERE operation=?', (operation,))
+                else:
+                    db.execute("INSERT INTO nats_move_pauses VALUES (?,?,?,'paused')",
+                               (name, session, operation))
+            return {'state': 'resumed' if resume else 'paused'}
+
+        self.receivers.move_pause = Mock(side_effect=move_pause)
+        return {'name': 'worker', 'cli': 'codex', 'operation_id': str(uuid.uuid4()),
+                'from_thread': self.thread, 'thread': str(uuid.uuid4())}
+
+    def rebind(self, request, action):
+        return self.machine.apply(encode(dict(request, action='rebind-' + action)).encode())
+
+    def test_live_rebind_is_exact_idempotent_and_preserves_credential(self):
+        request = self.prepare_rebind_fixture()
+        self.assertEqual(self.rebind(request, 'prepare')['state'], 'prepared')
+        self.assertEqual(self.store.agents(), {'worker': self.thread})
+        self.assertEqual(self.apply('offboard', 'codex')['step'], 'rebind_pending')
+        self.assertEqual(self.rebind(dict(request, thread=str(uuid.uuid4())), 'commit')['state'], 'failed')
+        credential = self.root / 'creds/worker.creds'
+        seed_before = credential.read_bytes()
+        self.assertEqual(self.rebind(request, 'commit')['state'], 'ready')
+        self.assertEqual(self.store.agents(), {'worker': request['thread']})
+        self.assertEqual(read_private(self.config)['agents']['worker']['session'], request['thread'])
+        self.assertEqual(credential.read_bytes(), seed_before)
+        self.machine = Machine(self.receivers, self.metadata)
+        self.assertEqual(self.rebind(request, 'commit')['state'], 'ready')
+        self.assertEqual(self.rebind(request, 'abort')['step'], 'already_committed')
+        self.receivers.move_pause.assert_called_once()
+
+    def test_rebind_aborts_prepared_and_refuses_unloaded_target(self):
+        request = self.prepare_rebind_fixture()
+        self.connector.attach_loaded_thread.return_value = False
+        self.assertEqual(self.rebind(request, 'prepare')['step'], 'native_thread_not_loaded')
+        self.assertEqual(self.rebind(request, 'prepare')['step'], 'native_thread_not_loaded')
+        self.connector.attach_loaded_thread.return_value = True
+        request['operation_id'] = str(uuid.uuid4())
+        self.assertEqual(self.rebind(request, 'prepare')['state'], 'prepared')
+        self.assertEqual(self.rebind(request, 'abort')['state'], 'aborted')
+        self.assertEqual(self.rebind(request, 'commit')['state'], 'aborted')
+        self.assertEqual(self.store.agents(), {'worker': self.thread})
+        self.receivers.move_pause.assert_not_called()
+
+    def test_rebind_failed_attachment_replays_failure_and_releases_local_reservation(self):
+        request = self.prepare_rebind_fixture()
+        self.connector.attach_loaded_thread.side_effect = OSError('synthetic disconnect')
+        first = self.rebind(request, 'prepare')
+        self.assertEqual((first['state'], first['step']), ('failed', 'native_attachment'))
+        self.assertEqual(self.rebind(request, 'prepare'), first)
+        self.connector.attach_loaded_thread.side_effect = None
+        self.assertEqual(self.rebind(dict(request, operation_id=str(uuid.uuid4())), 'prepare')['state'], 'prepared')
+
+    def test_interrupted_rebind_finishes_with_same_id_after_reopen(self):
+        request = self.prepare_rebind_fixture()
+        self.assertEqual(self.rebind(request, 'prepare')['state'], 'prepared')
+
+        def durable_then_fail(path, contents):
+            write_private(path, contents)
+            raise OSError('lost after adapter replace')
+
+        with patch('csl_nats_machine.write_private', side_effect=durable_then_fail):
+            self.assertEqual(self.rebind(request, 'commit')['step'], 'local_binding')
+        self.assertEqual(read_private(self.config)['agents']['worker']['session'], request['thread'])
+        self.assertEqual(self.store.agents(), {'worker': self.thread})
+        self.assertEqual(self.receivers.paused('worker')['state'], 'paused')
+        self.machine = Machine(self.receivers, self.metadata)
+        self.connector.attach_loaded_thread.reset_mock()
+        self.connector.attach_loaded_thread.return_value = False
+        self.receivers.start.reset_mock()
+        self.assertEqual(self.rebind(request, 'commit'), {
+            'operation_id': request['operation_id'], 'state': 'pending', 'step': 'native_thread_not_loaded',
+        })
+        self.connector.attach_loaded_thread.assert_called_once_with(request['thread'])
+        self.receivers.start.assert_not_called()
+        self.assertEqual(self.store.agents(), {'worker': self.thread})
+        self.assertEqual(self.receivers.paused('worker')['operation'], request['operation_id'])
+        self.assertEqual(self.store.rows('SELECT phase FROM nats_codex_rebinds WHERE id=?',
+                                         (request['operation_id'],))[0]['phase'], 'committing')
+        self.connector.attach_loaded_thread.return_value = True
+        self.assertEqual(self.rebind(request, 'commit')['state'], 'ready')
+        self.assertEqual(self.store.agents(), {'worker': request['thread']})
+        self.assertIsNone(self.receivers.paused('worker'))
 
     def test_move_pause_is_operation_bound_and_survives_adapter_reopen(self):
         endpoint = {'session': self.thread}

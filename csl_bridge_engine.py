@@ -148,6 +148,7 @@ class Connector:
         self.runtime = None
         self.nats_receivers = None
         self.attached_threads = None
+        self.native_attachment_lock = threading.Lock()
         self.stop = stop if stop is not None else threading.Event()
         self.changed = threading.Condition()
         self.locks = {agent: threading.RLock() for agent in self.agents}
@@ -271,6 +272,10 @@ class Connector:
 
     def refresh_loaded(self, runtime):
         """Resume only threads observed loaded, within the existing runtime loop."""
+        with self.native_attachment_lock:
+            return self._refresh_loaded(runtime)
+
+    def _refresh_loaded(self, runtime):
         loaded, cursor = set(), None
         while True:
             page = runtime.call('thread/loaded/list', {'cursor': cursor, 'limit': 100})
@@ -294,6 +299,26 @@ class Connector:
             with self.changed:
                 self.changed.notify_all()
         return added
+
+    def attach_loaded_thread(self, thread):
+        """Subscribe the current connector to one existing loaded thread."""
+        with self.native_attachment_lock:
+            runtime = self.ready()
+            observed = runtime.call('thread/read', {'threadId': thread, 'includeTurns': False},
+                                    timeout=2)['thread']
+            if observed['id'] != thread or observed['status']['type'] not in ('idle', 'active'):
+                return False
+            resumed = runtime.call('thread/resume', {'threadId': thread, 'excludeTurns': True},
+                                   timeout=3)['thread']
+            if resumed['id'] != thread or resumed['status']['type'] not in ('idle', 'active'):
+                return False
+            with self.changed:
+                attached = self.attached_threads
+                if self.runtime is not runtime or attached is None:
+                    return False
+                attached.add(thread)
+                self.changed.notify_all()
+                return self.runtime is runtime and self.attached_threads is attached
 
     def record_nats_turn(self, agent, thread, state, native_id=None, *, snapshot=False, completion=None):
         key = (agent, thread)

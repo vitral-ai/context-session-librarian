@@ -66,6 +66,31 @@ class PartialRuntimeTests(unittest.TestCase):
         self.assertEqual(result['reason'], 'agent_not_loaded')
         self.assertFalse(any(m.startswith('turn/') for m, _ in self.runtime.calls))
 
+    def test_provisioning_attaches_exact_loaded_thread_without_polling(self):
+        self.connector.attached_threads = set()
+        calls = []
+
+        def call(method, params, **options):
+            calls.append((method, params, options))
+            return {'thread': {'id': self.late, 'status': {'type': 'idle'}}}
+
+        self.runtime.call = call
+        self.assertTrue(self.connector.attach_loaded_thread(self.late))
+        self.assertEqual(self.connector.attached_threads, {self.late})
+        self.assertEqual([method for method, _, _ in calls], ['thread/read', 'thread/resume'])
+        self.assertEqual(calls[-1][1], {'threadId': self.late, 'excludeTurns': True})
+
+    def test_provisioning_does_not_resume_unloaded_thread(self):
+        calls = []
+
+        def call(method, params, **options):
+            calls.append(method)
+            return {'thread': {'id': self.late, 'status': {'type': 'notLoaded'}}}
+
+        self.runtime.call = call
+        self.assertFalse(self.connector.attach_loaded_thread(self.late))
+        self.assertEqual(calls, ['thread/read'])
+
     def test_existing_loop_discovers_late_load_without_restart(self):
         request = self.request('late')
         self.connector.refresh_loaded(self.runtime)

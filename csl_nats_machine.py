@@ -476,6 +476,8 @@ def machine_without_provisioning(path):
 
 class Machine:
     def __init__(self, receivers, path):
+        from csl_nats_codex_rebind import prepare_schema
+
         self.receivers = receivers
         self.connector = receivers.connector
         metadata = read_private(path)
@@ -493,6 +495,7 @@ class Machine:
         self.launcher = check_launcher(metadata['launcher'])
         self.step = 'validate'
         with self.connector.store.transaction() as db:
+            prepare_schema(db)
             db.execute('''CREATE TABLE IF NOT EXISTS nats_provisioning
                 (name TEXT PRIMARY KEY, action TEXT NOT NULL, endpoint TEXT NOT NULL)''')
             # A Claude fork is onboarded before anyone opens it, possibly from another
@@ -956,7 +959,11 @@ class Machine:
         return {'inspect': self.inspect(name), 'findings': findings}
 
     def apply_request(self, request):
+        from csl_nats_codex_rebind import ACTIONS as REBIND_ACTIONS, apply as apply_rebind, protected
+
         action, name = request['action'], agent_name(request['name'], registration=True)
+        if action in REBIND_ACTIONS:
+            return apply_rebind(self, name, request)
         if action in ('inspect', 'doctor'):
             if set(request) != {'action', 'name'}:
                 raise BridgeError('Unexpected inspection fields')
@@ -975,6 +982,8 @@ class Machine:
             return {'state': 'ready', 'step': 'discarded'}
         if action not in ('onboard', 'offboard'):
             raise BridgeError('Unsupported machine provisioning action')
+        if protected(self.connector.store, name, request.get('thread')):
+            return {'state': 'failed', 'step': 'rebind_pending'}
         if request['cli'] not in ('codex', 'claude'):
             raise BridgeError('Unsupported native endpoint')
         raw = read_private(self.receivers.path)
@@ -1018,8 +1027,8 @@ class Machine:
             mailbox = Path(previous['mailbox_home']).expanduser() if previous else self.mailbox_dir / name
             endpoint.update(claude_config=str(profile), mailbox_home=str(mailbox))
         else:
-            thread = self.connector.ready().call('thread/read', {'threadId': session}, timeout=1)['thread']
-            if thread.get('id') != session or thread['status']['type'] not in ('idle', 'active'):
+            self.step = 'native_attachment'
+            if not self.connector.attach_loaded_thread(session):
                 return {'state': 'failed', 'step': 'native_thread_not_loaded'}
         self.step = 'receiver_stop'
         self.receivers.stop(name)
@@ -1027,13 +1036,6 @@ class Machine:
         write_private(credentials, credential)
         self.save_change(action, name, endpoint)
         self.complete_change(action, name, endpoint)
-        if cli == 'codex':
-            self.step = 'native_attachment'
-            with self.connector.changed:
-                attached = self.connector.changed.wait_for(
-                    lambda: session in (self.connector.attached_threads or ()), timeout=3)
-            if not attached:
-                return {'state': 'failed', 'step': self.step}
         self.step = 'receiver_ready'
         settings = config(self.receivers.path, excluded_agents=set(raw['agents']) - {name})
         ready = self.receivers.start(settings, name, settings['agents'][name])
