@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.5.27
+
+- Include reviewed comms #380: let later independent Codex frames settle past
+  an old-thread-fenced operation without acknowledging that old frame or handoff.
+  Collector-only installs without comms enrollment are unaffected.
+
+- Add an observational standalone target eligibility probe bound to the full
+  transfer intent, fresh nonce and expiry. Report local fresh/return eligibility,
+  conflict or uncertainty without creating locks, journals or provider files,
+  refreshing credentials, or changing writer authority. Full incoming ancestry
+  remains an acquired-time check.
+- Add read-only source stopped-and-released evidence using the installed Host
+  observation helper, exact completed release and current local released fence.
+- Support broker-authorized cancellation of an exact released, unacquired handoff.
+  Persist the recovery intent before exchange; reconcile source authority only
+  after the exact Registry cancellation receipt and fresh active writer agree.
+  Lost acknowledgements recover with the same recovery ID. Cancel readback is
+  observational and never repairs an unreconciled local fence.
+- Harden lock identity admission and bounded observational reads, including safe
+  WAL reuse and private regular-file checks. Existing stage and sign-in paths
+  retain their interfaces. Paired Host and Registry support is required for the
+  new recovery operations; parked historical transfers are not auto-recovered.
+
 ## 0.5.26
 
 - Support a conservative standalone return to an unchanged retired Codex or
