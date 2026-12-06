@@ -561,6 +561,7 @@ class Client:
                 client.native_window_v1 = isinstance(hello, dict) and hello.get('native_window_v1') is True
                 client.comms_channels_v1 = isinstance(hello, dict) and hello.get('comms_channels_v1') is True
                 client.comms_channel_requests_v1 = isinstance(hello, dict) and hello.get('comms_channel_requests_v1') is True
+                client.comms_settle_v1 = isinstance(hello, dict) and hello.get('comms_settle_v1') is True
                 return client
             except (Error, OSError):
                 if client:
