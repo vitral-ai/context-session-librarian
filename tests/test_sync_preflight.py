@@ -36,7 +36,7 @@ class PreflightTests(unittest.TestCase):
         from unittest.mock import Mock
         q = dict(provider='claude', native_id=str(uuid.uuid4()))
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             project = root/'projects'/'hidden'
             project.mkdir(parents=True)
             (project/(q['native_id']+'.jsonl')).write_text('{}\n')
