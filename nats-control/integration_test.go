@@ -4254,6 +4254,39 @@ func TestOperatorMode(t *testing.T) {
 		}
 		first := send(peer, b, a, "first lane update", "now", "", attachment{ID: fileID, Name: file.Name, Size: file.Size})
 		firstWire := lastWire
+		// Exhaust the reservation budget without allocating a large fixture.
+		// An interrupted copy's reservation must count even without a manifest.
+		bucket, err := service.state.Status(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		budget := settledAttachmentBudget
+		if bucket.Config().MaxBytes > 0 {
+			budget = min(budget, bucket.Config().MaxBytes/8)
+		}
+		reservedID := strings.Repeat("9", 64)
+		reservationKey := settledFileRoot(reservedID) + "reserve"
+		if err := writeState(ctx, service.state, reservationKey, budget-settledFileCost(file.Size), 0); err != nil {
+			t.Fatal(err)
+		}
+		extraBytes := []byte("another held attachment")
+		extraID := fmt.Sprintf("%x", sha256.Sum256(extraBytes))
+		extraFile := fileInfo{Name: "extra.txt", Size: int64(len(extraBytes)), From: b, Allowed: []string{a}, Created: time.Now().UTC()}
+		if _, err := service.files.Put(ctx, objectMeta(extraID, extraFile), bytes.NewReader(extraBytes)); err != nil {
+			t.Fatal(err)
+		}
+		rejected := firstWire
+		rejected.ID = randomID()
+		rejected.Attachments = []attachment{{ID: extraID, Name: extraFile.Name, Size: extraFile.Size}}
+		call(peer, "send."+b, rejected, "invalid")
+		for _, key := range []string{"message." + rejected.ID, settledFileRoot(extraID) + "reserve"} {
+			if _, err := service.state.Get(ctx, key); !errors.Is(err, jetstream.ErrKeyNotFound) {
+				t.Fatalf("over-budget send consumed %s: %v", key, err)
+			}
+		}
+		if err := service.state.Delete(ctx, reservationKey); err != nil {
+			t.Fatal(err)
+		}
 		stale := send(peer, b, a, "stale lane update", "now", "")
 		last := send(peer, b, a, "latest lane update", "now", "")
 		unheld := send(other, c, a, "same creator other channel", "now", "")
@@ -4320,6 +4353,38 @@ func TestOperatorMode(t *testing.T) {
 		}
 		if read(timed).Sequence == 0 {
 			t.Fatal("timed hold did not resume when it expired")
+		}
+
+		const lead, successor, memberA, memberB = "settle-scope-lead", "settle-scope-next", "settle-scope-a", "settle-scope-b"
+		leadConn := register(lead, "orchestrator")
+		successorConn := register(successor, "orchestrator")
+		memberConn := register(memberA, "worker")
+		register(memberB, "worker")
+		for _, name := range []string{memberA, memberB} {
+			admin(map[string]any{"action": "set-coordinators", "name": name, "coordinators": []string{lead}})
+		}
+		call(leadConn, "ctl.channels."+lead, channelRequest{Action: "create", A: memberA, B: memberB}, "")
+		scopeHold := settleRequest{Action: "settle", CreatedBy: lead, Channels: []settleChannel{{memberA, memberB}}}
+		call(leadConn, "ctl.settle."+lead, scopeHold, "")
+		former := send(memberConn, memberA, memberB, "private held status", "now", "")
+		admin(map[string]any{"action": "set-coordinators", "name": memberB, "coordinators": []string{successor}})
+		for _, action := range []string{"settle", "renew", "status", "held", "resume"} {
+			request := scopeHold
+			request.Action = action
+			if action == "resume" {
+				request.Mode, request.DropIDs = "select", []string{former}
+			}
+			call(leadConn, "ctl.settle."+lead, request, "forbidden")
+		}
+		call(successorConn, "ctl.settle."+successor, settleRequest{Action: "status", CreatedBy: lead}, "forbidden")
+		if read(former).SettleDropped || read(former).Sequence != 0 {
+			t.Fatal("former coordinator changed a held original")
+		}
+		raw := admin(map[string]any{"action": "comms-settle", "settle_action": "resume", "created_by": lead, "mode": "all"})
+		var ownerResume settleStatus
+		if err := json.Unmarshal(raw, &ownerResume); err != nil || !slices.Equal(ownerResume.Delivered, []string{former}) ||
+			read(former).Sequence == 0 {
+			t.Fatalf("owner could not recover the reassigned hold: %s", raw)
 		}
 	})
 

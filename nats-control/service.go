@@ -393,7 +393,7 @@ func (s *Service) control(ctx context.Context, caller, verb string, body []byte)
 	case "channels":
 		return s.channels(ctx, caller, agent.Role, body)
 	case "settle":
-		return s.settleRPC(ctx, caller, body)
+		return s.settleRPC(ctx, caller, agent.Role, body)
 	case "pairs":
 		var request pairRequest
 		if err := decode(body, &request); err != nil {

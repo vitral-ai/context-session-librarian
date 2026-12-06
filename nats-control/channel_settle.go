@@ -166,7 +166,29 @@ func (s *Service) settleSelection(ctx context.Context, request settleRequest, ac
 	return pairs, nil
 }
 
-func (s *Service) settleRPC(ctx context.Context, caller string, body []byte) (any, error) {
+// Creator provenance is immutable, but authorization follows the current
+// endpoints and coordinators. An owner can recover any existing hold.
+func (s *Service) authorizeChannelHold(ctx context.Context, caller, role string, pair settleChannel) error {
+	if caller == "owner" || caller == pair.A || caller == pair.B {
+		return nil
+	}
+	if role == "orchestrator" {
+		left, err := s.pairEndpoint(ctx, caller, pair.A)
+		if err != nil {
+			return err
+		}
+		right, err := s.pairEndpoint(ctx, caller, pair.B)
+		if err != nil {
+			return err
+		}
+		if left.managed && right.managed {
+			return nil
+		}
+	}
+	return forbidden("the creator no longer manages both channel endpoints; ask the owner")
+}
+
+func (s *Service) settleRPC(ctx context.Context, caller, role string, body []byte) (any, error) {
 	var request settleRequest
 	if err := decode(body, &request); err != nil {
 		return nil, err
@@ -206,6 +228,21 @@ func (s *Service) settleRPC(ctx context.Context, caller string, body []byte) (an
 	if err != nil {
 		return nil, err
 	}
+	for _, pair := range pairs {
+		if err := s.authorizeChannelHold(ctx, caller, role, pair); err != nil {
+			return nil, err
+		}
+	}
+	var backlog []messageEntry
+	if action == "settle" && len(pairs) != 0 {
+		backlog, err = s.messages(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.prepareChannelBacklogFiles(ctx, backlog, pairs); err != nil {
+			return nil, err
+		}
+	}
 	switch action {
 	case "settle", "renew":
 		for _, pair := range pairs {
@@ -228,11 +265,7 @@ func (s *Service) settleRPC(ctx context.Context, caller string, body []byte) (an
 			holds[key] = hold
 		}
 		if action == "settle" {
-			entries, err := s.messages(ctx)
-			if err != nil {
-				return nil, err
-			}
-			if err := s.captureChannelBacklog(ctx, entries, selectedHolds(pairs, holds)); err != nil {
+			if err := s.captureChannelBacklog(ctx, backlog, selectedHolds(pairs, holds)); err != nil {
 				return nil, err
 			}
 		}
@@ -240,6 +273,30 @@ func (s *Service) settleRPC(ctx context.Context, caller string, body []byte) (an
 		return s.resumeChannelHolds(ctx, request, pairs, holds, now)
 	}
 	return s.settledStatus(ctx, request.CreatedBy, pairs, holds, action == "held", action == "status" && caller == request.CreatedBy)
+}
+
+// Check the whole attachment reservation before installing any new gates.
+func (s *Service) prepareChannelBacklogFiles(ctx context.Context, entries []messageEntry, pairs []settleChannel) error {
+	selected := make(map[string]bool, len(pairs))
+	for _, pair := range pairs {
+		selected[holdKey(pair.A, pair.B)] = true
+	}
+	var envelope Envelope
+	for _, entry := range entries {
+		record, item := entry.record, entry.record.Envelope
+		if record.Sequence != 0 || record.SettleCreator != "" || !record.HeldUntil.IsZero() ||
+			!eligibleForChannelHold(item) || !selected[holdKey(item.From, item.To)] || len(item.Attachments) == 0 {
+			continue
+		}
+		state, _, err := readState[messageState](ctx, s.state, "msg."+item.ID)
+		if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+			return err
+		}
+		if state.State != "dropped" && state.State != "refused" {
+			envelope.Attachments = append(envelope.Attachments, item.Attachments...)
+		}
+	}
+	return s.pinSettledFiles(ctx, envelope)
 }
 
 // Pin already accepted work that has not reached the broker delivery stream.

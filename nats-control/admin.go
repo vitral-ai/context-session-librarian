@@ -68,7 +68,7 @@ func (s *Service) admin(ctx context.Context, body []byte) (response any, err err
 		case "comms-channels":
 			return s.channels(ctx, "owner", "", body)
 		case "comms-settle":
-			return s.settleRPC(ctx, "owner", body)
+			return s.settleRPC(ctx, "owner", "", body)
 		}
 	}
 	return s.adminAs(ctx, body, "owner")
