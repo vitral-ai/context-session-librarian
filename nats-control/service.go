@@ -513,7 +513,8 @@ func (s *Service) clientVersion(ctx context.Context, name, verb string, body []b
 		MessageKinds    bool   `json:"message_kinds"`
 		TurnCompletion  bool   `json:"turn_completion_v1"`
 		NativeWindow    bool   `json:"native_window_v1"`
-	}{request.ClientVersion, agent.Status, true, true, true, true}, nil
+		QueueStalled    bool   `json:"queue_stalled_v1"`
+	}{request.ClientVersion, agent.Status, true, true, true, true, true}, nil
 }
 
 func (s *Service) checkVersion(ctx context.Context, caller, target, client string) (bool, error) {
