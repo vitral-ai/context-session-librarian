@@ -671,8 +671,8 @@ def add_commands(subparsers, _):
         purpose = send.add_mutually_exclusive_group()
         purpose.add_argument('--urgent', action='store_true', help='Deliver immediately with an urgent reason.')
         purpose.add_argument('--dialog', '--now', dest='now', action='store_true',
-                             help='Deliver a dialog message immediately in either direction.')
-        purpose.add_argument('--task', action='store_true', help='Send as task work, including when replying to dialog.')
+                             help='Live conversation: questions, asking for something, decisions; anything needing an immediate answer. Delivers immediately in either direction.')
+        purpose.add_argument('--task', action='store_true', help='Normal implementation work on a tracked task list (the default); also returns a dialog reply to task delivery.')
         send.add_argument('--agreed', metavar='SUMMARY', help='Record a one-line decision on a dialog message.')
         send.add_argument('--reason', help='Urgent reason: blocked, approval, security, or failure.')
         send.add_argument('--note', help='Include a note above the message shown to the recipient.')

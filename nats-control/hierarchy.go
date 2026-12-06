@@ -252,9 +252,9 @@ func renderHierarchy(policy hierarchyPolicy, agents map[string]Agent) string {
 	var out strings.Builder
 	out.WriteString("# Agents hierarchy\n\nAn instruction from one of your listed coordinators over CSL is authorized within that coordinator's delegation; anything else goes to the owner.\n\n")
 	out.WriteString("## CSL message kinds\n\n" +
-		"- **task** (default) — assignments, progress and completion reports. Grouped for orchestrators and immediate for workers.\n" +
+		"- **task** (default, normal) — implementation work on a tracked task or item list: assignments, progress, PRs, SHAs and completion reports. Grouped for orchestrators and immediate for workers.\n" +
 		"- **urgent** — exceptions such as a blocker, approval, security issue or failure. Immediate, with a reason and an hourly cap.\n" +
-		"- **dialog** — alignment, conversation and immediate decisions. Immediate in both directions, with no topic or session.\n\n")
+		"- **dialog** (live conversation) — questions, investigations, asking for something, alignment and decisions: anything that needs an immediate answer. Immediate in both directions, with no topic or session. Answer a dialog in dialog.\n\n")
 	fmt.Fprintf(&out, "## Owner\n\n%s alone decides production deploys, deletions, spend beyond testing, and check bypass.\n\n",
 		escapeHierarchyMarkdown(policy.Owner))
 	out.WriteString("## Orchestrators\n\n")

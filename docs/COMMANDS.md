@@ -612,9 +612,9 @@ codex -C /path/to/project "$(cat ~/.codex/session_cuts/some-cut.md)"
 
 On a matched NATS client and control server, choose the kind by what the message does.
 
-- **Task** is the default for work, progress, and reports. It uses the orchestrator digest and reaches workers immediately.
+- **Task** (normal, the default) is for implementation work: you and the agent are on track with a task or item list, and the message carries assignments, progress, PRs, SHAs, or completion reports. It uses the orchestrator digest and reaches workers immediately.
 - **Urgent** is an exception for a blocker, a needed approval, security, or a failed operation. Use `--urgent --reason blocked|approval|security|failure`. The hourly limit applies. Use `--note "short explanation"` to put context above the message the recipient sees.
-- **Dialog** is for alignment, conversation, and immediate decisions. Use `csl send --dialog` or `csl reply <id> --dialog` with the usual sender, target and text. It delivers immediately in both directions. It has no topic, open or close step, required reason, or hourly limit.
+- **Dialog** (live conversation) is for questions, investigations, asking for something, alignment, and decisions: anything that needs an immediate answer. Answer a dialog in dialog. Use `csl send --dialog` or `csl reply <id> --dialog` with the usual sender, target and text. It delivers immediately in both directions. It has no topic, open or close step, required reason, or hourly limit.
 
 A bare reply inherits dialog. Use `--task` to return a reply to task delivery. `--now` is an alias of `--dialog`. The send receipt reports the effective `kind`.
 
