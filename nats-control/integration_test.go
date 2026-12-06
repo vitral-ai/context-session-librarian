@@ -4220,12 +4220,14 @@ func TestOperatorMode(t *testing.T) {
 			return response
 		}
 		var lastAccepted time.Time
+		var lastWire Envelope
 		send := func(conn *nats.Conn, from, to, body, urgency, reason string, attachments ...attachment) string {
 			t.Helper()
 			id := randomID()
 			lastAccepted = time.Now().UTC()
 			env := Envelope{V: 1, ID: id, From: from, To: to, Kind: "message", Urgency: urgency, Reason: reason,
 				CreatedAt: lastAccepted, ClientVersion: "1.3.0+fixture", Body: body, Attachments: attachments}
+			lastWire = env
 			call(conn, "send."+from, env, "")
 			return id
 		}
@@ -4251,6 +4253,7 @@ func TestOperatorMode(t *testing.T) {
 			t.Fatal(err)
 		}
 		first := send(peer, b, a, "first lane update", "now", "", attachment{ID: fileID, Name: file.Name, Size: file.Size})
+		firstWire := lastWire
 		stale := send(peer, b, a, "stale lane update", "now", "")
 		last := send(peer, b, a, "latest lane update", "now", "")
 		unheld := send(other, c, a, "same creator other channel", "now", "")
@@ -4287,6 +4290,13 @@ func TestOperatorMode(t *testing.T) {
 		if err := service.files.Delete(ctx, fileID); err != nil {
 			t.Fatal(err)
 		}
+		call(peer, "send."+b, firstWire, "")
+		call(peer, "ctl.file-acl."+b, fileRequest{ID: fileID}, "")
+		call(creator, "ctl.settle."+a, settleRequest{Action: "resume", CreatedBy: a, Mode: "select", DeliverIDs: []string{first}}, "forbidden")
+		if read(first).Sequence != 0 {
+			t.Fatal("resume published a held attachment after its ACL was revoked")
+		}
+		call(peer, "ctl.file-acl."+b, fileRequest{ID: fileID, Allowed: []string{a}}, "")
 		released := settle(creator, "ctl.settle."+a, settleRequest{Action: "resume", CreatedBy: a, Mode: "all"})
 		if released.HeldCount != 0 || len(released.Channels) != 0 || !slices.Equal(released.Delivered, []string{scheduled, first, last}) ||
 			read(scheduled).Sequence == 0 || read(scheduled).Sequence >= read(first).Sequence || read(first).Sequence >= read(last).Sequence || read(stale).Sequence != 0 {

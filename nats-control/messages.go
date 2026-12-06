@@ -186,11 +186,15 @@ func (s *Service) send(ctx context.Context, caller string, body []byte) (deliver
 			caller, envelope.To,
 		))
 	}
-	if err := s.authorizeAttachments(ctx, envelope); err != nil {
-		return deliveryReceipt{}, err
-	}
 	key := "message." + envelope.ID
 	record, revision, err := readState[messageRecord](ctx, s.state, key)
+	// An exact retry of a settled message may outlive the normal object.
+	// Its retained attachment is checked again before release.
+	if record.SettleCreator == "" {
+		if err := s.authorizeAttachments(ctx, envelope); err != nil {
+			return deliveryReceipt{}, err
+		}
+	}
 	if err == nil {
 		if record.Fingerprint != fingerprint {
 			return deliveryReceipt{}, invalid("message ID was already used")

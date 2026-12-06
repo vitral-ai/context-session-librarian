@@ -78,6 +78,9 @@ func (s *Service) restoreSettledFiles(ctx context.Context, env Envelope) error {
 		if err != nil {
 			return err
 		}
+		if !file.allows(env.From) || !file.allows(env.To) || file.Name != item.Name || file.Size != item.Size {
+			return forbidden("held attachment metadata or access does not match the recipient")
+		}
 		var buffer bytes.Buffer
 		buffer.Grow(int(file.Size))
 		for offset := int64(0); offset < file.Size; offset += maxChunk {
