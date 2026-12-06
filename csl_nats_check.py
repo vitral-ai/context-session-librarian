@@ -81,6 +81,8 @@ async def confirm(client, check_id, step):
 
     if (step in PROBLEMS or step == 'reopen_required') and getattr(client, 'native_window_v1', False) is not True:
         step = 'agent_not_loaded'
+    if step == 'queue_stalled' and getattr(client, 'queue_stalled_v1', False) is not True:
+        step = 'no_reply'
     result = {'id': check_id, 'state': 'failed' if step else 'replied'}
     if step:
         result['step'] = step

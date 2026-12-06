@@ -21,9 +21,9 @@ from csl_bridge_hooks import surface_nats
 from csl_bridge_store import BridgeError, Store, encode, neutralize_headers
 from csl_ci_notice import notice_request
 from codex_sessions import build_parser, main
-from csl_nats import (MAX_DIGEST, NATIVE_PEER, ClaudeInbox, ClaudePending, Client, CodexPending, ControlRejected, Ledger, agent_name, body_text, deliver_codex,
+from csl_nats import (CODEX_PENDING_LIMIT, MAX_DIGEST, NATIVE_PEER, ClaudeInbox, ClaudePending, Client, CodexPending, ControlRejected, Ledger, agent_name, body_text, deliver_codex,
                       close_best_effort, codex_woken_ids, delivery_fingerprint, delivery_parts, post_saved, print_unread, raw_fingerprint, receive_one, recover_acks, remember_send,
-                      replay_outbox)
+                      receive_loop, replay_outbox)
 
 
 class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
@@ -148,6 +148,8 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
                              (BridgeError,), lambda: False, recover=partial(deliver, recover_only=True))
 
         self.assertEqual(list(pending.messages), [old_id])
+        self.assertEqual(pending.check_step(lambda: None), 'queue_stalled')
+        self.assertEqual(pending.check_step(lambda: 'agent_not_loaded'), 'agent_not_loaded')
         native.invoke.assert_called_once()
         self.assertEqual(native.invoke.call_args.args[1]['id'], self.id)
         self.connection.request.assert_awaited_once_with(self.message.reply, b'+ACK', timeout=3)
@@ -177,6 +179,7 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
 
         await settle()
         self.assertEqual(list(pending.messages), [earlier_id])
+        self.assertEqual(pending.check_step(lambda: None), 'queue_stalled')
         self.connection.request.assert_awaited_once_with(self.message.reply, b'+ACK', timeout=3)
         self.deliver.assert_called_once_with(json.loads(self.message.data),
                                             delivery_fingerprint(json.loads(self.message.data)))
@@ -184,10 +187,80 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
 
         await settle()
         self.assertEqual(pending.messages, {})
+        self.assertIsNone(pending.check_step(lambda: None))
         self.assertEqual(self.client.request.await_args, initial_admit)
         self.connection.request.assert_awaited_with(earlier_frame.reply, b'+ACK', timeout=3)
         self.assertEqual({row['id']: row['ack_state'] for row in self.rows()},
                          {earlier_id: 'acked', self.id: 'acked'})
+
+    async def test_codex_saturated_buffer_defers_overflow_and_still_pulls_a_check(self):
+        try:
+            import nats  # noqa: F401
+        except ImportError:
+            self.skipTest('Optional NATS SDK is absent')
+        from csl_nats_check import CHECK_BODY
+
+        native, _ = self.dual_transport()
+        pending = CodexPending()
+        self.connection.is_closed = False
+        self.connection.close = AsyncMock()
+        self.connection.publish = AsyncMock()
+        self.client.queue_stalled_v1 = True
+        self.client.receipt = AsyncMock()
+        pending.bind(self.client)
+
+        def frame(number, **fields):
+            envelope = dict(v=1, id=str(uuid.uuid4()), kind='message', body='fixture',
+                            **{'from': 'bob', 'to': 'alice'})
+            envelope.update(fields)
+            return SimpleNamespace(subject=self.message.subject, data=encode(envelope).encode(),
+                                   reply=f'$JS.ACK.CSL_MSG.agent-alice.1.{number}.{number}.1234.0',
+                                   ack_sync=AsyncMock(), nak=AsyncMock())
+
+        originals = [frame(number) for number in range(1, CODEX_PENDING_LIMIT + 1)]
+        for original in originals:
+            await pending.hold(original, json.loads(original.data))
+        retained = dict(pending.messages)
+        overflow = frame(CODEX_PENDING_LIMIT + 1)
+        check = frame(CODEX_PENDING_LIMIT + 2, kind='check', body=CHECK_BODY, urgency='normal',
+                      **{'from': 'csl-control'})
+        queue = [overflow, check]
+
+        async def fetch(size, **_):
+            self.assertEqual(size, 1)
+            if queue:
+                return [queue.pop(0)]
+            native.stop.set()
+            return []
+
+        async def request(operation, result, **_):
+            if operation == 'ctl.delivery_status':
+                raise OSError('fixture admission remains unresolved')
+            self.assertEqual(operation, 'ctl.check_result')
+            outcomes.append(result)
+            return result
+
+        self.client.pull = AsyncMock(return_value=SimpleNamespace(fetch=fetch))
+        self.client.request = request
+        outcomes = []
+        hierarchy = SimpleNamespace(subscribed=True, refresh=AsyncMock())
+        settings = {'tenant': 'vi', 'agents': {'alice': {'credentials': 'fixture', 'session': self.thread}}}
+        with patch.object(Client, 'connect_active', AsyncMock(return_value=self.client)), \
+                patch('csl_nats.CodexPending', return_value=pending), \
+                patch('csl_nats_renewal.renew_if_due', AsyncMock(return_value=False)), \
+                patch('csl_nats_check.readiness', return_value=None), \
+                patch('csl_nats_hierarchy.HierarchySubscription', return_value=hierarchy), \
+                patch('csl_nats_turns.report', AsyncMock()):
+            with self.assertLogs('csl_nats', level='WARNING'):
+                await asyncio.wait_for(receive_loop(native, settings, 'alice', self.thread, self.config_path), 8)
+
+        self.assertEqual(pending.messages, retained)
+        self.assertEqual(pending.failed, set(retained))
+        self.assertEqual(outcomes, [{'id': json.loads(check.data)['id'], 'state': 'failed', 'step': 'queue_stalled'}])
+        check.ack_sync.assert_awaited_once()
+        overflow.nak.assert_awaited_once_with(delay=60)
+        overflow.ack_sync.assert_not_awaited()
+        native.invoke.assert_not_called()
 
     async def test_codex_never_sends_old_progress_to_a_recreated_consumer(self):
         pending = CodexPending()

@@ -42,6 +42,9 @@ class StatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(diagnosis(dict(self.row, credential_state='expired'), {}, [])[:2],
                          ('failed', 'credentials expired'))
         self.assertEqual(diagnosis(self.row, {'step': 'adapter_down'}, [])[:2], ('failed', 'adapter down'))
+        self.assertEqual(diagnosis(self.row, {'state': 'failed', 'step': 'queue_stalled'}, []),
+                         ('failed', 'delivery queue stalled',
+                          'Ask the machine operator to inspect the held deliveries in the connector journal.'))
         self.assertEqual(diagnosis(dict(self.row, credential_state='revoked'), {}, [])[:2], ('failed', 'revoked'))
 
     def test_credential_countdown_distinguishes_installed_and_issued_expiry(self):
