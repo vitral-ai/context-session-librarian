@@ -4025,6 +4025,75 @@ func TestOperatorMode(t *testing.T) {
 		}
 	})
 
+	t.Run("MachineProvisionIdentity", func(t *testing.T) {
+		service.mu.Lock()
+		service.config.ProvisionIdentityMachines = []string{"existing-laptop", "existing-joined"}
+		service.mu.Unlock()
+		defer func() {
+			service.mu.Lock()
+			service.config.ProvisionIdentityMachines = nil
+			service.mu.Unlock()
+		}()
+		request := func(machine string) map[string]string {
+			t.Helper()
+			key, err := nkeys.CreateUser()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer key.Wipe()
+			publicKey, err := key.PublicKey()
+			if err != nil {
+				t.Fatal(err)
+			}
+			proof, err := key.Sign([]byte("csl-machine-provision-v1\nvi\n" + machine + "\n" + publicKey))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return map[string]string{"action": "machine-provision-issue", "machine": machine,
+				"public_key": publicKey, "proof": base64.StdEncoding.EncodeToString(proof)}
+		}
+		subject := "csl.vi.ctl.admin.owner"
+		assertResponseCode(t, fixtureRequest(t, ctx, owner, subject, request("outside-migration")), "forbidden")
+		const machine = "existing-laptop"
+		bad := request(machine)
+		bad["proof"] = request(machine)["proof"]
+		assertResponseCode(t, fixtureRequest(t, ctx, owner, subject, bad), "forbidden")
+
+		valid := request(machine)
+		read := func() machineProvisionIdentity {
+			t.Helper()
+			payload := fixtureRequest(t, ctx, owner, subject, valid)
+			var identity machineProvisionIdentity
+			if err := json.Unmarshal(payload, &identity); err != nil || identity.JWT == "" {
+				t.Fatal("expected signed machine identity")
+			}
+			return identity
+		}
+		identity := read()
+		claims, err := jwt.DecodeUserClaims(identity.JWT)
+		if err != nil || identity.Machine != machine || identity.PublicKey != valid["public_key"] ||
+			claims.Subject != valid["public_key"] || claims.Name != "csl-adapter-"+machine+"-provision" ||
+			!slices.Equal(claims.Sub.Allow, jwt.StringList{"csl.vi.adapter." + machine + ".provision"}) ||
+			!claims.Pub.Empty() || claims.Resp == nil || claims.Resp.MaxMsgs != 1 || claims.Resp.Expires != 15*time.Second {
+			t.Fatal("machine provisioning claim does not match the exact listener scope")
+		}
+		if replay := read(); replay != identity {
+			t.Fatal("exact replay changed the persisted identity")
+		}
+		assertResponseCode(t, fixtureRequest(t, ctx, owner, subject, request(machine)), "forbidden")
+		if err := writeState(ctx, service.state, "comms-machine.existing-joined",
+			commsMachineReservation{Committed: true}, 0); err != nil {
+			t.Fatal(err)
+		}
+		assertResponseCode(t, fixtureRequest(t, ctx, owner, subject, request("existing-joined")), "forbidden")
+		service.mu.Lock()
+		err = service.reserveCommsMachine(ctx, commsInvite{Machine: machine})
+		service.mu.Unlock()
+		var rejected *apiError
+		if !errors.As(err, &rejected) || rejected.Code != "forbidden" {
+			t.Fatal("join can reserve a machine with a migrated identity")
+		}
+	})
 	t.Run("CommsReissue", func(t *testing.T) {
 		service.mu.Lock()
 		originalClock := service.clock

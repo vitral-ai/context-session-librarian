@@ -223,8 +223,8 @@ func (s *Service) claimCommsInvite(ctx context.Context, id string, body []byte) 
 	}
 	proof := []byte(strings.Join([]string{"csl-comms-join-v1", id, request.Session, request.MachineKey, request.AgentKey}, "\n"))
 	if !messageID.MatchString(request.Session) || request.MachineKey == request.AgentKey ||
-		!verifyCommsJoinProof(request.MachineKey, request.MachineProof, proof) ||
-		!verifyCommsJoinProof(request.AgentKey, request.AgentProof, proof) {
+		!verifyUserKeyProof(request.MachineKey, request.MachineProof, proof) ||
+		!verifyUserKeyProof(request.AgentKey, request.AgentProof, proof) {
 		return nil, forbidden("join requires proof of both distinct local keys")
 	}
 	if invite.Binding.Session != "" {
@@ -249,7 +249,7 @@ func (s *Service) claimCommsInvite(ctx context.Context, id string, body []byte) 
 	return invite.reply(), nil
 }
 
-func verifyCommsJoinProof(publicKey, encoded string, message []byte) bool {
+func verifyUserKeyProof(publicKey, encoded string, message []byte) bool {
 	if !nkeys.IsValidPublicUserKey(publicKey) {
 		return false
 	}
