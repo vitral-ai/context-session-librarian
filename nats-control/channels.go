@@ -116,16 +116,22 @@ func (s *Service) channels(ctx context.Context, caller, role string, body []byte
 		!isRegisteredName(request.A) || !isRegisteredName(request.B) || request.A == request.B {
 		return nil, invalid("channel mutation requires two distinct agent IDs")
 	}
-	left, err := s.pairEndpoint(ctx, caller, request.A)
-	if err != nil {
-		return nil, err
-	}
-	right, err := s.pairEndpoint(ctx, caller, request.B)
-	if err != nil {
-		return nil, err
-	}
-	if left.Role == "" || right.Role == "" {
-		return nil, missing("channel endpoint is unavailable")
+	var left, right pairEndpoint
+	var err error
+	// Owner removal is authorized by the existing channel record. An
+	// offboarded endpoint is deliberately unavailable for every other action.
+	if caller != "owner" || action != "remove" {
+		left, err = s.pairEndpoint(ctx, caller, request.A)
+		if err != nil {
+			return nil, err
+		}
+		right, err = s.pairEndpoint(ctx, caller, request.B)
+		if err != nil {
+			return nil, err
+		}
+		if left.Role == "" || right.Role == "" {
+			return nil, missing("channel endpoint is unavailable")
+		}
 	}
 	key := channelKey(request.A, request.B)
 	pairAction := "allow"
@@ -180,6 +186,17 @@ func (s *Service) listChannels(ctx context.Context, caller, role, creator string
 
 func (s *Service) channelRecords(ctx context.Context, creator, caller, role string) ([]channelRecord, error) {
 	rows := []channelRecord{}
+	endpoints := make(map[string]pairEndpoint)
+	endpoint := func(name string) (pairEndpoint, error) {
+		if value, found := endpoints[name]; found {
+			return value, nil
+		}
+		value, err := s.pairEndpoint(ctx, caller, name)
+		if err == nil {
+			endpoints[name] = value
+		}
+		return value, err
+	}
 	err := s.visitSnapshot(ctx, "channel.*.*", func(entry jetstream.KeyValueEntry) error {
 		var record channelRecord
 		if err := json.Unmarshal(entry.Value(), &record); err != nil {
@@ -188,14 +205,17 @@ func (s *Service) channelRecords(ctx context.Context, creator, caller, role stri
 		if record.CreatedBy != creator {
 			return nil
 		}
-		if caller != "owner" && caller != record.CreatedBy && caller != record.A && caller != record.B {
-			if role != "orchestrator" {
-				return nil
-			}
-			visible, err := s.managesPair(ctx, caller, record.A, record.B)
-			if err != nil || !visible {
-				return err
-			}
+		direct := caller == "owner" || caller == record.CreatedBy || caller == record.A || caller == record.B
+		if !direct && role != "orchestrator" {
+			return nil
+		}
+		left, err := endpoint(record.A)
+		if err != nil || left.Role == "" {
+			return err
+		}
+		right, err := endpoint(record.B)
+		if err != nil || right.Role == "" || (!direct && !pairInScope(left, right)) {
+			return err
 		}
 		forward, _, pending, err := s.pairAllowed(ctx, record.A, record.B)
 		if err != nil || pending {

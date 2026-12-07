@@ -4777,6 +4777,86 @@ func TestOperatorMode(t *testing.T) {
 		}
 	})
 
+	t.Run("CommsChannelOffboardCleanup", func(t *testing.T) {
+		service.mu.Lock()
+		previous := service.config.VerifyPairs
+		service.config.VerifyPairs = func(context.Context, []PairReadback) error { return nil }
+		service.mu.Unlock()
+		defer func() {
+			service.mu.Lock()
+			service.config.VerifyPairs = previous
+			service.mu.Unlock()
+		}()
+
+		const a, b, c = "offboard-channel-a", "offboard-channel-b", "offboard-channel-c"
+		left := register(a, "worker")
+		register(b, "worker")
+		register(c, "worker")
+		const route = "csl.vi.ctl.admin.owner"
+		change := func(action, from, to string) []byte {
+			t.Helper()
+			return fixtureRequest(t, ctx, owner, route, channelRequest{Action: "comms-channels", ChannelAction: action, A: from, B: to})
+		}
+		for _, names := range [][2]string{{a, b}, {b, c}, {a, c}} {
+			assertResponseCode(t, change("create", names[0], names[1]), "")
+		}
+		admin(map[string]any{"action": "revoke", "name": b})
+
+		// Revoked registrations are retained after offboard. A historical
+		// channel can also outlive a registration altogether.
+		service.mu.Lock()
+		err := service.state.Delete(ctx, "agent."+c)
+		service.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertResponseCode(t, change("create", a, b), "not_found")
+		assertResponseCode(t, fixtureRequest(t, ctx, left, "csl.vi.ctl.channels."+a,
+			channelRequest{Action: "remove", A: a, B: b}), "not_found")
+		for _, names := range [][2]string{{a, b}, {a, c}} {
+			before, _, err := readState[channelRecord](ctx, service.state, channelKey(names[0], names[1]))
+			if err != nil || before.State != "open" {
+				t.Fatalf("expected retained open fixture metadata: %+v, %v", before, err)
+			}
+			for range 2 {
+				raw := change("remove", names[0], names[1])
+				var closed channelRecord
+				if err := json.Unmarshal(raw, &closed); err != nil {
+					t.Fatal(err)
+				}
+				want := before
+				want.State = "closed"
+				if closed != want {
+					t.Fatalf("owner removal changed provenance or was refused: %s", raw)
+				}
+			}
+			for _, direction := range [][2]string{{names[0], names[1]}, {names[1], names[0]}} {
+				probe := adminRequest{Action: "comms-channel-check", From: direction[0], To: direction[1]}
+				raw := fixtureRequest(t, ctx, owner, route, probe)
+				var decision struct {
+					Allowed *bool
+					Pending *bool
+				}
+				if err := json.Unmarshal(raw, &decision); err != nil || decision.Allowed == nil || *decision.Allowed ||
+					decision.Pending == nil || *decision.Pending {
+					t.Fatalf("exact directional denial was not verified: %s", raw)
+				}
+				probe.ID = randomID()
+				assertResponseCode(t, fixtureRequest(t, ctx, owner, route, probe), map[string]string{b: "forbidden", c: "not_found"}[names[1]])
+			}
+		}
+		raw := fixtureRequest(t, ctx, owner, route, channelRequest{Action: "comms-channels", ChannelAction: "list", CreatedBy: "owner"})
+		var result struct{ Channels []channelRecord }
+		if err := json.Unmarshal(raw, &result); err != nil {
+			t.Fatal(err)
+		}
+		for _, record := range result.Channels {
+			if record.A == b || record.B == b || record.A == c || record.B == c {
+				t.Fatalf("offboarded endpoint appeared in channel list: %+v", record)
+			}
+		}
+	})
+
 	t.Run("CommsInvite", func(t *testing.T) {
 		service.mu.Lock()
 		previousClock := service.clock

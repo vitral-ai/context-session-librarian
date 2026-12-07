@@ -168,18 +168,42 @@ func (s *Service) commsChannelCheck(ctx context.Context, from, to, id string) (a
 	if !isRegisteredName(from) || !isRegisteredName(to) || from == to {
 		return nil, invalid("channel check requires distinct agents")
 	}
+	var unavailable error
 	for _, name := range []string{from, to} {
 		agent, _, err := s.controlAgent(ctx, name)
-		if err != nil {
-			return nil, err
+		if err == nil && !agent.conversational() {
+			err = forbidden("channel endpoint is not a conversational agent")
 		}
-		if !agent.conversational() {
-			return nil, forbidden("channel endpoint is not a conversational agent")
+		if err != nil {
+			var rejection *apiError
+			if id != "" || !errors.As(err, &rejection) {
+				return nil, err
+			}
+			unavailable = err
+			break
 		}
 	}
 	allowed, revision, pending, err := s.pairAllowed(ctx, from, to)
 	if err != nil {
 		return nil, err
+	}
+	if unavailable != nil {
+		// The owner CLI verifies removals after the mirrored pair write.
+		// Report a denial for an inactive endpoint only when the persisted
+		// channel is closed and the direction is actually denied.
+		if allowed || pending {
+			return nil, unavailable
+		}
+		channel, _, err := readState[channelRecord](ctx, s.state, channelKey(from, to))
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
+			return nil, unavailable
+		}
+		if err != nil {
+			return nil, err
+		}
+		if channel.State != "closed" {
+			return nil, unavailable
+		}
 	}
 	if id == "" {
 		return struct {
