@@ -211,6 +211,10 @@ class Receivers:
         run = self.running.pop(name)
         run.stop.set()
         self.retiring[name] = run
+        self.cancel_receiver(run)
+
+    @staticmethod
+    def cancel_receiver(run):
         if task := run.drain.task:
             try:
                 task.get_loop().call_soon_threadsafe(task.cancel)
@@ -236,7 +240,10 @@ class Receivers:
             now = time.monotonic()
             for name in list(self.retiring):
                 if not self.retired(name):
-                    LOG.warning('NATS receiver %s has not exited after retirement; csl agents doctor %s', name, name)
+                    # nats-py can consume cancellation while flushing a
+                    # publish. A Claude batch fetch can then publish again.
+                    self.cancel_receiver(self.retiring[name])
+                    LOG.warning('NATS receiver %s has not exited after retirement; retrying cancellation', name)
             for name in list(self.running):
                 if name in pending or self.paused(name):
                     continue
