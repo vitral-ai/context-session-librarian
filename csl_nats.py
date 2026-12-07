@@ -41,6 +41,7 @@ STREAM = 'CSL_MSG'
 JS_CONSUMER_NOT_FOUND = 10014
 OUTBOX_SECONDS = 15 * 60
 LOG = logging.getLogger(__name__)
+CONNECTION_CLOSE_TIMEOUT = 5
 CLOSING_CONNECTION = ContextVar('nats_closing_connection', default=False)
 
 
@@ -55,7 +56,16 @@ async def report_nats_error(error):
 async def close_best_effort(connection):
     closing = CLOSING_CONNECTION.set(True)
     try:
-        await connection.close()
+        try:
+            async with asyncio.timeout(CONNECTION_CLOSE_TIMEOUT):
+                await connection.close()
+        except (TimeoutError, asyncio.CancelledError):
+            # nats-py marks the client closed before flushing and closing the
+            # transport. Another Client.close() would return without closing it.
+            transport = getattr(connection, '_transport', None)
+            if transport is not None:
+                transport.close()
+            raise
     except Exception as error:
         # Cleanup must preserve the control result or the error that led here.
         LOG.debug('NATS connection close failed (%s)', type(error).__name__)
@@ -1443,8 +1453,6 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
             # must not prevent an otherwise healthy credential from rotating.
             if await check_renewal(client):
                 continue
-            if drain is not None:
-                drain.loop, drain.connection = asyncio.get_running_loop(), client.connection
             inbox = await client.pull()
             hierarchy = HierarchySubscription(client, Hierarchy(
                 Path.home() / 'agent-notes' / 'AGENTS-HIERARCHY.md', settings['tenant']))
@@ -1590,16 +1598,26 @@ def start(connector, config_path):
 
 
 def run_receiver(connector, settings, name, endpoint, config_path, stop, ready, drain):
-    thread = endpoint['session']
+    async def receive(inbox=None):
+        drain.task = asyncio.current_task()
+        try:
+            if not stop.is_set():
+                await receive_loop(connector, settings, name, endpoint['session'], config_path, inbox,
+                                   stop=stop, ready=ready, drain=drain)
+        except asyncio.CancelledError:
+            if not stop.is_set():
+                raise
+        finally:
+            drain.task = None
+
     if endpoint.get('cli') != 'claude':
-        asyncio.run(receive_loop(connector, settings, name, thread, config_path, stop=stop, ready=ready, drain=drain))
+        asyncio.run(receive())
         return
     store = Store(endpoint['mailbox_home'])
     try:
-        inbox = ClaudeInbox(store, settings['tenant'], name, thread)
+        inbox = ClaudeInbox(store, settings['tenant'], name, endpoint['session'])
         inbox.reconcile_turn()
-        asyncio.run(receive_loop(connector, settings, name, thread, config_path, inbox,
-                                 stop=stop, ready=ready, drain=drain))
+        asyncio.run(receive(inbox))
     finally:
         store.close()
 

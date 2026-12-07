@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
-from threading import Condition, Event, RLock
+from threading import Condition, Event, RLock, Thread
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 import uuid
@@ -308,11 +308,9 @@ class MachineTests(unittest.TestCase):
         second = receivers.running['worker']
         self.assertIsNot(second, first)
         second.drain.beat -= 1000
-        connection, loop = Mock(), Mock()
-        second.drain.connection, second.drain.loop = connection, loop
-        with patch('csl_nats_machine.asyncio.run_coroutine_threadsafe') as closing:
-            receivers.supervise_once(quiet)
-        closing.assert_called_once_with(connection.close.return_value, loop)
+        task = second.drain.task = Mock()
+        receivers.supervise_once(quiet)
+        task.get_loop.return_value.call_soon_threadsafe.assert_called_once_with(task.cancel)
         self.assertTrue(second.stop.is_set())
         self.assertEqual(len(threads), 2, 'no twin starts while the stuck thread is alive')
         receivers.supervise_once(quiet)
@@ -577,6 +575,74 @@ class MachineTests(unittest.TestCase):
         self.assertTrue(has_instructions(instruction_path().read_bytes()))
         self.assertEqual(global_claude.read_bytes(), b'Personal instructions\n')
         self.assertFalse((self.profile / 'CLAUDE.md').exists())
+
+    def test_watchdog_replaces_receiver_stalled_during_network_flap(self):
+        try:
+            from nats.aio.client import Client as SDKClient
+            from nats.js.errors import NotFoundError
+        except ImportError:
+            self.skipTest('nats-py SDK not installed')
+
+        self.assertEqual(self.apply('onboard', 'codex')['state'], 'ready')
+        self.connector.stop = Event()
+        receivers = Receivers(self.connector, self.config)
+        entered_close, release = Event(), Event()
+        tasks = []
+        self.addCleanup(release.set)
+
+        def spawn(target, *args):
+            thread = Thread(target=target, args=args, daemon=True)
+            tasks.append(thread)
+            thread.start()
+            return thread
+
+        self.connector.spawn.side_effect = spawn
+        failed = SDKClient()
+        failed._status = SDKClient.CONNECTED
+
+        async def stall_tls_shutdown():
+            entered_close.set()
+            while not release.is_set():
+                await asyncio.sleep(.01)
+
+        failed._transport = SimpleNamespace(close=Mock(), wait_closed=stall_tls_shutdown)
+
+        async def fetch(*args, **kwargs):
+            await asyncio.Future()
+
+        restored = SimpleNamespace(
+            connection=SimpleNamespace(is_closed=False, close=AsyncMock()),
+            broker='fixture', pull=AsyncMock(return_value=SimpleNamespace(fetch=fetch)),
+        )
+        broken = SimpleNamespace(connection=failed, pull=AsyncMock(side_effect=NotFoundError))
+        quiet = set()
+        with (patch.object(Client, 'connect_active', AsyncMock(side_effect=[broken, restored])),
+              patch('csl_nats_renewal.renew_if_due', AsyncMock(return_value=False)),
+              patch('csl_nats_hierarchy.HierarchySubscription.start', AsyncMock()),
+              patch('csl_nats_hierarchy.HierarchySubscription.refresh', AsyncMock()),
+              patch('csl_nats.CONNECTION_CLOSE_TIMEOUT', 30, create=True)):
+            try:
+                receivers.supervise_once(quiet)
+                original = receivers.running['worker']
+                self.assertTrue(entered_close.wait(2))
+                original.drain.beat -= 1000
+                receivers.supervise_once(quiet)
+                original.thread.join(2)
+                self.assertFalse(original.thread.is_alive(), 'retirement must interrupt a stalled TLS shutdown')
+                receivers.supervise_once(quiet)
+                replacement = receivers.running['worker']
+                self.assertTrue(replacement.ready.wait(2))
+                self.assertEqual(len(tasks), 2)
+                self.assertIsNot(replacement, original)
+                self.assertEqual(receivers.retiring, {})
+                self.assertFalse(self.connector.stop.is_set())
+            finally:
+                release.set()
+                self.connector.stop.set()
+                if 'worker' in receivers.running:
+                    receivers.abandon('worker')
+                for thread in tasks:
+                    thread.join(2)
 
     def test_machine_stop_cancels_pending_progress_without_stopping_siblings(self):
         self.connector.stop = Event()

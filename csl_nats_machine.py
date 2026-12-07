@@ -119,8 +119,7 @@ class ReceiverDrain:
     request: Event | None = None
     carry_claude: bool = False
     beat: float = 0.0
-    loop: object = None
-    connection: object = None
+    task: asyncio.Task | None = None
 
 
 @dataclass
@@ -207,17 +206,16 @@ class Receivers:
     def abandon(self, name):
         """Retire a receiver that no longer makes progress.
 
-        Its connection is closed so a blocked await fails, and no replacement
-        starts until its thread has exited: two loops on one inbox could
-        deliver or wake twice."""
+        Cancel the loop's receiver task even during broker connect or cleanup.
+        Wait for its thread to exit before starting a replacement."""
         run = self.running.pop(name)
         run.stop.set()
         self.retiring[name] = run
-        if run.drain.loop is not None and run.drain.connection is not None:
+        if task := run.drain.task:
             try:
-                asyncio.run_coroutine_threadsafe(run.drain.connection.close(), run.drain.loop)
+                task.get_loop().call_soon_threadsafe(task.cancel)
             except RuntimeError:
-                pass
+                pass  # The receiver loop already closed.
 
     def supervise_once(self, quiet):
         """Keep running receivers equal to the configured ones, without a connector restart.

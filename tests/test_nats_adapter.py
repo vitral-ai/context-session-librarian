@@ -1684,6 +1684,26 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
                         await sdk._error_cb(trailing_data)
                     reported.assert_called_once_with('nats: encountered error', exc_info=error)
 
+    async def test_sdk_close_deadline_closes_transport_after_stalled_flush(self):
+        try:
+            from nats.aio.client import Client as SDKClient
+        except ImportError:
+            self.skipTest('nats-py is not installed')
+
+        async def blocked():
+            await asyncio.Future()
+
+        sdk = SDKClient()
+        sdk._status = SDKClient.CONNECTED
+        sdk._current_server = object()
+        sdk._pending = [b'PING']
+        sdk._pending_data_size = 4
+        sdk._transport = SimpleNamespace(writelines=Mock(), drain=blocked, close=Mock())
+        with patch('csl_nats.CONNECTION_CLOSE_TIMEOUT', .02, create=True):
+            await asyncio.wait_for(close_best_effort(sdk), 1)
+        self.assertTrue(sdk.is_closed)
+        sdk._transport.close.assert_called_once_with()
+
     async def test_pull_restores_only_missing_durable_before_binding(self):
         try:
             from nats.errors import NoRespondersError
