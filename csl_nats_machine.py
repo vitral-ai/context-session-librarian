@@ -856,16 +856,48 @@ class Machine:
                 return 'stuck'
             return 'ready' if run.ready.is_set() else 'connecting'
 
-    def hooks_present(self, profile, home, tenant, name, session):
+    def hook_state(self, profile, home, tenant, name, session):
         hooks = claude_settings(profile / 'settings.json').get('hooks', {})
+        wrapper = self.launcher.parent.parent / 'claude-hooks' / f'{name}-hook.py'
+        legacy_counts, issued_counts = [], []
+        issued_conflict = False
         for event in HOOK_EVENTS:
-            command = shlex.join([sys.executable, str(self.launcher), 'bridge',
-                                  '--home', str(home), 'hook', '--agent', name, '--event', event,
-                                  '--nats-tenant', tenant, '--nats-hook-session', session])
-            handler = {'type': 'command', 'command': command, 'timeout': 10}
-            if not any(handler in group.get('hooks', []) for group in hooks.get(event, [])):
-                return False
-        return True
+            arguments = ['bridge', '--home', str(home), 'hook', '--agent', name, '--event', event,
+                         '--nats-tenant', tenant, '--nats-hook-session', session]
+            legacy, issued = 0, 0
+            for group in hooks.get(event, []):
+                for handler in group.get('hooks', []):
+                    if handler.get('type') != 'command':
+                        continue
+                    try:
+                        argv = shlex.split(handler.get('command', ''))
+                    except (TypeError, ValueError):
+                        continue
+                    if not argv:
+                        continue
+                    invoked = argv[0]
+                    if len(argv) > 1 and re.fullmatch(r'python[0-9.]*', Path(invoked).name):
+                        invoked = argv[1]
+                    if Path(invoked).expanduser() == wrapper:
+                        legacy += 1
+                    if argv[2:] == arguments:
+                        issued += 1
+                        if argv[:2] != [sys.executable, str(self.launcher)] or handler.get('timeout') != 10:
+                            issued_conflict = True
+            legacy_counts.append(legacy)
+            issued_counts.append(issued)
+        if any(legacy_counts):
+            if any(issued_counts):
+                return 'mixed'
+            try:
+                info = wrapper.lstat()
+            except OSError:
+                return 'legacy_incomplete'
+            trusted = stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o022
+            return 'legacy' if trusted and all(count == 1 for count in legacy_counts) else 'legacy_incomplete'
+        if issued_conflict or any(count > 1 for count in issued_counts):
+            return 'issued_conflict'
+        return 'ok' if all(issued_counts) else 'missing'
 
     def inspect(self, name):
         """Local facts about one agent: no secrets, no message content."""
@@ -903,7 +935,7 @@ class Machine:
                     others.append(identifier(record['sessionId']))
             if others:
                 result['wrong_session'] = sorted(others)
-            result['hooks'] = 'ok' if self.hooks_present(profile, home, raw['tenant'], name, session) else 'missing'
+            result['hooks'] = self.hook_state(profile, home, raw['tenant'], name, session)
             value = claude_settings(profile / 'settings.json').get('crossSessionInbound')
             result['cross_session'] = value if isinstance(value, str) else None
         else:
@@ -943,8 +975,16 @@ class Machine:
             self.hooks(Path(configured['claude_config']).expanduser(), Path(configured['mailbox_home']).expanduser(),
                        raw['tenant'], name, facts['session'], True)
             findings.append({'check': 'hooks', 'state': 'fixed', 'detail': 'hook entries added'})
-        elif facts['hooks'] == 'ok':
-            findings.append({'check': 'hooks', 'state': 'ok', 'detail': ''})
+        elif facts['hooks'] in ('ok', 'legacy'):
+            detail = 'existing legacy hooks' if facts['hooks'] == 'legacy' else ''
+            findings.append({'check': 'hooks', 'state': 'ok', 'detail': detail})
+        elif facts['hooks'] in ('mixed', 'legacy_incomplete', 'issued_conflict'):
+            details = {
+                'mixed': 'legacy and issued hooks are both configured',
+                'legacy_incomplete': 'legacy hooks are incomplete or the wrapper is invalid',
+                'issued_conflict': 'issued hooks are duplicated or use a different launcher',
+            }
+            findings.append({'check': 'hooks', 'state': 'needs_person', 'detail': details[facts['hooks']]})
         if facts['process'] != 'live':
             findings.append({'check': 'session', 'state': 'needs_person',
                              'detail': f"session {facts['session']} is {facts['process']}; csl agents open {name}"})

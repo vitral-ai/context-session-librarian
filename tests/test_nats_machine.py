@@ -1043,6 +1043,37 @@ class MachineTests(unittest.TestCase):
         with self.assertRaises(Exception):
             machine.apply_request({'action': 'inspect', 'name': 'worker', 'extra': 1})
 
+    def test_doctor_preserves_legacy_hooks_and_refuses_partial_or_mixed_routes(self):
+        from csl_nats_machine import HOOK_EVENTS
+
+        with patch('csl_bridge_claude_notify.endpoint', return_value='1:100'):
+            self.assertEqual(self.apply('onboard', 'claude')['state'], 'ready')
+        settings = self.profile / 'settings.json'
+        issued = read_private(settings)['hooks']
+        launcher = self.root / 'csl-live/nats-slice5-fixture/csl'
+        wrapper = launcher.parent.parent / 'claude-hooks/worker-hook.py'
+        write_private(wrapper, '# Existing private wrapper')
+        self.machine.launcher = launcher
+        legacy = {event: [{'hooks': [{'type': 'command',
+                                     'command': shlex.join([sys.executable, str(wrapper), event])}]}]
+                  for event in HOOK_EVENTS}
+        cases = [
+            (legacy, 'legacy', 'ok'),
+            ({event: legacy[event] + issued[event] for event in HOOK_EVENTS}, 'mixed', 'needs_person'),
+            ({event: legacy[event] for event in HOOK_EVENTS if event != 'Stop'}, 'legacy_incomplete', 'needs_person'),
+        ]
+        with (patch('csl_bridge_claude_notify.endpoint', return_value=None),
+              patch.object(self.machine, 'adapter_state', return_value='ready')):
+            for hooks, state, finding in cases:
+                with self.subTest(state=state):
+                    write_private(settings, encode({'hooks': hooks, 'unrelated': 'keep'}))
+                    original = settings.read_bytes()
+                    report = self.machine.doctor('worker')
+                    self.assertEqual(report['inspect']['hooks'], state)
+                    facts = {item['check']: item['state'] for item in report['findings']}
+                    self.assertEqual(facts['hooks'], finding)
+                    self.assertEqual(settings.read_bytes(), original)
+
     def test_fork_creates_a_new_native_session_for_codex_and_claude(self):
         self.assertEqual(self.apply('onboard', 'codex'), {'state': 'ready', 'step': 'onboarded'})
         forked = str(uuid.uuid4())
