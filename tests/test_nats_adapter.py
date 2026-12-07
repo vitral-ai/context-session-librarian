@@ -1695,6 +1695,7 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
 
         sdk = SDKClient()
         sdk._status = SDKClient.CONNECTED
+        sdk._flush_queue = asyncio.Queue()
         sdk._current_server = object()
         sdk._pending = [b'PING']
         sdk._pending_data_size = 4

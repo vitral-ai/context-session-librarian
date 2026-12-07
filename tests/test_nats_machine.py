@@ -599,6 +599,7 @@ class MachineTests(unittest.TestCase):
         self.connector.spawn.side_effect = spawn
         failed = SDKClient()
         failed._status = SDKClient.CONNECTED
+        failed._flush_queue = asyncio.Queue()
 
         async def stall_tls_shutdown():
             entered_close.set()
@@ -642,6 +643,96 @@ class MachineTests(unittest.TestCase):
                 if 'worker' in receivers.running:
                     receivers.abandon('worker')
                 for thread in tasks:
+                    thread.join(2)
+
+    def test_claude_retirement_retries_cancellation_during_batched_pull(self):
+        try:
+            from nats.aio.client import Client as SDKClient
+            from nats.aio.msg import Msg
+            from nats.aio.subscription import Subscription
+            from nats.js.client import JetStreamContext
+            from nats.js.errors import NotFoundError
+        except ImportError:
+            self.skipTest('nats-py SDK not installed')
+
+        with patch('csl_bridge_claude_notify.endpoint', return_value='1:100'):
+            self.assertEqual(self.apply('onboard', 'claude')['state'], 'ready')
+        self.connector.stop = Event()
+        receivers = Receivers(self.connector, self.config)
+        first_publish, second_publish = Event(), Event()
+        threads = []
+
+        def spawn(target, *args):
+            thread = Thread(target=target, args=args, daemon=True)
+            threads.append(thread)
+            thread.start()
+            return thread
+
+        self.connector.spawn.side_effect = spawn
+        failed = SDKClient()
+        failed._status = SDKClient.CONNECTED
+        failed._flush_queue = asyncio.Queue()
+        failed._transport = SimpleNamespace(close=Mock(), wait_closed=AsyncMock())
+        flap = SimpleNamespace(connection=failed, pull=AsyncMock(side_effect=NotFoundError))
+
+        sdk = SDKClient()
+        sdk._status = SDKClient.CONNECTED
+        sdk._max_pending_size = 1
+        sdk._flusher_task = Mock()
+        sdk._flusher_task.done.return_value = False
+        sub = Subscription(sdk, subject='fixture-inbox')
+        pull = JetStreamContext.PullSubscription(sdk.jetstream(), sub, 'CSL_MSG', 'agent-worker', b'fixture-inbox')
+
+        class StalledFlusher(asyncio.Queue):
+            async def put(self, future):
+                if not first_publish.is_set():
+                    sub._pending_queue.put_nowait(Msg(sdk, headers={'Status': '404'}))
+                    first_publish.set()
+                else:
+                    second_publish.set()
+                await asyncio.Future()
+
+        sdk._flush_queue = StalledFlusher(maxsize=1)
+        sdk._flush_queue.put_nowait(None)
+        sdk._transport = SimpleNamespace(close=Mock(), wait_closed=AsyncMock())
+        blocked = SimpleNamespace(connection=sdk, broker='fixture', pull=AsyncMock(return_value=pull))
+
+        async def healthy_fetch(*args, **kwargs):
+            await asyncio.Future()
+
+        restored = SimpleNamespace(connection=SimpleNamespace(is_closed=False, close=AsyncMock()),
+                                   broker='fixture', pull=AsyncMock(return_value=SimpleNamespace(fetch=healthy_fetch)))
+        quiet = set()
+        with (patch.object(Client, 'connect_active', AsyncMock(side_effect=[flap, blocked, restored])),
+              patch('csl_nats_renewal.renew_if_due', AsyncMock(return_value=False)),
+              patch('csl_nats_hierarchy.HierarchySubscription.start', AsyncMock()),
+              patch('csl_nats_hierarchy.HierarchySubscription.refresh', AsyncMock()),
+              patch('csl_nats_turns.report', AsyncMock())):
+            try:
+                receivers.supervise_once(quiet)
+                old = receivers.running['worker']
+                self.assertTrue(first_publish.wait(8), 'expected network flap followed by a blocked batch fetch')
+                old.drain.beat -= 1000
+                receivers.supervise_once(quiet)
+                self.assertTrue(second_publish.wait(2), 'SDK consumes the first cancel and starts a second publish')
+                self.assertIs(receivers.retiring['worker'], old)
+                self.assertEqual(len(threads), 1)
+                receivers.supervise_once(quiet)
+                old.thread.join(3)
+                self.assertFalse(old.thread.is_alive(), 'retirement must finish after the SDK swallowed a cancel')
+                receivers.supervise_once(quiet)
+                replacement = receivers.running['worker']
+                self.assertTrue(replacement.ready.wait(2))
+                self.assertEqual(len(threads), 2)
+                self.assertEqual(receivers.retiring, {})
+                self.assertFalse(self.connector.stop.is_set())
+            finally:
+                self.connector.stop.set()
+                for run in [*receivers.running.values(), *receivers.retiring.values()]:
+                    run.stop.set()
+                    if task := run.drain.task:
+                        task.get_loop().call_soon_threadsafe(task.cancel)
+                for thread in threads:
                     thread.join(2)
 
     def test_machine_stop_cancels_pending_progress_without_stopping_siblings(self):
