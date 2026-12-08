@@ -531,6 +531,8 @@ class Machine:
     def hooks(self, profile, home, tenant, name, session, enabled):
         path = profile / 'settings.json'
         settings = claude_settings(path)
+        if enabled and self.hook_install_state(profile, home, tenant, name, session, settings=settings) != 'missing':
+            return
         original = encode(settings)
         hooks = settings.setdefault('hooks', {})
         for event in HOOK_EVENTS:
@@ -583,6 +585,8 @@ class Machine:
         session = endpoint['session']
         if endpoint['cli'] == 'claude':
             home, profile = Path(endpoint['mailbox_home']), Path(endpoint['claude_config'])
+            if enabled:
+                self.hook_install_state(profile, home, tenant, name, session)
             store = Store(home, create=enabled)
             try:
                 self.binding(store, name, session, enabled)
@@ -858,8 +862,16 @@ class Machine:
                 return 'stuck'
             return 'ready' if run.ready.is_set() else 'connecting'
 
-    def hook_state(self, profile, home, tenant, name, session):
-        hooks = claude_settings(profile / 'settings.json').get('hooks', {})
+    def hook_install_state(self, profile, home, tenant, name, session, *, settings=None):
+        state = self.hook_state(profile, home, tenant, name, session, settings=settings)
+        if state not in ('missing', 'ok', 'legacy'):
+            raise BridgeError(f'Cannot install Claude hooks with existing state {state}')
+        return state
+
+    def hook_state(self, profile, home, tenant, name, session, *, settings=None):
+        if settings is None:
+            settings = claude_settings(profile / 'settings.json')
+        hooks = settings.get('hooks', {})
         wrapper = self.launcher.parent.parent / 'claude-hooks' / f'{name}-hook.py'
         legacy_counts, issued_counts = [], []
         issued_conflict = False
@@ -1073,6 +1085,11 @@ class Machine:
                        else self.forked_profile(session) or self.claude_profile(session))
             mailbox = Path(previous['mailbox_home']).expanduser() if previous else self.mailbox_dir / name
             endpoint.update(claude_config=str(profile), mailbox_home=str(mailbox))
+            # This step always precedes any credential, receiver or mapping change.
+            self.step = 'claude_hook_preflight'
+            state = self.hook_install_state(profile, mailbox, raw['tenant'], name, session)
+            if state == 'legacy' and not previous:
+                raise BridgeError('Legacy Claude hooks require an existing local binding')
         else:
             self.step = 'native_attachment'
             if not self.connector.attach_loaded_thread(session):

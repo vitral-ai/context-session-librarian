@@ -1074,6 +1074,47 @@ class MachineTests(unittest.TestCase):
                     self.assertEqual(facts['hooks'], finding)
                     self.assertEqual(settings.read_bytes(), original)
 
+    def test_claude_reonboard_preserves_legacy_hooks_and_refuses_conflicts_before_install(self):
+        from csl_nats_machine import HOOK_EVENTS
+
+        name = 'top-level'
+        with patch('csl_bridge_claude_notify.endpoint', return_value='1:100'):
+            self.assertEqual(self.apply('onboard', 'claude', name=name)['state'], 'ready')
+        settings = self.profile / 'settings.json'
+        issued = read_private(settings)['hooks']
+        launcher = self.root / 'csl-live/nats-slice5-fixture/csl'
+        wrapper = launcher.parent.parent / 'claude-hooks' / f'{name}-hook.py'
+        write_private(wrapper, '# Existing private wrapper')
+        self.machine.launcher = launcher
+        legacy = {event: [{'hooks': [{'type': 'command',
+                                     'command': shlex.join([sys.executable, str(wrapper), event])}]}]
+                  for event in HOOK_EVENTS}
+        write_private(settings, encode({'hooks': legacy, 'unrelated': 'keep'}))
+        original = settings.read_bytes()
+        old_stat = settings.stat()
+        credential = self.root / 'creds' / f'{name}.creds'
+        with patch('csl_nats_machine.enrollment_credentials', return_value='replacement credential'):
+            self.assertEqual(self.apply('onboard', 'claude', name=name), {'state': 'ready', 'step': 'onboarded'})
+        self.assertEqual(credential.read_text(), 'replacement credential')
+        self.assertEqual(settings.read_bytes(), original)
+        self.assertEqual((settings.stat().st_ino, settings.stat().st_mtime_ns),
+                         (old_stat.st_ino, old_stat.st_mtime_ns))
+        config_before = self.config.read_bytes()
+        self.receivers.stop.reset_mock()
+        self.receivers.start.reset_mock()
+        for hooks in ({event: legacy[event] + issued[event] for event in HOOK_EVENTS},
+                      {event: legacy[event] for event in HOOK_EVENTS if event != 'Stop'}):
+            write_private(settings, encode({'hooks': hooks, 'unrelated': 'keep'}))
+            before = settings.read_bytes()
+            self.assertEqual(self.apply('onboard', 'claude', name=name),
+                             {'state': 'failed', 'step': 'claude_hook_preflight'})
+            self.assertEqual(settings.read_bytes(), before)
+        self.assertEqual(credential.read_text(), 'replacement credential')
+        self.assertEqual(self.config.read_bytes(), config_before)
+        self.receivers.stop.assert_not_called()
+        self.receivers.start.assert_not_called()
+        self.assertFalse(self.store.rows('SELECT * FROM nats_provisioning'))
+
     def test_fork_creates_a_new_native_session_for_codex_and_claude(self):
         self.assertEqual(self.apply('onboard', 'codex'), {'state': 'ready', 'step': 'onboarded'})
         forked = str(uuid.uuid4())
