@@ -60,16 +60,18 @@ type Service struct {
 
 	// Only the active primary runs control. Serialize its mutations across
 	// subscriptions, including administration and the scheduled delivery pass.
-	mu                 sync.Mutex
-	readSlots          chan struct{}
-	fleetSlots         chan struct{}
-	lastAccepted       time.Time
-	revocationWake     chan struct{}
-	revocationHelperMu sync.Mutex
-	enrollmentMu       sync.Mutex
-	hierarchyAnnounced uint64
-	messageIndex       *messagePairIndex
-	leaseClock         func() (leaseStamp, error)
+	mu                   sync.Mutex
+	readSlots            chan struct{}
+	fleetSlots           chan struct{}
+	lastAccepted         time.Time
+	revocationWake       chan struct{}
+	revocationHelperMu   sync.Mutex
+	credentialNoticeMu   sync.Mutex
+	credentialNoticeNext time.Time
+	enrollmentMu         sync.Mutex
+	hierarchyAnnounced   uint64
+	messageIndex         *messagePairIndex
+	leaseClock           func() (leaseStamp, error)
 }
 
 func Open(ctx context.Context, conn *nats.Conn, config Config) (*Service, error) {

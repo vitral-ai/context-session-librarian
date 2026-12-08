@@ -1394,7 +1394,7 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
     from functools import partial
     from nats.errors import Error, TimeoutError as NatsTimeout
     from csl_native_window import WindowReporter
-    from csl_nats_renewal import renew_if_due
+    from csl_nats_renewal import CredentialsExpired, renew_if_due
     from csl_nats_check import readiness
 
     from csl_nats_hierarchy import Hierarchy, HierarchySubscription
@@ -1404,7 +1404,7 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
     def stopping():
         return stop.is_set() or connector.stop.is_set()
 
-    errors = (Error, OSError, ValueError, RuntimeRejected, RuntimeUnavailable, sqlite3.Error)
+    errors = (Error, OSError, ValueError, RuntimeRejected, RuntimeUnavailable, sqlite3.Error, CredentialsExpired)
     wake_errors = errors + (KeyError, TypeError)
     ledger = Ledger(connector.store, settings['tenant'], agent, thread)
     turn_store = claude.store if claude else connector.store
@@ -1432,12 +1432,19 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
             return False
         try:
             renewed = await renew_if_due(client, credentials)
-        except errors as error:
+        except errors + (BridgeError,) as error:
             LOG.warning('NATS renewal for %s deferred (%s)', agent, type(error).__name__)
             next_renewal = time.monotonic() + 30
             return False
         next_renewal = time.monotonic() + 300
         return renewed
+
+    def credential_stamp():
+        try:
+            info = os.stat(credentials)
+            return info.st_dev, info.st_ino, info.st_mtime_ns
+        except FileNotFoundError:
+            return None
 
     def beat():
         if drain is not None:
@@ -1448,6 +1455,9 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
         client = None
         progress = None
         try:
+            # Detect atomic replacements made by independent machine renewal
+            # or by a local operator while this connection is still valid.
+            installed_credential = credential_stamp()
             client = await Client.connect_active(settings, agent)
             # Renewal only needs control authentication. An unavailable inbox
             # must not prevent an otherwise healthy credential from rotating.
@@ -1465,7 +1475,7 @@ async def receive_loop(connector, settings, agent, thread, config_path, claude=N
             next_recovery = next_wake = 0
             while not stopping() and not client.connection.is_closed:
                 beat()
-                if await check_renewal(client):
+                if credential_stamp() != installed_credential or await check_renewal(client):
                     break
                 if codex_pending:
                     await codex_pending.settle(client, ledger, deliver, woken_ids, check_probe, errors, stopping,
@@ -1566,6 +1576,7 @@ def local_receivers(connector, settings, *, quiet=()):
 
 def start(connector, config_path):
     from csl_nats_hierarchy import install_instructions
+    from csl_nats_renewal import maintain_credentials
 
     config_path = Path(config_path).expanduser().absolute()
     machine_config = os.environ.get('CSL_NATS_MACHINE_CONFIG')
@@ -1591,6 +1602,7 @@ def start(connector, config_path):
         LOG.warning('Could not install the CSL hierarchy instructions in Codex AGENTS.md (%s)', type(error).__name__)
     for agent, endpoint in healthy.items():
         receivers.start(settings, agent, endpoint)
+    connector.spawn(maintain_credentials, connector, config_path)
     connector.spawn(receivers.supervise)
     if machine and machine.credentials:
         # Metadata without machine credentials (a laptop) has no provisioning route.

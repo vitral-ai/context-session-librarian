@@ -4228,6 +4228,127 @@ func TestOperatorMode(t *testing.T) {
 			t.Fatal("join can reserve a machine with a migrated identity")
 		}
 	})
+	t.Run("EnrollmentPreservesCoordinatorHierarchy", func(t *testing.T) {
+		register("preserved-coordinator-a", "orchestrator")
+		register("preserved-coordinator-b", "orchestrator")
+		request := enrollmentRequest{Name: "preserved-top-level", CLI: "codex", Machine: "laptop",
+			Thread: randomID(), Coordinator: "none", Role: "orchestrator"}
+		if err := service.validateEnrollment(ctx, request); err != nil {
+			t.Fatal(err)
+		}
+		if _, created, step := service.registerEnrollment(ctx, request); !created || step != "" {
+			t.Fatalf("top-level enrollment failed at %q", step)
+		}
+		assertCoordinators := func(want []string) {
+			t.Helper()
+			got, _, err := readState[Agent](ctx, service.state, "agent."+request.Name)
+			if err != nil || got.Role != "orchestrator" || !slices.Equal(got.Coordinators, want) {
+				t.Fatalf("unexpected registration for %s: %#v, %v", request.Name, got, err)
+			}
+		}
+		assertCoordinators(nil)
+		request.Coordinator, request.Role = "", ""
+		if _, created, step := service.registerEnrollment(ctx, request); created || step != "" {
+			t.Fatalf("top-level re-enrollment failed at %q", step)
+		}
+		assertCoordinators(nil)
+		want := []string{"preserved-coordinator-a", "preserved-coordinator-b"}
+		admin(map[string]any{"action": "set-coordinators", "name": request.Name, "coordinators": want})
+		if _, created, step := service.registerEnrollment(ctx, request); created || step != "" {
+			t.Fatalf("existing re-enrollment failed at %q", step)
+		}
+		assertCoordinators(want)
+		request.Coordinator = "none"
+		if _, _, step := service.registerEnrollment(ctx, request); step != "coordinator_conflict" {
+			t.Fatalf("coordinator removal returned %q", step)
+		}
+		assertCoordinators(want)
+	})
+	t.Run("CredentialExpiryNotices", func(t *testing.T) {
+		now := time.Now().UTC()
+		service.credentialNoticeNext = time.Time{}
+		const coordinator = "expiry-coordinator"
+		const coordinated = "expiry-coordinated"
+		const top = "expiry-top-level"
+		register(coordinator, "orchestrator")
+		if _, _, err := readState[Agent](ctx, service.state, "agent.comms-orchestrator"); errors.Is(err, jetstream.ErrKeyNotFound) {
+			register("comms-orchestrator", "orchestrator")
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		// Seed the verified directional grant in this single-broker fixture.
+		if err := writeState(ctx, service.state, "pair."+coordinator+".comms-orchestrator", true, 0); err != nil {
+			t.Fatal(err)
+		}
+		register(coordinated, "worker")
+		register(top, "orchestrator")
+		admin(map[string]any{"action": "set-coordinators", "name": coordinated, "coordinators": []string{coordinator}})
+		service.mu.Lock()
+		for name, duration := range map[string]time.Duration{coordinated: 3 * time.Hour, top: 2 * time.Hour} {
+			if err := writeState(ctx, service.state, "credential."+name+".overlap", now.Add(duration), 0); err != nil {
+				service.mu.Unlock()
+				t.Fatal(err)
+			}
+		}
+		service.mu.Unlock()
+		// Pending pulls are needed even for the live relay. No window or
+		// contents are synthesized, and notices are recorded on the real broker.
+		consumer, err := service.stream.Consumer(ctx, "agent-"+coordinator)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := consumer.Fetch(2, jetstream.FetchMaxWait(8*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		for {
+			info, err := consumer.Info(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.NumWaiting > 0 {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatal("no live notice pull")
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+
+		if err := service.credentialExpiryNotices(ctx); err != nil {
+			t.Fatal(err)
+		}
+		for _, test := range []struct {
+			name     string
+			deadline time.Duration
+			relay    bool
+		}{{coordinated, 3 * time.Hour, false}, {top, 2 * time.Hour, true}} {
+			id := stableID("credential-expiry." + test.name + "." + now.Add(test.deadline).Format(time.RFC3339Nano) + "." + coordinator)
+			record, revision, err := readState[messageRecord](ctx, service.state, "message."+id)
+			if err != nil || record.Sequence == 0 || record.Envelope.To != coordinator ||
+				record.Envelope.Urgency != "urgent" ||
+				strings.Contains(record.Envelope.Body, "relay this notice") != test.relay {
+				t.Fatalf("missing exact expiry notice for %s: %#v, %v", test.name, record, err)
+			}
+			service.credentialNoticeNext = time.Time{}
+			if err := service.credentialExpiryNotices(ctx); err != nil {
+				t.Fatal(err)
+			}
+			_, repeated, err := readState[messageRecord](ctx, service.state, "message."+id)
+			if err != nil || repeated != revision {
+				t.Fatalf("expiry notice repeated for %s: %d vs %d, %v", test.name, repeated, revision, err)
+			}
+		}
+
+		recipient, relay := expiryNoticeRecipient(top, []string{coordinator}, "", "comms-orchestrator", []commsStatusAgent{
+			{Name: coordinator, CLI: "claude", CredentialState: "current_issuance", WaitingPulls: 1, LatestIssuedExpiry: now},
+			{Name: "comms-orchestrator", CLI: "codex", CredentialState: "current_issuance", WaitingPulls: 1,
+				LatestIssuedExpiry: now.Add(time.Hour)},
+		}, now, func(string) bool { return false })
+		if recipient != "comms-orchestrator" || relay {
+			t.Fatalf("expired coordinator did not fall back to the live comms delegate: %s, %t", recipient, relay)
+		}
+	})
 	t.Run("CommsReissue", func(t *testing.T) {
 		service.mu.Lock()
 		originalClock := service.clock
@@ -4286,13 +4407,52 @@ func TestOperatorMode(t *testing.T) {
 		bad.Proof = ""
 		assertResponseCode(t, fixtureRequest(t, ctx, owner, subject, bad), "forbidden")
 		assertResponseCode(t, fixtureRequest(t, ctx, peer, "csl.vi.ctl.admin.worker-a", req), "forbidden")
+		delegateSubject := "csl.vi.delegated.comms-orchestrator"
+		prefix := "_INBOX.csl.vi.delegated.comms-orchestrator"
+		delegateCred := fixtureCredentials(t, account, "repair-delegate", []string{delegateSubject}, []string{prefix + ".>"})
+		delegate, err := nats.Connect(url, nats.UserJWTAndSeed(delegateCred.JWT, delegateCred.Seed), nats.CustomInboxPrefix(prefix))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer delegate.Close()
+		const delegateKey = "agent.comms-orchestrator"
+		delegateRecord, delegateRevision, err := readState[Agent](ctx, service.state, delegateKey)
+		if errors.Is(err, jetstream.ErrKeyNotFound) {
+			register("comms-orchestrator", "orchestrator")
+			delegateRecord, delegateRevision, err = readState[Agent](ctx, service.state, delegateKey)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		originalDelegate := delegateRecord
+		delegateRecord.Role, delegateRecord.Machine = "orchestrator", "other-fixture"
+		if err := writeState(ctx, service.state, delegateKey, delegateRecord, delegateRevision); err != nil {
+			t.Fatal(err)
+		}
+		assertResponseCode(t, fixtureRequest(t, ctx, delegate, delegateSubject, req), "forbidden")
+		delegateRecord, delegateRevision, err = readState[Agent](ctx, service.state, delegateKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		delegateRecord.Machine = req.Machine
+		if err := writeState(ctx, service.state, delegateKey, delegateRecord, delegateRevision); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_, revision, err := readState[Agent](ctx, service.state, "agent.comms-orchestrator")
+			if err != nil {
+				t.Error(err)
+			} else if err := writeState(ctx, service.state, "agent.comms-orchestrator", originalDelegate, revision); err != nil {
+				t.Error(err)
+			}
+		}()
 		var issued struct {
 			JWT       string
 			ExpiresAt time.Time `json:"expires_at"`
 		}
 		var firstJWT string
 		for attempt := range 2 {
-			result := fixtureRequest(t, ctx, owner, subject, req)
+			result := fixtureRequest(t, ctx, delegate, delegateSubject, req)
 			assertResponseCode(t, result, "")
 			if err := json.Unmarshal(result, &issued); err != nil || issued.JWT == "" ||
 				!issued.ExpiresAt.Equal(old.ExpiresAt.Add(credentialLifetime+time.Second)) {

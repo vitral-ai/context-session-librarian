@@ -33,6 +33,19 @@ class EnrollmentTests(unittest.TestCase):
             'thread': self.thread, 'coordinator': 'alice', 'pairs': ['alice', 'bob'],
         })
 
+    def test_owner_onboard_allows_no_coordinator_or_preserving_existing(self):
+        argv = ['agents', 'onboard', 'top-level', '--cli', 'codex', '--machine', 'laptop',
+                '--thread', self.thread, '--nats-config', str(self.path), '--owner-creds', str(self.credential)]
+        for flags, expected in (([], {}), (['--coordinator', 'none'], {'coordinator': 'none'})):
+            with (patch('csl_nats_enrollment.call_owner', new_callable=AsyncMock) as call,
+                  redirect_stdout(io.StringIO())):
+                call.return_value = {'state': 'onboarded', 'step': 'complete'}
+                self.assertEqual(main(argv + flags), 0)
+                call.assert_awaited_once_with(self.path, self.credential, {
+                    'action': 'onboard', 'name': 'top-level', 'cli': 'codex', 'machine': 'laptop',
+                    'thread': self.thread, 'pairs': [], **expected,
+                })
+
     def test_owner_rebind_passes_same_operation_id_without_automatic_retry(self):
         operation_id = str(uuid.uuid4())
         request = AsyncMock(side_effect=[{}, {'state': 'failed', 'step': 'fence_old_keys'}])

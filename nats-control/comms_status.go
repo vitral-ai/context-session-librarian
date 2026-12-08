@@ -26,9 +26,16 @@ type commsStatusAgent struct {
 	LastConsumerActivity time.Time              `json:"last_consumer_activity,omitzero"`
 }
 
+type commsStatusResult struct {
+	ObservedAt time.Time          `json:"observed_at"`
+	Agents     []commsStatusAgent `json:"agents"`
+	expiring   map[string]time.Time
+	registry   map[string]Agent
+}
+
 // commsStatus returns broker evidence. A valid issuance can exist before
 // installation, and a consumer pull does not prove the native window is open.
-func (s *Service) commsStatus(ctx context.Context, body []byte) (any, error) {
+func (s *Service) commsStatus(ctx context.Context, body []byte) (*commsStatusResult, error) {
 	var request struct {
 		Action  string `json:"action"`
 		Machine string `json:"machine,omitempty"`
@@ -43,6 +50,7 @@ func (s *Service) commsStatus(ctx context.Context, body []byte) (any, error) {
 	agents := make(map[string]Agent)
 	revoked := make(map[string]bool)
 	expiry := make(map[string]time.Time)
+	expiring := make(map[string]time.Time)
 	sessions := make(map[string][]string)
 	sessionOwners := make(map[string]string)
 	windows := make(map[string]nativeWindowRecord)
@@ -71,6 +79,12 @@ func (s *Service) commsStatus(ctx context.Context, body []byte) (any, error) {
 					return err
 				}
 				expiry[name] = later(expiry[name], expires)
+				// A rotation leaves overlapping issuances. Keep the nearing
+				// deadline even when the replacement was already issued.
+				if expires.After(now) && !expires.After(now.Add(credentialRenewalWindow)) &&
+					(expiring[name].IsZero() || expires.Before(expiring[name])) {
+					expiring[name] = expires
+				}
 			case "native-window":
 				var window nativeWindowRecord
 				if err := json.Unmarshal(entry.Value(), &window); err != nil {
@@ -140,8 +154,5 @@ func (s *Service) commsStatus(ctx context.Context, body []byte) (any, error) {
 		rows = append(rows, row)
 	}
 	slices.SortFunc(rows, func(a, b commsStatusAgent) int { return strings.Compare(a.Name, b.Name) })
-	return struct {
-		ObservedAt time.Time          `json:"observed_at"`
-		Agents     []commsStatusAgent `json:"agents"`
-	}{now, rows}, nil
+	return &commsStatusResult{ObservedAt: now, Agents: rows, expiring: expiring, registry: agents}, nil
 }

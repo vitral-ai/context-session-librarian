@@ -109,6 +109,15 @@ func (s *Service) delegatedAgent(ctx context.Context, caller string) (Agent, err
 
 func (s *Service) delegatedOperation(ctx context.Context, actor, action string, body []byte) (any, error) {
 	switch action {
+	case "comms-reissue":
+		delegate, err := s.delegatedAgent(ctx, s.config.OwnerDelegate)
+		if err != nil {
+			return nil, err
+		}
+		if !machineName.MatchString(delegate.Machine) {
+			return nil, forbidden("credential recovery requires a registered delegate machine")
+		}
+		return s.reissueCommsCredentialAs(ctx, body, actor, delegate.Machine)
 	case "comms-invite":
 		return s.createCommsInvite(ctx, body, actor)
 	case "delivery":
