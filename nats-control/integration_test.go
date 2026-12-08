@@ -2234,6 +2234,33 @@ func TestOperatorMode(t *testing.T) {
 				}()
 				return out
 			}
+			if cli == "claude" {
+				conflicted := input
+				conflicted.Name, conflicted.Thread, conflicted.Coordinator = "legacy-hook-conflict", randomID(), "none"
+				replies := sendOwner(conflicted)
+				probe, err := requests.NextMsg(5 * time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := probe.Respond([]byte(`{"state":"failed","step":"claude_hook_preflight"}`)); err != nil {
+					t.Fatal(err)
+				}
+				if unexpected, err := requests.NextMsg(300 * time.Millisecond); !errors.Is(err, nats.ErrTimeout) {
+					if unexpected != nil {
+						_ = unexpected.Respond([]byte(`{"state":"ready"}`))
+					}
+					t.Fatalf("preflight refusal sent a second machine mutation: %v", err)
+				}
+				var result enrollmentResult
+				reply := <-replies
+				if reply == nil || json.Unmarshal(reply.Data, &result) != nil || result.State != "failed" ||
+					result.Step != "install_mapping" || result.Detail != "claude_hook_preflight" {
+					t.Fatalf("unexpected preflight refusal: %+v", result)
+				}
+				if _, _, err := readState[Agent](ctx, service.state, "agent."+conflicted.Name); !errors.Is(err, jetstream.ErrKeyNotFound) {
+					t.Fatalf("preflight refusal left broker registration: %v", err)
+				}
+			}
 			expectProvision := func(subscription *nats.Subscription, action string) provisionRequest {
 				t.Helper()
 				msg, err := subscription.NextMsg(5 * time.Second)
@@ -4270,6 +4297,7 @@ func TestOperatorMode(t *testing.T) {
 		const coordinator = "expiry-coordinator"
 		const coordinated = "expiry-coordinated"
 		const top = "expiry-top-level"
+		const rotated = "expiry-already-rotated"
 		register(coordinator, "orchestrator")
 		if _, _, err := readState[Agent](ctx, service.state, "agent.comms-orchestrator"); errors.Is(err, jetstream.ErrKeyNotFound) {
 			register("comms-orchestrator", "orchestrator")
@@ -4280,17 +4308,40 @@ func TestOperatorMode(t *testing.T) {
 		if err := writeState(ctx, service.state, "pair."+coordinator+".comms-orchestrator", true, 0); err != nil {
 			t.Fatal(err)
 		}
-		register(coordinated, "worker")
-		register(top, "orchestrator")
-		admin(map[string]any{"action": "set-coordinators", "name": coordinated, "coordinators": []string{coordinator}})
-		service.mu.Lock()
-		for name, duration := range map[string]time.Duration{coordinated: 3 * time.Hour, top: 2 * time.Hour} {
-			if err := writeState(ctx, service.state, "credential."+name+".overlap", now.Add(duration), 0); err != nil {
-				service.mu.Unlock()
+		for _, test := range []struct {
+			name   string
+			role   string
+			window time.Duration
+		}{{coordinated, "worker", 3 * time.Hour}, {top, "orchestrator", 2 * time.Hour}, {rotated, "worker", 0}} {
+			raw := admin(map[string]any{"action": "register", "name": test.name, "role": test.role,
+				"cli": "codex", "machine": "fixture"})
+			var cred credentials
+			if err := json.Unmarshal(raw, &cred); err != nil {
 				t.Fatal(err)
 			}
+			claims, err := jwt.DecodeUserClaims(cred.JWT)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if test.window == 0 {
+				// A newer issuance already exists. Its long validity should
+				// suppress the alert about the overlapping older key.
+				if err := writeState(ctx, service.state, "credential."+test.name+".overlap", now.Add(time.Hour), 0); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				key := "credential." + test.name + "." + claims.Subject
+				if err := service.state.Delete(ctx, key); err != nil {
+					t.Fatal(err)
+				}
+				if err := writeState(ctx, service.state, key, now.Add(test.window), 0); err != nil {
+					t.Fatal(err)
+				}
+			}
 		}
-		service.mu.Unlock()
+		admin(map[string]any{"action": "set-coordinators", "name": coordinated, "coordinators": []string{coordinator}})
+		admin(map[string]any{"action": "set-coordinators", "name": rotated, "coordinators": []string{coordinator}})
+
 		// Pending pulls are needed even for the live relay. No window or
 		// contents are synthesized, and notices are recorded on the real broker.
 		consumer, err := service.stream.Consumer(ctx, "agent-"+coordinator)
@@ -4340,6 +4391,19 @@ func TestOperatorMode(t *testing.T) {
 			}
 		}
 
+		oldDeadline := now.Add(time.Hour)
+		suppressed := stableID("credential-expiry." + rotated + "." + oldDeadline.Format(time.RFC3339Nano) + "." + coordinator)
+		if _, _, err := readState[messageRecord](ctx, service.state, "message."+suppressed); !errors.Is(err, jetstream.ErrKeyNotFound) {
+			t.Fatalf("overlapping older credential emitted an expiry notice: %v", err)
+		}
+		// Model a rotation completing after an earlier scan selected a warning.
+		stale := serviceEnvelope(suppressed, coordinator, "system", "stale warning", now)
+		if err := service.recordCredentialExpiryNotice(ctx, rotated, oldDeadline, stale); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := readState[messageRecord](ctx, service.state, "message."+suppressed); !errors.Is(err, jetstream.ErrKeyNotFound) {
+			t.Fatalf("pre-publication renewal did not suppress the stale candidate: %v", err)
+		}
 		recipient, relay := expiryNoticeRecipient(top, []string{coordinator}, "", "comms-orchestrator", []commsStatusAgent{
 			{Name: coordinator, CLI: "claude", CredentialState: "current_issuance", WaitingPulls: 1, LatestIssuedExpiry: now},
 			{Name: "comms-orchestrator", CLI: "codex", CredentialState: "current_issuance", WaitingPulls: 1,

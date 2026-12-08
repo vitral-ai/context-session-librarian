@@ -2,6 +2,7 @@ package control
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"time"
@@ -80,8 +81,9 @@ func (s *Service) credentialExpiryNotices(ctx context.Context) error {
 		return relays[agent]
 	}
 	for _, row := range status.Agents {
-		deadline := status.expiring[row.Name]
-		if row.CLI == "none" || row.CredentialState != "current_issuance" || deadline.IsZero() {
+		deadline := row.LatestIssuedExpiry
+		if row.CLI == "none" || row.CredentialState != "current_issuance" ||
+			!deadline.After(now) || deadline.After(now.Add(credentialRenewalWindow)) {
 			continue
 		}
 		recipient, relay := expiryNoticeRecipient(row.Name, status.registry[row.Name].Coordinators,
@@ -90,18 +92,35 @@ func (s *Service) credentialExpiryNotices(ctx context.Context) error {
 			continue // Reconsider when an eligible receiver comes back.
 		}
 		id := stableID("credential-expiry." + row.Name + "." + deadline.Format(time.RFC3339Nano) + "." + recipient)
-		body := "A CSL credential for " + row.Name + " expires at " + deadline.Format(time.RFC3339) + "."
+		body := "The latest CSL credential for " + row.Name + " expires at " + deadline.Format(time.RFC3339) + "."
 		if relay {
 			body += " Please relay this notice to " + fallback + "."
 		}
 		notice := serviceEnvelope(id, recipient, "system", body, now)
 		notice.Urgency = "urgent"
-		s.mu.Lock()
-		err := s.recordServiceMessage(ctx, notice)
-		s.mu.Unlock()
-		if err != nil {
+		if err := s.recordCredentialExpiryNotice(ctx, row.Name, deadline, notice); err != nil {
 			failures = append(failures, err)
 		}
 	}
 	return errors.Join(failures...)
+}
+
+// Revalidate the candidate after acquiring the same lock as issuance. A
+// renewal can finish between the fleet snapshot and publication.
+func (s *Service) recordCredentialExpiryNotice(ctx context.Context, name string, deadline time.Time, notice Envelope) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var latest time.Time
+	err := s.visitStateSnapshot(ctx, []string{"credential." + name + ".*"}, func(entry jetstream.KeyValueEntry) error {
+		var expires time.Time
+		if err := json.Unmarshal(entry.Value(), &expires); err != nil {
+			return err
+		}
+		latest = later(latest, expires)
+		return nil
+	}, jetstream.IgnoreDeletes())
+	if err != nil || !latest.Equal(deadline) || !latest.After(s.clock().UTC()) {
+		return err
+	}
+	return s.recordServiceMessage(ctx, notice)
 }

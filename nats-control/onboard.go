@@ -190,7 +190,9 @@ func (s *Service) provisionAttempts(ctx context.Context, machine string, request
 	reached := false
 	for {
 		ok, step := s.provisionStep(ctx, machine, request)
-		reached = reached || step != "machine_unreachable"
+		// The hook preflight refusal is emitted before touching any local
+		// binding. Preserve uncertainty from any earlier attempt.
+		reached = reached || (step != "machine_unreachable" && step != "claude_hook_preflight")
 		if ok || !transientProvisionSteps[step] {
 			return ok, step, reached
 		}
