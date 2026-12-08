@@ -4276,7 +4276,10 @@ func TestOperatorMode(t *testing.T) {
 		} else if err != nil {
 			t.Fatal(err)
 		}
-		admin(map[string]any{"action": "pairs", "pair_action": "allow", "a": coordinator, "b": "comms-orchestrator"})
+		// Seed the verified directional grant in this single-broker fixture.
+		if err := writeState(ctx, service.state, "pair."+coordinator+".comms-orchestrator", true, 0); err != nil {
+			t.Fatal(err)
+		}
 		register(coordinated, "worker")
 		register(top, "orchestrator")
 		admin(map[string]any{"action": "set-coordinators", "name": coordinated, "coordinators": []string{coordinator}})
