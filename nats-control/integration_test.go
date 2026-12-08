@@ -4293,11 +4293,25 @@ func TestOperatorMode(t *testing.T) {
 	})
 	t.Run("CredentialExpiryNotices", func(t *testing.T) {
 		now := time.Now().UTC()
+		var clockTime atomic.Int64
+		clockTime.Store(now.UnixNano())
+		service.mu.Lock()
+		originalClock := service.clock
+		service.clock = func() time.Time { return time.Unix(0, clockTime.Load()).UTC() }
+		service.mu.Unlock()
+		t.Cleanup(func() {
+			service.mu.Lock()
+			service.clock = originalClock
+			service.mu.Unlock()
+		})
 		service.credentialNoticeNext = time.Time{}
 		const coordinator = "expiry-coordinator"
 		const coordinated = "expiry-coordinated"
 		const top = "expiry-top-level"
 		const rotated = "expiry-already-rotated"
+		const renewing = "expiry-renewing"
+		const stalled = "expiry-renewal-stalled"
+		const renewalRemaining = 4*time.Hour - 90*time.Second
 		register(coordinator, "orchestrator")
 		if _, _, err := readState[Agent](ctx, service.state, "agent.comms-orchestrator"); errors.Is(err, jetstream.ErrKeyNotFound) {
 			register("comms-orchestrator", "orchestrator")
@@ -4312,7 +4326,13 @@ func TestOperatorMode(t *testing.T) {
 			name   string
 			role   string
 			window time.Duration
-		}{{coordinated, "worker", 3 * time.Hour}, {top, "orchestrator", 2 * time.Hour}, {rotated, "worker", 0}} {
+		}{
+			{coordinated, "worker", 3 * time.Hour},
+			{top, "orchestrator", 2 * time.Hour},
+			{rotated, "worker", 0},
+			{renewing, "worker", renewalRemaining},
+			{stalled, "worker", renewalRemaining},
+		} {
 			raw := admin(map[string]any{"action": "register", "name": test.name, "role": test.role,
 				"cli": "codex", "machine": "fixture"})
 			var cred credentials
@@ -4341,6 +4361,9 @@ func TestOperatorMode(t *testing.T) {
 		}
 		admin(map[string]any{"action": "set-coordinators", "name": coordinated, "coordinators": []string{coordinator}})
 		admin(map[string]any{"action": "set-coordinators", "name": rotated, "coordinators": []string{coordinator}})
+		for _, name := range []string{renewing, stalled} {
+			admin(map[string]any{"action": "set-coordinators", "name": name, "coordinators": []string{coordinator}})
+		}
 
 		// Pending pulls are needed even for the live relay. No window or
 		// contents are synthesized, and notices are recorded on the real broker.
@@ -4348,7 +4371,7 @@ func TestOperatorMode(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := consumer.Fetch(2, jetstream.FetchMaxWait(8*time.Second)); err != nil {
+		if _, err := consumer.Fetch(3, jetstream.FetchMaxWait(8*time.Second)); err != nil {
 			t.Fatal(err)
 		}
 		for {
@@ -4403,6 +4426,42 @@ func TestOperatorMode(t *testing.T) {
 		}
 		if _, _, err := readState[messageRecord](ctx, service.state, "message."+suppressed); !errors.Is(err, jetstream.ErrKeyNotFound) {
 			t.Fatalf("pre-publication renewal did not suppress the stale candidate: %v", err)
+		}
+
+		renewalDeadline := now.Add(renewalRemaining)
+		noticeID := func(name string) string {
+			return stableID("credential-expiry." + name + "." + renewalDeadline.Format(time.RFC3339Nano) + "." + coordinator)
+		}
+		expectNoNotice := func(name string) {
+			t.Helper()
+			if _, _, err := readState[messageRecord](ctx, service.state, "message."+noticeID(name)); !errors.Is(err, jetstream.ErrKeyNotFound) {
+				t.Fatalf("unexpected expiry notice for %s: %v", name, err)
+			}
+		}
+		expectNoNotice(renewing)
+		expectNoNotice(stalled)
+
+		// A client can renew after the first tick observes a due credential.
+		agent, _, err := readState[Agent](ctx, service.state, "agent."+renewing)
+		if err != nil {
+			t.Fatal(err)
+		}
+		service.mu.Lock()
+		_, _, err = service.issueForAgent(ctx, renewing, agent)
+		service.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		clockTime.Store(now.Add(4 * time.Minute).UnixNano())
+		service.credentialNoticeNext = time.Time{}
+		if err := service.credentialExpiryNotices(ctx); err != nil {
+			t.Fatal(err)
+		}
+		expectNoNotice(renewing)
+		record, _, err := readState[messageRecord](ctx, service.state, "message."+noticeID(stalled))
+		if err != nil || record.Sequence == 0 || record.Envelope.To != coordinator || record.Envelope.Urgency != "urgent" {
+			t.Fatalf("expected expiry notice after grace for %s: %#v, %v", stalled, record, err)
 		}
 		recipient, relay := expiryNoticeRecipient(top, []string{coordinator}, "", "comms-orchestrator", []commsStatusAgent{
 			{Name: coordinator, CLI: "claude", CredentialState: "current_issuance", WaitingPulls: 1, LatestIssuedExpiry: now},

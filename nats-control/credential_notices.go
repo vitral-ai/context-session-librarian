@@ -10,7 +10,15 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 )
 
-const credentialRenewalWindow = 4 * time.Hour
+const (
+	credentialRenewalWindow = 4 * time.Hour
+	// Renewals run asynchronously after the four-hour window opens.
+	credentialRenewalGrace = 5 * time.Minute
+)
+
+func credentialExpiryNoticeDue(now, expiry time.Time) bool {
+	return expiry.After(now) && !expiry.After(now.Add(credentialRenewalWindow-credentialRenewalGrace))
+}
 
 func expiryNoticeRecipient(name string, coordinators []string, configured, delegate string, rows []commsStatusAgent, now time.Time, canRelay func(string) bool) (string, bool) {
 	live := func(target string) bool {
@@ -83,7 +91,7 @@ func (s *Service) credentialExpiryNotices(ctx context.Context) error {
 	for _, row := range status.Agents {
 		deadline := row.LatestIssuedExpiry
 		if row.CLI == "none" || row.CredentialState != "current_issuance" ||
-			!deadline.After(now) || deadline.After(now.Add(credentialRenewalWindow)) {
+			!credentialExpiryNoticeDue(now, deadline) {
 			continue
 		}
 		recipient, relay := expiryNoticeRecipient(row.Name, status.registry[row.Name].Coordinators,
@@ -119,7 +127,7 @@ func (s *Service) recordCredentialExpiryNotice(ctx context.Context, name string,
 		latest = later(latest, expires)
 		return nil
 	}, jetstream.IgnoreDeletes())
-	if err != nil || !latest.Equal(deadline) || !latest.After(s.clock().UTC()) {
+	if err != nil || !latest.Equal(deadline) || !credentialExpiryNoticeDue(s.clock().UTC(), latest) {
 		return err
 	}
 	return s.recordServiceMessage(ctx, notice)
