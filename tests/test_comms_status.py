@@ -1,5 +1,7 @@
 import base64
+from contextlib import redirect_stdout
 from datetime import datetime, timezone
+import io
 import json
 from pathlib import Path
 import shlex
@@ -127,6 +129,35 @@ class StatusTests(unittest.IsolatedAsyncioTestCase):
             path.write_text(json.dumps({'sessionId': str(uuid4()), 'cwd': '/unrelated'}) + '\n'
                             + json.dumps({'sessionId': session, 'cwd': '/a folder', 'body': 'private'}) + '\n')
             self.assertEqual(session_directory(profile, session), '/a folder')
+
+    def test_fix_uses_private_delegate_route_without_owner_credential(self):
+        from codex_sessions import main
+
+        path = Path('/private/adapter.json')
+        credential = Path('/private/worker-a.creds')
+        delegate = Path('/private/delegate.creds')
+        settings = {'tenant': 'vi', 'agents': {'worker-a': {'cli': 'codex', 'credentials': credential}}}
+        transport = Mock(request=AsyncMock(return_value={'agents': [self.row]}))
+
+        async def session(adapter_path, delegated_credentials, operation):
+            self.assertEqual((adapter_path, delegated_credentials), (path, delegate))
+            return await operation(transport)
+
+        async def repair(client, local, tenant, name, machine):
+            self.assertEqual((local, tenant, name, machine), (credential, 'vi', 'worker-a', 'laptop'))
+            await client.request('ctl.admin', {'action': 'comms-reissue'}, timeout=30)
+            return True
+
+        with (patch('csl_nats.config', return_value=settings),
+              patch('csl_agents_ops.delegate_session', side_effect=session),
+              patch('csl_comms_reissue.reissue', side_effect=repair),
+              patch('csl_comms_status.check_rows', new=AsyncMock(return_value=[(self.row, {'state': 'replied'})])),
+              redirect_stdout(io.StringIO()) as stdout):
+            self.assertEqual(main(['comms', 'fix', 'worker-a', '--nats-config', str(path),
+                                   '--delegate-creds', str(delegate)]), 0)
+        self.assertEqual([call.args for call in transport.request.await_args_list],
+                         [('delegated', {'action': 'comms-status'}), ('delegated', {'action': 'comms-reissue'})])
+        self.assertIn('reissued: worker-a', stdout.getvalue())
 
     @unittest.skipIf(nkeys is None, 'Optional NKeys SDK missing')
     async def test_reissue_retries_identical_scope_after_lost_response(self):

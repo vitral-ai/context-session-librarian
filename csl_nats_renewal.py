@@ -1,8 +1,12 @@
 """Renew an agent's private NATS credentials in place."""
+import asyncio
 import base64
 import binascii
+from contextlib import contextmanager
+import fcntl
 from datetime import datetime
 import json
+import logging
 import os
 import re
 import stat
@@ -12,6 +16,7 @@ import time
 from csl_bridge_store import BridgeError
 from csl_version import build_version
 
+LOG = logging.getLogger(__name__)
 RENEW_AHEAD = 4 * 60 * 60
 JWT_START = '-----BEGIN NATS USER JWT-----'
 SEED_START = '-----BEGIN USER NKEY SEED-----'
@@ -109,11 +114,12 @@ def credential_text(result, previous, agent):
     return f'{JWT_START}\n{jwt}\n------END NATS USER JWT------\n\n{SEED_START}\n{seed}\n------END USER NKEY SEED------\n'
 
 
-async def renew_if_due(client, path):
-    import fcntl
-    previous = current_claims(path)
-    if previous['exp'] > time.time() + RENEW_AHEAD:
-        return False
+class CredentialChangeActive(BridgeError):
+    pass
+
+
+@contextmanager
+def renewal_lock(path):
     lock = os.open(path.with_suffix(path.suffix + '.renew.lock'), os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
     try:
         info = os.fstat(lock)
@@ -122,27 +128,88 @@ async def renew_if_due(client, path):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return False
-        previous = current_claims(path)
-        if previous['exp'] > time.time() + RENEW_AHEAD:
-            return False
-        result = await client.request('ctl.renew', {'client_version': build_version()})
-        text = credential_text(result, previous, client.agent)
-        fd, replacement = mkstemp(prefix='.csl-renew-', dir=path.parent)
-        try:
-            with os.fdopen(fd, 'w', encoding='ascii') as temporary:
-                temporary.write(text)
-                temporary.flush()
-                os.fsync(temporary.fileno())
-            os.replace(replacement, path)
-            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
-        finally:
-            if os.path.exists(replacement):
-                os.unlink(replacement)
+            raise CredentialChangeActive('A credential change is active. Retry after it finishes.') from None
+        yield
     finally:
         os.close(lock)
+
+
+async def renew_if_due(client, path):
+    previous = current_claims(path)
+    if previous['exp'] > time.time() + RENEW_AHEAD:
+        return False
+    try:
+        with renewal_lock(path):
+            previous = current_claims(path)
+            now = time.time()
+            if not now < previous['exp'] <= now + RENEW_AHEAD:
+                return False
+            result = await client.request('ctl.renew', {'client_version': build_version()})
+            text = credential_text(result, previous, client.agent)
+            if current_claims(path) != previous:
+                return False
+            fd, replacement = mkstemp(prefix='.csl-renew-', dir=path.parent)
+            try:
+                with os.fdopen(fd, 'w', encoding='ascii') as temporary:
+                    temporary.write(text)
+                    temporary.flush()
+                    os.fsync(temporary.fileno())
+                os.replace(replacement, path)
+                directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+            finally:
+                if os.path.exists(replacement):
+                    os.unlink(replacement)
+    except CredentialChangeActive:
+        return False
     return True
+
+
+async def renew_configured(settings, stopping):
+    """Renew installed conversational credentials without opening an inbox."""
+    from nats.errors import Error
+
+    from csl_nats import Client, close_best_effort
+
+    slots = asyncio.Semaphore(4)
+
+    async def one(name, endpoint):
+        if endpoint.get('cli') == 'none' or stopping():
+            return
+        path = endpoint['credentials']
+        async with slots:
+            if stopping():
+                return
+            client = None
+            try:
+                claim = current_claims(path)
+                now = time.time()
+                if claim['name'] != name or not now < claim['exp'] <= now + RENEW_AHEAD:
+                    return
+                async with asyncio.timeout(25):
+                    client = await Client.connect_active(settings, name)
+                    await renew_if_due(client, path)
+            except (BridgeError, Error, OSError, ValueError, KeyError) as error:
+                LOG.warning('Installed credential renewal deferred for %s (%s)', name, type(error).__name__)
+            finally:
+                if client:
+                    await close_best_effort(client.connection)
+
+    await asyncio.gather(*(one(name, endpoint) for name, endpoint in settings['agents'].items()))
+
+
+def maintain_credentials(connector, config_path):
+    from csl_nats import config
+
+    async def maintain():
+        while not connector.stop.is_set():
+            try:
+                await renew_configured(config(config_path, quarantine=True), connector.stop.is_set)
+            except (BridgeError, OSError) as error:
+                LOG.warning('Installed credential scan deferred (%s)', type(error).__name__)
+            await asyncio.to_thread(connector.stop.wait, 60)
+
+    asyncio.run(maintain())

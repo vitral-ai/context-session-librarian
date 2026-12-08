@@ -246,6 +246,8 @@ def verified_resume(row, local, remote):
 
 
 def owner_options(args):
+    if delegate := getattr(args, 'delegate_creds', None):
+        return ['--nats-config', str(args.nats_config), '--delegate-creds', str(delegate)]
     return ['--nats-config', str(args.nats_config), '--owner-creds', str(args.owner_creds)]
 
 
@@ -390,7 +392,23 @@ def fix_command(args):
             results = [updates.get(row['name'], (row, probe)) for row, probe in results]
         return repaired, refused, results
 
-    repaired, refused, results = run_owner(args, fix)
+    if delegate := getattr(args, 'delegate_creds', None):
+        from types import SimpleNamespace
+
+        from csl_agents_ops import delegate_session
+        from csl_nats import run_cli
+
+        async def fix_delegated(client):
+            async def request(operation, body, **options):
+                if operation != 'ctl.admin':
+                    raise BridgeError('Unsupported delegated repair operation')
+                return await client.request('delegated', body, **options)
+
+            return await fix(SimpleNamespace(request=request))
+
+        repaired, refused, results = run_cli(delegate_session(args.nats_config, delegate, fix_delegated))
+    else:
+        repaired, refused, results = run_owner(args, fix)
     if repaired:
         print('reissued: ' + ', '.join(repaired))
     print_status(results, owner_options(args))
@@ -401,7 +419,9 @@ def fix_command(args):
 
 
 def add_status_and_fix(actions):
-    from csl_comms import add_actor_options, add_owner_options
+    from pathlib import Path
+
+    from csl_comms import add_actor_options
 
     status = actions.add_parser('status', help='Show pending requests or check fleet delivery as owner.')
     status.add_argument('--machine')
@@ -410,5 +430,8 @@ def add_status_and_fix(actions):
     fix = actions.add_parser('fix', help='Repair eligible communications and recheck delivery.')
     fix.add_argument('name', nargs='?', metavar='NAME')
     fix.add_argument('--all', action='store_true')
-    add_owner_options(fix)
+    fix.add_argument('--nats-config', type=Path, required=True)
+    authority = fix.add_mutually_exclusive_group(required=True)
+    authority.add_argument('--owner-creds', type=Path)
+    authority.add_argument('--delegate-creds', type=Path)
     fix.set_defaults(func=fix_command)

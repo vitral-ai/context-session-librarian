@@ -14,7 +14,7 @@ import (
 // Tick recovers accepted sends, flushes due grouped messages, and sends one
 // reminder per unanswered counterpart message.
 func (s *Service) Tick(ctx context.Context) error {
-	return errors.Join(s.monitorMirrors(ctx), s.deliveryTick(ctx), s.ApplyRevocations(ctx))
+	return errors.Join(s.monitorMirrors(ctx), s.deliveryTick(ctx), s.ApplyRevocations(ctx), s.credentialExpiryNotices(ctx))
 }
 
 type deliveryTimingKey struct{}

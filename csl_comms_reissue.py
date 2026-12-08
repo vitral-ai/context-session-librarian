@@ -1,37 +1,17 @@
 """Recover an expired, locally installed agent credential through owner control."""
 
 import base64
-from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
-import stat
 import time
 from uuid import uuid4
 
 from csl_bridge_store import BridgeError, identifier
 from csl_nats import private_file
-from csl_nats_renewal import JWT_START, claims, credential_text
+from csl_nats_renewal import JWT_START, claims, credential_text, renewal_lock
 from csl_secrets_person import new_key, public_of, wipe, write_private
-
-
-@contextmanager
-def renewal_lock(path):
-    import fcntl
-
-    lock = os.open(path.with_suffix(path.suffix + '.renew.lock'), os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
-    try:
-        info = os.fstat(lock)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise BridgeError('Expected a private NATS renewal lock')
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise BridgeError('A credential change is active. Retry after it finishes.') from None
-        yield
-    finally:
-        os.close(lock)
 
 
 def expired_token(path):

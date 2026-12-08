@@ -42,6 +42,10 @@ type commsReissueResult struct {
 }
 
 func (s *Service) reissueCommsCredential(ctx context.Context, body []byte) (any, error) {
+	return s.reissueCommsCredentialAs(ctx, body, "owner", "")
+}
+
+func (s *Service) reissueCommsCredentialAs(ctx context.Context, body []byte, actor, machine string) (any, error) {
 	var req commsReissueRequest
 	if len(body) > 8192 {
 		return nil, invalid("reissue request is too large")
@@ -57,7 +61,7 @@ func (s *Service) reissueCommsCredential(ctx context.Context, body []byte) (any,
 	if err != nil {
 		return nil, err
 	}
-	if !agent.conversational() || agent.Machine != req.Machine {
+	if !agent.conversational() || agent.Machine != req.Machine || (machine != "" && machine != req.Machine) {
 		return nil, forbidden("reissue requires the existing conversational registration")
 	}
 	if blocked, err := s.rebindBlocksIssuance(ctx, req.Name, agent); err != nil {
@@ -175,7 +179,7 @@ func (s *Service) reissueCommsCredential(ctx context.Context, body []byte) (any,
 			return nil, forbidden("reissue key already belongs to another issuance")
 		}
 	}
-	s.config.Logger.Info("comms credential reissued", "tenant", s.config.Tenant, "actor", "owner",
+	s.config.Logger.Info("comms credential reissued", "tenant", s.config.Tenant, "actor", actor,
 		"operation_id", req.ID, "agent", req.Name, "machine", req.Machine, "expires_at", result.ExpiresAt)
 	return struct {
 		ID        string    `json:"id"`

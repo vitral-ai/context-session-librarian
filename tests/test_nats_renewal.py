@@ -63,6 +63,35 @@ class RenewalTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await renew_if_due(self.client, self.path))
         self.client.request.assert_not_awaited()
 
+    @unittest.skipIf(nkeys is None or nats is None, 'NATS SDK is not installed')
+    async def test_machine_renews_idle_bindings_without_native_or_inbox_access(self):
+        from csl_nats_renewal import RENEW_AHEAD, renew_configured
+
+        agents = {'worker': {'credentials': self.path, 'cli': 'claude'}}
+        for name, expiry in [('idle-codex', self.now + RENEW_AHEAD),
+                             ('future', self.now + RENEW_AHEAD + 1), ('expired', self.now)]:
+            path = self.path.with_name(name + '.creds')
+            path.write_text(f"{JWT_START}\n{token(name=name, exp=expiry, iss='account')}\n")
+            path.chmod(0o600)
+            agents[name] = {'credentials': path, 'cli': 'codex'}
+        agents['runtime'] = {'cli': 'none'}
+        agents['missing'] = {'cli': 'claude', 'credentials': self.path.with_name('missing.creds')}
+        clients = {
+            name: SimpleNamespace(agent=name, connection=SimpleNamespace(close=AsyncMock()),
+                                  request=AsyncMock(return_value=self.replacement(name=name)))
+            for name in ('worker', 'idle-codex')
+        }
+        settings = {'agents': agents}
+        with patch.object(Client, 'connect_active', new=AsyncMock(side_effect=lambda _, name: clients[name])) as connect:
+            await renew_configured(settings, lambda: False)
+            await renew_configured(settings, lambda: False)
+        self.assertCountEqual([call.args[1] for call in connect.await_args_list], clients)
+        for name, client in clients.items():
+            self.assertEqual(current_claims(agents[name]['credentials'])['exp'], self.now + 86400)
+            client.request.assert_awaited_once()
+            self.assertEqual(client.request.await_args.args[0], 'ctl.renew')
+            client.connection.close.assert_awaited_once()
+
     @unittest.skipIf(nkeys is None or nats is None, 'nkeys and nats-py are not installed')
     async def test_owner_connection_snapshot_accepts_non_expiring_jwt(self):
         from collections import UserString

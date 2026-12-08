@@ -31,7 +31,8 @@ def add_commands(sub):
             command.add_argument('--thread', required=action == 'rebind')
         if action == 'onboard':
             command.add_argument('--cli', choices=('codex', 'claude'))
-            command.add_argument('--coordinator')
+            command.add_argument('--coordinator', help='Coordinator name or none for a new top-level agent. '
+                                                       'Omit to preserve existing coordinators.')
             command.add_argument('--pairs', type=lambda value: value.split(','), default=[])
             command.add_argument('--session', help='Claude session id (same as --thread).')
             command.add_argument('--role', choices=('worker', 'orchestrator'))
@@ -66,15 +67,17 @@ def request_for(args):
                 raise BridgeError('Give either --thread or --session')
             args.thread = args.session
         missing = [flag for flag, value in (('NAME', args.name), ('--machine', args.machine), ('--thread', args.thread),
-                                            ('--cli', args.cli), ('--coordinator', args.coordinator)) if not value]
+                                            ('--cli', args.cli)) if not value]
         if missing:
             raise BridgeError('onboard needs ' + ', '.join(missing) + ' (or --file)')
     request = {'action': action, 'name': agent_name(args.name, registration=True)}
     if action in ('onboard', 'rebind'):
         request.update(machine=machine(args.machine), thread=identifier(args.thread))
     if action == 'onboard':
-        request.update(cli=args.cli, coordinator=agent_name(args.coordinator, registration=True),
-                       pairs=[agent_name(peer, registration=True) for peer in args.pairs])
+        request.update(cli=args.cli, pairs=[agent_name(peer, registration=True) for peer in args.pairs])
+        if args.coordinator:
+            request['coordinator'] = ('none' if args.coordinator == 'none'
+                                      else agent_name(args.coordinator, registration=True))
         role = getattr(args, 'role', None)
         if role:
             if role not in ('worker', 'orchestrator'):
@@ -243,6 +246,8 @@ def issue_onboard(args, request, *, ack_wait=ISSUE_POLL_LIMIT):
         raise BridgeError('This CSL build cannot install issued credentials; update CSL first') from None
     if args.owner_creds or not args.nats_config:
         raise BridgeError('Issue onboarding needs --nats-config and --delegate-creds, without --owner-creds')
+    if request.get('coordinator') in (None, 'none'):
+        raise BridgeError('Coordinator-less enrollment requires owner onboarding')
     if request['cli'] != 'claude':
         # install_issued supports Claude only; refusing here avoids issuing an agent that cannot be installed.
         raise BridgeError('Issue onboarding supports --cli claude only for now')
@@ -393,7 +398,7 @@ def execute_one(args, request):
         if path is None:
             raise BridgeError('No local coordinator enrollment; use --from or --nats-config')
         source = nats_source(source, path)
-        if source != request['coordinator']:
+        if source != request.get('coordinator'):
             raise BridgeError('A coordinator must request enrollment for its own team')
 
         async def onboard(client):

@@ -565,8 +565,8 @@ class MachineTests(unittest.TestCase):
               self.assertLogs('csl_nats', level='WARNING') as warnings):
             start(self.connector, self.config)
         self.assertEqual(set(self.connector.nats_receivers.running), {'claude-healthy', 'codex-healthy'})
-        # Two receivers plus the receiver watchdog.
-        self.assertEqual(self.connector.spawn.call_count, 3)
+        # Two receivers, machine renewal, and the receiver watchdog.
+        self.assertEqual(self.connector.spawn.call_count, 4)
         self.connector.spawn.assert_called_with(self.connector.nats_receivers.supervise)
         self.assertIn('claude-missing-key', warnings.output[0])
         self.assertIn('claude-mismatch', warnings.output[1])

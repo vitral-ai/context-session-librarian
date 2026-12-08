@@ -69,8 +69,10 @@ func (s *Service) validateEnrollment(ctx context.Context, request enrollmentRequ
 	if request.Role != "" && request.Role != "worker" && request.Role != "orchestrator" {
 		return invalid("onboard role is worker or orchestrator")
 	}
-	if err := s.validateCoordinators(ctx, request.Name, []string{request.Coordinator}); err != nil {
-		return err
+	if request.Coordinator != "" && request.Coordinator != "none" {
+		if err := s.validateCoordinators(ctx, request.Name, []string{request.Coordinator}); err != nil {
+			return err
+		}
 	}
 	for _, name := range request.Pairs {
 		if !isRegisteredName(name) || name == request.Name {
@@ -92,7 +94,7 @@ func (s *Service) requestEnrollment(ctx context.Context, caller string, agent Ag
 	if err := decode(body, &request); err != nil {
 		return nil, err
 	}
-	if agent.Role != "orchestrator" || caller != request.Coordinator {
+	if agent.Role != "orchestrator" || caller != request.Coordinator || request.Coordinator == "none" {
 		return nil, forbidden("coordinators may request onboarding only for their own team")
 	}
 	if request.Action != "" && request.Action != "onboard" {
@@ -443,14 +445,35 @@ func (s *Service) registerEnrollment(ctx context.Context, request enrollmentRequ
 	if len(s.missingPairs(ctx, request)) > 0 && (s.config.VerifyPairs == nil || s.config.VerifyPairs(ctx, nil) != nil) {
 		return credentials{}, false, "pair_readback"
 	}
-	_, _, err := readState[Agent](ctx, s.state, "agent."+request.Name)
+	existing, _, err := readState[Agent](ctx, s.state, "agent."+request.Name)
 	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
 		return credentials{}, false, "register"
 	}
 	created := errors.Is(err, jetstream.ErrKeyNotFound)
-	coordinators := []string{request.Coordinator}
+	var coordinators *[]string
+	role := enrollmentRole(request)
+	if created {
+		if request.Coordinator != "" && request.Coordinator != "none" {
+			coordinators = &[]string{request.Coordinator}
+		}
+	} else {
+		if request.Role == "" {
+			role = existing.Role
+		}
+		switch request.Coordinator {
+		case "":
+		case "none":
+			if len(existing.Coordinators) != 0 {
+				return credentials{}, false, "coordinator_conflict"
+			}
+		default:
+			if !slices.Contains(existing.Coordinators, request.Coordinator) {
+				return credentials{}, false, "coordinator_conflict"
+			}
+		}
+	}
 	result, err := s.register(ctx, adminRequest{
-		Name: request.Name, CLI: request.CLI, Machine: request.Machine, Role: enrollmentRole(request), Coordinators: &coordinators,
+		Name: request.Name, CLI: request.CLI, Machine: request.Machine, Role: role, Coordinators: coordinators,
 		forkedFrom: request.forkedFrom,
 	})
 	cred, ok := result.(credentials)
@@ -466,7 +489,10 @@ func (s *Service) registerEnrollment(ctx context.Context, request enrollmentRequ
 // enrollmentPeers is the requested pairs plus the coordinator pair, which
 // every enrolled worker needs and so is always allowed.
 func enrollmentPeers(request enrollmentRequest) []string {
-	peers := append(slices.Clone(request.Pairs), request.Coordinator)
+	peers := slices.Clone(request.Pairs)
+	if request.Coordinator != "" && request.Coordinator != "none" {
+		peers = append(peers, request.Coordinator)
+	}
 	slices.Sort(peers)
 	return slices.Compact(peers)
 }

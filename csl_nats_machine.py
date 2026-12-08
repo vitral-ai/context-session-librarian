@@ -20,7 +20,7 @@ from csl_bridge_rpc import RuntimeRejected, RuntimeUnavailable
 from csl_bridge_store import BridgeError, Store, decode, encode, identifier, private_directory
 from csl_nats import Client, agent_name, close_best_effort, config, private_file, report_nats_error, run_receiver
 from csl_nats_enrollment import machine
-from csl_nats_renewal import JWT_START, SEED_START, claims
+from csl_nats_renewal import JWT_START, SEED_START, CredentialChangeActive, claims, renewal_lock
 
 HOOK_EVENTS = ('SessionStart', 'UserPromptSubmit', 'PostToolUse', 'Stop')
 PROVISION_WAIT = 8
@@ -648,7 +648,9 @@ class Machine:
         """Delete the agent's revoked CSL-written credential; any other path is left alone."""
         if credentials.absolute() != self.credentials_dir / (name + '.creds') or credentials.is_symlink():
             return
-        credentials.unlink(missing_ok=True)
+        if credentials.parent.is_dir():
+            with renewal_lock(credentials):
+                credentials.unlink(missing_ok=True)
 
     def discard_local(self, name):
         """Undo whatever a failed local onboard of name left: hook entries, mailbox,
@@ -1075,10 +1077,15 @@ class Machine:
             self.step = 'native_attachment'
             if not self.connector.attach_loaded_thread(session):
                 return {'state': 'failed', 'step': 'native_thread_not_loaded'}
-        self.step = 'receiver_stop'
-        self.receivers.stop(name)
-        self.step = 'credential_install'
-        write_private(credentials, credential)
+        private_directory(credentials.parent, create=True)
+        try:
+            with renewal_lock(credentials):
+                self.step = 'receiver_stop'
+                self.receivers.stop(name)
+                self.step = 'credential_install'
+                write_private(credentials, credential)
+        except CredentialChangeActive:
+            return {'state': 'failed', 'step': 'machine_busy'}
         self.save_change(action, name, endpoint)
         self.complete_change(action, name, endpoint)
         self.step = 'receiver_ready'
