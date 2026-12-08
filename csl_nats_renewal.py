@@ -3,7 +3,6 @@ import asyncio
 import base64
 import binascii
 from contextlib import contextmanager
-import fcntl
 from datetime import datetime
 import json
 import logging
@@ -120,6 +119,8 @@ class CredentialChangeActive(BridgeError):
 
 @contextmanager
 def renewal_lock(path):
+    import fcntl
+
     lock = os.open(path.with_suffix(path.suffix + '.renew.lock'), os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
     try:
         info = os.fstat(lock)
