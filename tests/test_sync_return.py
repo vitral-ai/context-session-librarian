@@ -106,7 +106,23 @@ class ReturnTests(unittest.TestCase):
         self.calls.clear()
 
     def posts(self):
-        return [c for c in self.calls if c[0]=='POST']
+        return [c for c in self.calls if c[0]=='POST' and not c[1].endswith('/writer/location')]
+
+    def test_location_uses_completed_stage_and_retries_without_changing_readback(self):
+        self.fixture()
+        self.lose_location_reply = True
+        self.assertEqual(writer.execute(self.state, self.q)['state'], 'staged')
+        location = [call for call in self.calls if call[1].endswith('/writer/location')]
+        self.assertEqual(len(location), 1)
+        readback = self.q | dict(action='readback', readback_action='stage')
+        self.calls.clear()
+        self.assertEqual(writer.execute(self.state, readback)['state'], 'staged')
+        self.assertFalse(any(call[0] == 'POST' for call in self.calls))
+        self.assertEqual(writer.execute(self.state, self.q)['state'], 'staged')
+        self.assertEqual([call for call in self.calls if call[1].endswith('/writer/location')], location)
+        self.calls.clear()
+        self.assertEqual(writer.execute(self.state, self.q)['state'], 'staged')
+        self.assertFalse(any(call[0] == 'POST' for call in self.calls))
 
     def test_retirement_inspection_is_observational_and_does_not_prepare(self):
         self.fixture()
