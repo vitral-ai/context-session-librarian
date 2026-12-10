@@ -5060,6 +5060,102 @@ func TestOperatorMode(t *testing.T) {
 		}
 	})
 
+	t.Run("OwnerChannelOpenCommitsBeforeHeldDelivery", func(t *testing.T) {
+		const from = "channel-commit-sender"
+		sender := register(from, "worker")
+		var heldReadbackBlocked atomic.Bool
+		heldReadbackBlocked.Store(true)
+		var verifiedCommits atomic.Int32
+		service.mu.Lock()
+		originalVerify := service.config.VerifyPairs
+		service.config.VerifyPairs = func(_ context.Context, expected []PairReadback) error {
+			if len(expected) == 2 && (strings.HasPrefix(expected[0].Key, "pair."+from+".") ||
+				strings.HasPrefix(expected[1].Key, "pair."+from+".")) {
+				for _, grant := range expected {
+					if !grant.Allowed || grant.Revision == 0 {
+						return errors.New("expected both local grant revisions")
+					}
+				}
+				verifiedCommits.Add(1)
+			}
+			if len(expected) == 1 && strings.HasPrefix(expected[0].Key, "pair."+from+".") && heldReadbackBlocked.Load() {
+				return context.DeadlineExceeded
+			}
+			return nil
+		}
+		service.mu.Unlock()
+		t.Cleanup(func() {
+			service.mu.Lock()
+			service.config.VerifyPairs = originalVerify
+			service.mu.Unlock()
+		})
+
+		if err := service.BackfillMessageIndexes(ctx); err != nil {
+			t.Fatal(err)
+		}
+		held := make([]Envelope, 0, 5)
+		for i := 1; i <= 5; i++ {
+			to := fmt.Sprintf("channel-commit-peer-%d", i)
+			register(to, "worker")
+			env := Envelope{V: 1, ID: randomID(), To: to, Kind: "message",
+				CreatedAt: time.Now().UTC(), Urgency: "normal", Body: "held until channel open", ClientVersion: "1.3.0+abc"}
+			var accepted sendResult
+			raw := call(sender, "send."+from, env, "")
+			if err := json.Unmarshal(raw, &accepted); err != nil || accepted != (sendResult{env.ID, "pending_pair"}) {
+				t.Fatalf("held send: %s", raw)
+			}
+			held = append(held, env)
+			create := func(a, b string) channelRecord {
+				t.Helper()
+				var record channelRecord
+				raw := call(owner, "ctl.admin.owner", channelRequest{Action: "comms-channels", ChannelAction: "create", A: a, B: b}, "")
+				if err := json.Unmarshal(raw, &record); err != nil || record.State != "open" ||
+					record.A != min(from, to) || record.B != max(from, to) || record.CreatedBy != "owner" || record.OpenedAt.IsZero() {
+					t.Fatalf("expected committed channel on create: %s", raw)
+				}
+				return record
+			}
+			opened := create(from, to)
+			if i == 1 && create(to, from) != opened {
+				t.Fatal("reversed retry changed channel provenance")
+			}
+			for _, direction := range [][2]string{{from, to}, {to, from}} {
+				allowed, _, pending, err := service.pairAllowed(ctx, direction[0], direction[1])
+				if err != nil || !allowed || pending {
+					t.Fatalf("pair %v not committed: allowed=%t pending=%t err=%v", direction, allowed, pending, err)
+				}
+			}
+			record, _, err := readState[messageRecord](ctx, service.state, "message."+env.ID)
+			if err != nil || record.Sequence != 0 || record.HeldUntil.IsZero() {
+				t.Fatalf("delivery must remain held after create: %#v, %v", record, err)
+			}
+		}
+		if got := verifiedCommits.Load(); got != int32(len(held)+1) {
+			t.Fatalf("expected mirror verification for all creates and the retry, got %d", got)
+		}
+
+		// A later tick still needs its own directional mirror readback.
+		if err := service.deliveryTick(ctx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected the delayed held-message readback to fail in the tick: %v", err)
+		}
+		for _, env := range held {
+			record, _, err := readState[messageRecord](ctx, service.state, "message."+env.ID)
+			if err != nil || record.Sequence != 0 || record.HeldUntil.IsZero() {
+				t.Fatalf("failed mirror readback must keep %s held: %#v, %v", env.ID, record, err)
+			}
+		}
+
+		heldReadbackBlocked.Store(false)
+		if err := service.deliveryTick(ctx); err != nil {
+			t.Fatal(err)
+		}
+		for _, env := range held {
+			record, _, err := readState[messageRecord](ctx, service.state, "message."+env.ID)
+			if err != nil || record.Sequence == 0 || !record.HeldUntil.IsZero() {
+				t.Fatalf("tick did not publish held original %s: %#v, %v", env.ID, record, err)
+			}
+		}
+	})
 	t.Run("CommsChannelOffboardCleanup", func(t *testing.T) {
 		service.mu.Lock()
 		previous := service.config.VerifyPairs
