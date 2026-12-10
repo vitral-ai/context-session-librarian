@@ -172,86 +172,111 @@ func (s *Service) pairsAs(ctx context.Context, caller, role, actor string, reque
 	return s.applyPairDecision(ctx, caller, creator, actor, request, left, right)
 }
 
-func (s *Service) applyPairDecision(ctx context.Context, caller, creator, actor string, request pairRequest, left, right pairEndpoint) (any, error) {
+type pairCommit struct {
+	channel   channelRecord
+	revisions []PairReadback
+	at        time.Time
+}
+
+func (s *Service) commitPairDecision(ctx context.Context, creator, actor string, request pairRequest) (_ pairCommit, err error) {
+	started := time.Now()
+	phase := "mirror_preflight"
+	defer func() {
+		s.config.Logger.Info("control pair commit", "tenant", s.config.Tenant, "actor", actor,
+			"action", request.Action, "a", request.A, "b", request.B,
+			"phase", phase, "elapsed", time.Since(started), "success", err == nil)
+	}()
 	if s.config.VerifyPairs == nil {
-		return nil, invalid("pair mirror verification is unavailable")
+		return pairCommit{}, invalid("pair mirror verification is unavailable")
 	}
 	if err := s.config.VerifyPairs(ctx, nil); err != nil {
-		return nil, err
+		return pairCommit{}, err
 	}
+	phase = "local_write"
 	if request.channelRequestID == "" {
 		if err := s.cancelChannelRequest(ctx, request.A, request.B); err != nil {
-			return nil, err
+			return pairCommit{}, err
 		}
 	}
 	gate := pairWriteKey(request.A, request.B)
 	pending, gateRevision, err := readState[bool](ctx, s.state, gate)
 	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
-		return nil, err
+		return pairCommit{}, err
 	}
 	allowed := request.Action == "allow"
 	now := s.clock().UTC()
-	channel, channelRevision, err := s.channelForPairDecision(ctx, request.A, request.B, allowed, creator, actor, now)
+	channel, channelRevision, writeChannel, err := s.channelForPairDecision(ctx, request.A, request.B, allowed, creator, actor, now)
 	if err != nil {
-		return nil, err
+		return pairCommit{}, err
 	}
 	if !pending {
 		gateRevision, err = s.writeExpiring(ctx, gate, true, gateRevision, 0)
 		if err != nil {
-			return nil, err
+			return pairCommit{}, err
 		}
 	}
-	if channel.State != "" {
+	if writeChannel {
 		if request.channelRequestID != "" {
 			channel.CreatedBy = creator
 		}
 		if err := writeState(ctx, s.state, channelKey(request.A, request.B), channel, channelRevision); err != nil {
-			return nil, err
+			return pairCommit{}, err
 		}
 	}
 	revisions := make([]PairReadback, 0, 2)
 	for _, key := range []string{"pair." + request.A + "." + request.B, "pair." + request.B + "." + request.A} {
 		value, rev, err := readState[bool](ctx, s.state, key)
 		if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
-			return nil, err
+			return pairCommit{}, err
 		}
 		if rev == 0 || value != allowed {
 			rev, err = s.writeExpiring(ctx, key, allowed, rev, 0)
 			if err != nil {
-				return nil, err
+				return pairCommit{}, err
 			}
 		}
 		read, localRev, err := readState[bool](ctx, s.state, key)
 		if err != nil {
-			return nil, err
+			return pairCommit{}, err
 		}
 		if read != allowed || rev != localRev {
-			return nil, errors.New("local pair revision did not match")
+			return pairCommit{}, errors.New("local pair revision did not match")
 		}
 		revisions = append(revisions, PairReadback{key, rev, allowed})
 	}
+	phase = "mirror_verify"
 	if err := s.config.VerifyPairs(ctx, revisions); err != nil {
-		return nil, err
+		return pairCommit{}, err
 	}
+	phase = "clear_gate"
 	if !allowed {
 		now = s.acceptanceTime()
 		key := pairDenialKey(request.A, request.B)
 		_, revision, err := readState[time.Time](ctx, s.state, key)
 		if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
-			return nil, err
+			return pairCommit{}, err
 		}
 		if _, err := s.writeExpiring(ctx, key, now, revision, pairHold); err != nil {
-			return nil, err
+			return pairCommit{}, err
 		}
 	}
 	if err := writeState(ctx, s.state, gate, false, gateRevision); err != nil {
+		return pairCommit{}, err
+	}
+	phase = "committed"
+	return pairCommit{channel: channel, revisions: revisions, at: now}, nil
+}
+
+func (s *Service) applyPairDecision(ctx context.Context, caller, creator, actor string, request pairRequest, left, right pairEndpoint) (any, error) {
+	commit, err := s.commitPairDecision(ctx, creator, actor, request)
+	if err != nil {
 		return nil, err
 	}
 	entries, err := s.heldMessages(ctx, request.A, request.B)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.advanceHeldPairs(ctx, entries, now, request.A, request.B); err != nil {
+	if err := s.advanceHeldPairs(ctx, entries, commit.at, request.A, request.B); err != nil {
 		return nil, err
 	}
 	if left.managed != right.managed {
@@ -259,11 +284,11 @@ func (s *Service) applyPairDecision(ctx context.Context, caller, creator, actor 
 		if right.managed {
 			other, endpoint = left, request.A
 		}
-		if err := s.noticePairDecision(ctx, caller, request, endpoint, other.Agent, revisions, now); err != nil {
+		if err := s.noticePairDecision(ctx, caller, request, endpoint, other.Agent, commit.revisions, commit.at); err != nil {
 			return nil, err
 		}
 	}
-	return pairApproval{request.A, request.B, allowed}, nil
+	return pairApproval{request.A, request.B, request.Action == "allow"}, nil
 }
 
 func (s *Service) noticePairDecision(ctx context.Context, caller string, request pairRequest, endpoint string, other Agent, revisions []PairReadback, now time.Time) error {

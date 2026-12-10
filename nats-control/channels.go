@@ -62,13 +62,13 @@ func (s *Service) historicalChannel(ctx context.Context, a, b string) (channelRe
 
 // Prepare provenance before mutating pair keys. Commit it while the existing
 // pair write gate still prevents either direction from being used.
-func (s *Service) channelForPairDecision(ctx context.Context, a, b string, allowed bool, creator, actor string, now time.Time) (channelRecord, uint64, error) {
+func (s *Service) channelForPairDecision(ctx context.Context, a, b string, allowed bool, creator, actor string, now time.Time) (channelRecord, uint64, bool, error) {
 	record, revision, err := readState[channelRecord](ctx, s.state, channelKey(a, b))
 	if errors.Is(err, jetstream.ErrKeyNotFound) {
 		record, err = s.historicalChannel(ctx, a, b)
 	}
 	if err != nil {
-		return channelRecord{}, 0, err
+		return channelRecord{}, 0, false, err
 	}
 	if allowed && record.State != "open" {
 		if record.CreatedBy == "" {
@@ -78,9 +78,9 @@ func (s *Service) channelForPairDecision(ctx context.Context, a, b string, allow
 	} else if !allowed && record.State == "open" {
 		record.State = "closed"
 	} else if revision != 0 {
-		return channelRecord{}, 0, nil
+		return record, revision, false, nil
 	}
-	return record, revision, nil
+	return record, revision, record.State != "", nil
 }
 
 func (s *Service) channels(ctx context.Context, caller, role string, body []byte) (any, error) {
@@ -167,6 +167,16 @@ func (s *Service) channels(ctx context.Context, caller, role string, body []byte
 		}
 	}
 	decision := pairRequest{Action: pairAction, A: request.A, B: request.B}
+	if caller == "owner" && action == "create" {
+		// The delivery tick rechecks the grant revisions before releasing held messages.
+		commit, err := s.commitPairDecision(ctx, caller, caller, decision)
+		s.config.Logger.Info("control channel decision", "tenant", s.config.Tenant, "actor", caller,
+			"action", action, "a", request.A, "b", request.B, "success", err == nil, "held_release", "delivery_tick")
+		if err != nil {
+			return nil, err
+		}
+		return commit.channel, nil
+	}
 	_, err = s.applyPairDecision(ctx, caller, caller, caller, decision, left, right)
 	s.config.Logger.Info("control channel decision", "tenant", s.config.Tenant, "actor", caller,
 		"action", action, "a", request.A, "b", request.B, "success", err == nil)
