@@ -234,11 +234,11 @@ func (index *messagePairIndex) deliveryRowCurrent(entry messageEntry) bool {
 	return index.ready && index.records[entry.record.Envelope.ID].messageRevision == entry.revision
 }
 
-// Reconcile revisions written since the last successful read. Local writes are
+// ReconcileMessageIndexes reads revisions since the last successful pass. Local writes are
 // already visible through observe. This catches natural TTL deletions and any
 // writes whose acknowledgement was lost. A stale delete-marker window is a
 // rebuild condition, because missed deletes cannot be distinguished from puts.
-func (s *Service) reconcileDeliveryIndex(ctx context.Context) error {
+func (s *Service) ReconcileMessageIndexes(ctx context.Context) error {
 	index := s.messageIndex
 	started := time.Now()
 	status, err := s.state.Status(ctx)
@@ -261,6 +261,8 @@ func (s *Service) reconcileDeliveryIndex(ctx context.Context) error {
 
 	if markerTTL > 0 && !reconciled.IsZero() && started.Sub(reconciled) >= markerTTL &&
 		(cursor != 0 || ready) {
+		s.config.Logger.Warn("control message indexes rebuilding", "tenant", s.config.Tenant,
+			"reason", "delete_marker_gap", "elapsed", started.Sub(reconciled), "marker_ttl", markerTTL)
 		index.invalidate()
 		ready = false
 	}

@@ -280,6 +280,11 @@ func run() (string, error) {
 	slog.Info("control ready", "tenant", *tenant)
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
+	// Keep revision catch-up well ahead of the one-minute delete-marker TTL
+	// without increasing the cadence of delivery, notices, or telemetry.
+	const indexInterval = 10 * time.Second
+	indexTicker := time.NewTicker(indexInterval)
+	defer indexTicker.Stop()
 	runWork := func(work func(context.Context) error) {
 		tick, cancel := context.WithTimeout(ctx, 45*time.Second)
 		defer cancel()
@@ -303,6 +308,13 @@ func run() (string, error) {
 			return *tenant, nil
 		case <-ticker.C:
 			runMinute()
+		case <-indexTicker.C:
+			refresh, cancel := context.WithTimeout(ctx, indexInterval)
+			err := service.ReconcileMessageIndexes(refresh)
+			cancel()
+			if err != nil && ctx.Err() == nil {
+				slog.Error("control index reconciliation failed", "tenant", *tenant, "error", err)
+			}
 		case <-service.RevocationsReady():
 			runWork(service.ApplyRevocations)
 		}

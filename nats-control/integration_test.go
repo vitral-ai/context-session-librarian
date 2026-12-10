@@ -107,7 +107,11 @@ func TestOperatorMode(t *testing.T) {
 		KeyValue: deliveryGate, started: make(chan struct{}, 1), release: make(chan struct{}),
 		filters: []string{"agent.*", "revoked.*", "credential.*.*", "session.*", "native-window.*.*"},
 	}
-	service.state = statusGate
+	fleetGate := &conversationReadGate{
+		KeyValue: statusGate, started: make(chan struct{}, 1), release: make(chan struct{}, 1),
+		filters: []string{"session.*.*"},
+	}
+	service.state = fleetGate
 	if _, err := service.Subscribe(); err != nil {
 		t.Fatal(err)
 	}
@@ -5155,6 +5159,93 @@ func TestOperatorMode(t *testing.T) {
 				t.Fatalf("tick did not publish held original %s: %#v, %v", env.ID, record, err)
 			}
 		}
+	})
+	t.Run("OwnerFleetStatus", func(t *testing.T) {
+		const route = "csl.vi.ctl.admin.owner"
+		status := map[string]string{"action": "status"}
+		t.Run("Warming", func(t *testing.T) {
+			service.messageIndex.invalidate()
+			raw := fixtureRequest(t, ctx, owner, route, status)
+			var result apiError
+			if err := json.Unmarshal(raw, &result); err != nil || result.Code != "busy" ||
+				result.Message != "fleet status index warming; retry" {
+				t.Fatalf("expected retryable index warming response: %s", raw)
+			}
+		})
+		t.Run("ConcurrentOpen", func(t *testing.T) {
+			if err := service.BackfillMessageIndexes(ctx); err != nil {
+				t.Fatal(err)
+			}
+			const a, b = "fleet-open-a", "fleet-open-b"
+			register(a, "worker")
+			register(b, "worker")
+			service.mu.Lock()
+			originalVerify := service.config.VerifyPairs
+			service.config.VerifyPairs = func(context.Context, []PairReadback) error { return nil }
+			service.mu.Unlock()
+			t.Cleanup(func() {
+				service.mu.Lock()
+				service.config.VerifyPairs = originalVerify
+				service.mu.Unlock()
+			})
+
+			fleetGate.enabled.Store(true)
+			released := false
+			defer func() {
+				fleetGate.enabled.Store(false)
+				if !released {
+					fleetGate.release <- struct{}{}
+				}
+			}()
+			type reply struct {
+				message *nats.Msg
+				err     error
+			}
+			result := make(chan reply, 1)
+			readCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+			defer cancel()
+			go func() {
+				message, err := owner.RequestWithContext(readCtx, route, []byte(`{"action":"status"}`))
+				result <- reply{message, err}
+			}()
+			select {
+			case <-fleetGate.started:
+			case <-readCtx.Done():
+				t.Fatal("fleet status never reached the pair-session snapshot")
+			}
+
+			body, err := json.Marshal(channelRequest{Action: "comms-channels", ChannelAction: "create", A: a, B: b})
+			if err != nil {
+				t.Fatal(err)
+			}
+			openCtx, cancelOpen := context.WithTimeout(ctx, 2*time.Second)
+			defer cancelOpen()
+			response, err := owner.RequestWithContext(openCtx, route, body)
+			if err != nil {
+				t.Fatalf("channel open blocked by full owner status: %v", err)
+			}
+			var channel channelRecord
+			if err := json.Unmarshal(response.Data, &channel); err != nil || channel.State != "open" || channel.A != a || channel.B != b {
+				t.Fatalf("expected committed channel during fleet read: %s", response.Data)
+			}
+			select {
+			case <-result:
+				t.Fatal("fleet read finished before the snapshot was released")
+			default:
+			}
+			fleetGate.release <- struct{}{}
+			released = true
+			read := <-result
+			if read.err != nil {
+				t.Fatal(read.err)
+			}
+			var fleet struct {
+				Agents []agentStatus `json:"agents"`
+			}
+			if err := json.Unmarshal(read.message.Data, &fleet); err != nil || len(fleet.Agents) == 0 {
+				t.Fatalf("expected a complete fleet response after release: %s", read.message.Data)
+			}
+		})
 	})
 	t.Run("CommsChannelOffboardCleanup", func(t *testing.T) {
 		service.mu.Lock()

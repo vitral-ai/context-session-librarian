@@ -28,7 +28,7 @@ func (s *Service) deliveryTick(ctx context.Context) error {
 	started := time.Now()
 	timing := &deliveryTiming{}
 	ctx = context.WithValue(ctx, deliveryTimingKey{}, timing)
-	if err := s.reconcileDeliveryIndex(ctx); err != nil {
+	if err := s.ReconcileMessageIndexes(ctx); err != nil {
 		return err
 	}
 	now := s.clock().UTC()
