@@ -363,6 +363,62 @@ def verify_completed(state, registry, q):
     return response(q)
 
 
+def publish_writer_location(state, registry, provider, native_id):
+    """Publish an acquired writer's durable stage placement under its native lock."""
+    import sqlite3
+    from csl_sync_fs import flush_directory
+
+    local = state.session(provider, native_id)
+    writer = local.get('writer', {})
+    request_id = writer.get('request_id')
+    digest = writer.get('standalone_request')
+    generation = writer.get('generation')
+    if (writer.get('state') != 'active' or not canonical_uuid(request_id) or
+            not matches(r'[0-9a-f]{64}', digest) or type(generation) is not int or generation < 2):
+        return
+    published = {'request_id': request_id, 'request_sha256': digest}
+    if local.get('writer_location_published') == published:
+        return
+    stage_path = state.root / 'standalone-writer' / (request_id + '-stage.json')
+    try:
+        stage = read_private_json(stage_path)
+        if not stage or set(stage) != {'binding', 'state'} or stage['state'] != 'complete':
+            return
+        intent = stage['binding']
+        if not isinstance(intent, dict) or set(intent) != (BASE - {'expected_watch_pid', 'expected_watch_birth'}) | {'cwd'}:
+            return
+        if (type(intent['schema_version']) is not int or intent['schema_version'] != 1 or
+                intent['action'] != 'stage' or intent['provider'] != provider or intent['native_id'] != native_id or
+                intent['request_id'] != request_id or intent['request_sha256'] != digest or
+                intent['account_id'] != writer.get('account_id') or intent['registry_session_id'] != writer.get('registry_id') or
+                intent['expected_device_id'] != intent['target_device_id'] or
+                intent['target_device_id'] != writer.get('device_id') or
+                writer.get('device_id') != state.get('device_id') or
+                writer.get('endpoint') != state.get('settings', {}).get('endpoint') or
+                type(intent['source_generation']) is not int or intent['source_generation'] + 1 != generation):
+            return
+        verify_local_owner(state, intent, completed=True)
+        cwd = intent['cwd']
+        if (not isinstance(cwd, str) or not Path(cwd).is_absolute() or
+                len(cwd.encode('utf-8')) > 4096 or any(mark in cwd for mark in '\0\r\n')):
+            return
+        identifier = intent['registry_session_id']
+        if not matches(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}', identifier):
+            return
+        flush_directory(stage_path.parent)
+        receipt = registry.call('POST', '/sessions/' + identifier + '/writer/location',
+            body={**published, 'cwd': cwd}, headers={'X-Vitral-Session-Writer': str(generation)})
+        if (receipt != dict(cwd=cwd, device_id=intent['target_device_id'], generation=generation) or
+                type(receipt.get('generation')) is not int):
+            return
+        local['writer_location_published'] = published
+        state.save_session(provider, native_id, local)
+    except (SyncError, OSError, UnicodeError, sqlite3.Error):
+        # An unavailable projection must not change the stage or sync outcome.
+        # The first successful later sync of this writer can retry the exact intent.
+        return
+
+
 def recover_local_publication(state, q):
     """Finish only the local row-to-fence write belonging to this durable intent.
 
@@ -403,7 +459,11 @@ def execute(state, q):
         previous = read_private_json(path)
         if previous and (set(previous) != {'binding', 'state'} or previous['binding'] != intent or previous['state'] not in ('pending', 'complete')):
             raise SyncError('writer_request_conflict')
-        if previous and previous['state'] == 'complete': return verify_completed(state, registry, q)
+        if previous and previous['state'] == 'complete':
+            result = verify_completed(state, registry, q)
+            if q['action'] == 'stage':
+                publish_writer_location(state, registry, q['provider'], q['native_id'])
+            return result
         if q['action'] == 'readback':
             if operation(q) == 'stage' and previous:
                 from csl_standalone_return import load
@@ -428,6 +488,8 @@ def execute(state, q):
                 # watcher can already have uploaded a newer one at this point.
                 result = verify_completed(state, registry, q)
                 private_json(path, {'binding': intent, 'state': 'complete'}, durable=True)
+                if q['action'] == 'stage':
+                    publish_writer_location(state, registry, q['provider'], q['native_id'])
                 return result
         elif fence and fence['state'] != 'active' and not (operation(q) == 'stage' and fence['state'] == 'released'):
             raise SyncError('writer_fenced')
@@ -462,7 +524,10 @@ def execute(state, q):
                     receipt = handoff(registry, q, 'release')
                 record_writer(state, q, 'released', q['source_generation'])
         private_json(path, {'binding': intent, 'state': 'complete'}, durable=True)
-        return verify_completed(state, registry, q)
+        result = verify_completed(state, registry, q)
+        if q['action'] == 'stage':
+            publish_writer_location(state, registry, q['provider'], q['native_id'])
+        return result
 
 
 def stage(state, registry, q, journal, intent, previous):

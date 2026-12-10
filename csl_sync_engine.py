@@ -564,6 +564,9 @@ class Collector:
             local.update(status='synced', last_synced_at=now(), last_error=None)
             local['verified_cache'] = getattr(self.providers, 'verified_cache', lambda *a: None)(provider, native_id)
             self.state.save_session(provider, native_id, local)
+            if writer_headers:
+                from csl_standalone_writer import publish_writer_location
+                publish_writer_location(self.state, self.registry, provider, native_id)
         except (SyncError, PassYield):
             self.state.save_session(provider, native_id, local)
             raise

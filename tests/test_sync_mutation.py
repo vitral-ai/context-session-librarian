@@ -16,7 +16,7 @@ import uuid
 import zipfile
 from unittest.mock import patch
 
-from csl_sync_state import State, SyncError, exclusive, private_json
+from csl_sync_state import State, SyncError, exclusive, private_json, read_private_json
 from csl_sync_http import Registry
 from csl_sync_watch import watch_owner, watch_identity, process_birth
 import csl_sync_mutation as broker
@@ -434,6 +434,15 @@ class OperationTests(unittest.TestCase):
         if method == 'GET':
             if self.receipt is None: raise SyncError('not_found', status=404)
             return self.receipt
+        if path.endswith('/writer/location'):
+            self.assertEqual(kw, dict(body={k: self.q[k] for k in ('request_id', 'request_sha256', 'cwd')},
+                headers={'X-Vitral-Session-Writer': str(self.q['source_generation'] + 1)}))
+            self.assertEqual(read_private_json(OperationTests.journal(self))['state'], 'complete')
+            if getattr(self, 'lose_location_reply', False):
+                self.lose_location_reply = False
+                raise SyncError('network_error', retryable=True)
+            return dict(cwd=self.q['cwd'], device_id=self.q['target_device_id'],
+                        generation=self.q['source_generation'] + 1)
         if path.endswith('/writer/acquire'):
             self.row['writer'] = dict(device_id=self.q['expected_device_id'], generation=1, state='active')
             result = self.row['writer']
@@ -467,7 +476,7 @@ class OperationTests(unittest.TestCase):
         self.assertEqual(read_fence('codex', self.q['native_id'])['state'], 'pending')
         self.assertEqual(writer.execute(self.state, self.q)['state'], 'adopted')
         self.assertEqual(self.source.call_count, 1)
-        posts = [c for c in self.calls if c[0]=='POST']
+        posts = [c for c in self.calls if c[0]=='POST' and not c[1].endswith('/writer/location')]
         self.assertEqual(len(posts), 2); self.assertEqual(posts[0],posts[1])
         self.row['snapshot_id'] = str(uuid.uuid4())
         self.probe.reset_mock(); self.calls.clear()
