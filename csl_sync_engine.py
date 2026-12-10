@@ -117,9 +117,10 @@ class Providers:
 
 
 class Collector:
-    def __init__(self, state, registry, providers, *, chunk_size=CHUNK):
+    def __init__(self, state, registry, providers, *, chunk_size=CHUNK, on_writer_synced=None):
         self.state, self.registry, self.providers = state, registry, providers
         self.chunk_size = min(max(chunk_size, 1), CHUNK)
+        self.on_writer_synced = on_writer_synced
         self.spool = private_directory(state.root / 'snapshots')
 
     def register(self):
@@ -564,9 +565,8 @@ class Collector:
             local.update(status='synced', last_synced_at=now(), last_error=None)
             local['verified_cache'] = getattr(self.providers, 'verified_cache', lambda *a: None)(provider, native_id)
             self.state.save_session(provider, native_id, local)
-            if writer_headers:
-                from csl_standalone_writer import publish_writer_location
-                publish_writer_location(self.state, self.registry, provider, native_id)
+            if writer_headers and self.on_writer_synced is not None:
+                self.on_writer_synced(self.state, self.registry, provider, native_id)
         except (SyncError, PassYield):
             self.state.save_session(provider, native_id, local)
             raise

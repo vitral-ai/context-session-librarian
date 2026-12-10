@@ -451,8 +451,9 @@ def command(args, csl):
                         generation=args.expected_generation, expected_device=args.expected_device_id)
                 print(json.dumps(result))
                 return
+            from csl_standalone_writer import publish_writer_location
             providers = Providers(state.root)
-            collector = Collector(state, registry, providers)
+            collector = Collector(state, registry, providers, on_writer_synced=publish_writer_location)
             result = collector.run(days=None if args.all else args.days, providers=args.providers or PROVIDERS,
                                    budget_seconds=args.budget_seconds, budget_bytes=args.budget_bytes)
             print(json.dumps(result, separators=(',', ':')), flush=True)
