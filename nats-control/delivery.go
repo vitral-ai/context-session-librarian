@@ -99,32 +99,12 @@ func (s *Service) pendingUrgent(ctx context.Context) (map[string]int, error) {
 	if err != nil {
 		return nil, err
 	}
+	if !ready {
+		return nil, &apiError{"busy", "fleet status index warming; retry"}
+	}
 	pending := make(map[string]int)
-	if ready {
-		for _, entry := range entries {
-			pending[entry.record.Envelope.To]++
-		}
-		return pending, nil
-	}
-	entries, err = s.messages(ctx)
-	if err != nil {
-		return nil, err
-	}
 	for _, entry := range entries {
-		envelope := entry.record.Envelope
-		if envelope.Urgency != "urgent" {
-			continue
-		}
-		state, _, err := readState[messageState](ctx, s.state, "msg."+envelope.ID)
-		if errors.Is(err, jetstream.ErrKeyNotFound) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		if state.State == "queued" || state.State == "delivered" || state.State == "woken" {
-			pending[envelope.To]++
-		}
+		pending[entry.record.Envelope.To]++
 	}
 	return pending, nil
 }

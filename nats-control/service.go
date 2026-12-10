@@ -262,6 +262,21 @@ func (s *Service) handleControl(msg *nats.Msg) {
 			Action string `json:"action"`
 		}
 		if json.Unmarshal(msg.Data, &request) == nil {
+			if request.Action == "status" {
+				select {
+				case s.fleetSlots <- struct{}{}:
+					go func() {
+						defer func() { <-s.fleetSlots }()
+						ctx, cancel := controlRequestContext(msg, 10*time.Second)
+						defer cancel()
+						result, err := s.adminAs(ctx, msg.Data, "owner")
+						s.respond(msg, "status", result, err)
+					}()
+				default:
+					s.respond(msg, "status", nil, &apiError{"busy", "fleet reads are busy"})
+				}
+				return
+			}
 			if isInspection(request.Action) {
 				go func() {
 					ctx, cancel := controlRequestContext(msg, 45*time.Second)
@@ -614,9 +629,22 @@ type agentStatus struct {
 	PendingUrgent int      `json:"pending_urgent"`
 }
 
-func (s *Service) fleet(ctx context.Context, verb string, body []byte) (any, error) {
+func (s *Service) fleet(ctx context.Context, verb string, body []byte) (_ any, failure error) {
 	if err := decode(body, &struct{}{}); err != nil {
 		return nil, err
+	}
+	var rosterTime, sessionsTime time.Duration
+	started := time.Now()
+	phase := "roster"
+	if verb == "status" {
+		defer func() {
+			s.config.Logger.Info("control fleet status", "tenant", s.config.Tenant,
+				"phase", phase, "roster_elapsed", rosterTime, "sessions_elapsed", sessionsTime,
+				"elapsed", time.Since(started), "success", failure == nil)
+			if errors.Is(failure, context.DeadlineExceeded) {
+				failure = &apiError{"busy", "fleet status timed out; retry"}
+			}
+		}()
 	}
 	roster, err := s.hierarchyRoster(ctx)
 	if err != nil {
@@ -644,6 +672,9 @@ func (s *Service) fleet(ctx context.Context, verb string, body []byte) (any, err
 			ChannelRequests bool          `json:"comms_channel_requests_v1"`
 		}{agents, policy, true, true}, err
 	}
+	rosterTime = time.Since(started)
+	phase = "pair_sessions"
+	sessionsStarted := time.Now()
 	now := s.clock()
 	err = s.visitSnapshot(ctx, "session.*.*", func(entry jetstream.KeyValueEntry) error {
 		var session PairSession
@@ -668,6 +699,8 @@ func (s *Service) fleet(ctx context.Context, verb string, body []byte) (any, err
 	for i := range agents {
 		slices.Sort(agents[i].OpenSessions)
 	}
+	sessionsTime = time.Since(sessionsStarted)
+	phase = "pending_urgent"
 	pending, err := s.pendingUrgent(ctx)
 	if err != nil {
 		return nil, err
@@ -675,6 +708,7 @@ func (s *Service) fleet(ctx context.Context, verb string, body []byte) (any, err
 	for i := range agents {
 		agents[i].PendingUrgent = pending[agents[i].Name]
 	}
+	phase = "completed"
 	return struct {
 		Agents                []agentStatus `json:"agents"`
 		DeliveryExpiryEnabled bool          `json:"delivery_expiry_enabled"`
