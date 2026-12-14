@@ -31,6 +31,77 @@ func (kv *countedIndexKV) WatchFiltered(ctx context.Context, keys []string, opti
 	return kv.KeyValue.WatchFiltered(ctx, keys, options...)
 }
 
+func TestIndexMarkerHeadroom(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	broker := localBroker(t)
+	conn := fixtureConnect(t, broker.url, "control", fixtureCredentials(t, broker.account, "control", nil, nil))
+	js, err := jetstream.New(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kv, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{
+		Bucket: "CSL_STATE", History: 1, LimitMarkerTTL: time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := randomID()
+	record := messageRecord{Envelope: Envelope{ID: id, From: "test-a", To: "test-b"}}
+	key := "message." + id
+	if err := writeState(ctx, kv, key, record, 0); err != nil {
+		t.Fatal(err)
+	}
+	stream, err := js.Stream(ctx, "KV_CSL_STATE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := stream.CachedInfo().Config
+	expected := original
+	expected.SubjectDeleteMarkerTTL = stateDeleteMarkerTTL
+	updated, err := js.UpdateStream(ctx, expected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := updated.CachedInfo().Config; !reflect.DeepEqual(got, expected) {
+		t.Fatalf("unexpected stream config after marker retention update: %+v", got)
+	}
+
+	// Construct a fresh generation as the service does after restart.
+	index := newMessagePairIndex()
+	service := &Service{state: kv, js: js, config: Config{Logger: slog.Default()}, messageIndex: index}
+	if err := service.BackfillMessageIndexes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if index.delivery.records[id].record.Envelope.ID != id {
+		t.Fatal("stream update lost the existing message")
+	}
+	generation := index.generation
+	// Model a completed snapshot that took as long as the slow live rebuild.
+	index.reconciledAt = time.Now().Add(-104 * time.Second)
+	if err := kv.Delete(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.ReconcileMessageIndexes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !index.ready || index.generation != generation {
+		t.Fatal("rebuild within marker retention discarded a complete generation")
+	}
+	if _, exists := index.delivery.records[id]; exists {
+		t.Fatal("incremental reconciliation missed the deletion")
+	}
+
+	// The larger window must still fail closed when a gap really occurs.
+	index.reconciledAt = time.Now().Add(-stateDeleteMarkerTTL)
+	if err := service.ReconcileMessageIndexes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !index.ready || index.generation == generation {
+		t.Fatal("reconciliation reused a generation after marker retention elapsed")
+	}
+}
+
 func TestMessagePairIndexBroker(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
