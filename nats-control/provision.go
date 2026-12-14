@@ -324,6 +324,9 @@ func createPrivateFile(path string, data []byte) error {
 	return directory.Sync()
 }
 
+// A rebuild and its revision catch-up must fit within marker retention.
+const stateDeleteMarkerTTL = 10 * time.Minute
+
 func provisionStores(ctx context.Context, conn *nats.Conn, request TenantRequest) error {
 	js, err := jetstream.New(conn)
 	if err != nil {
@@ -338,7 +341,7 @@ func provisionStores(ctx context.Context, conn *nats.Conn, request TenantRequest
 		return fmt.Errorf("create tenant messages: %w", err)
 	}
 	kv, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{
-		Bucket: "CSL_STATE", History: 1, MaxBytes: partition, LimitMarkerTTL: time.Minute,
+		Bucket: "CSL_STATE", History: 1, MaxBytes: partition, LimitMarkerTTL: stateDeleteMarkerTTL,
 	})
 	if errors.Is(err, jetstream.ErrBucketExists) {
 		kv, err = js.KeyValue(ctx, "CSL_STATE")
