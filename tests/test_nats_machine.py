@@ -245,6 +245,7 @@ class MachineTests(unittest.TestCase):
         with (patch.object(receivers, 'move_endpoint', return_value=(settings, endpoint)),
               patch.object(receivers, 'source_idle', return_value=False)):
             self.assertEqual(receivers.move_pause('worker', self.thread, operation)['step'], 'source_idle')
+        Ledger(self.store, 'vi', 'worker', self.thread)
         receivers.running['worker'] = ReceiverRun(stop, thread, self.thread, ReceiverDrain(), Event())
         with (patch.object(receivers, 'move_endpoint', return_value=(settings, endpoint)),
               patch.object(receivers, 'source_idle', return_value=True),
@@ -366,6 +367,34 @@ class MachineTests(unittest.TestCase):
             process.return_value = True
             self.assertFalse(receivers.source_idle('worker', {'session': self.thread}, 'vi'))
             runtime.call.assert_called_with('thread/read', {'threadId': self.thread, 'includeTurns': False})
+
+    def test_cross_host_source_guard_requires_exact_clean_pause(self):
+        self.assertEqual(self.apply('onboard', 'codex')['state'], 'ready')
+        receivers = Receivers(self.connector, self.config)
+        self.machine.receivers = receivers
+        ledger = Ledger(self.store, 'vi', 'worker', self.thread)
+        operation = str(uuid.uuid4())
+        request = {'action': 'rebind-source-check', 'name': 'worker', 'operation_id': operation}
+
+        def check():
+            return self.machine.apply(encode(request).encode())
+
+        self.assertEqual(check()['step'], 'source_not_paused')
+        handoff = str(uuid.uuid4())
+        ledger.handoff(handoff, 'fixture', [handoff])
+        native = str(uuid.uuid4())
+        self.store.reserve('_nats', {'id': native, 'op': 'followup', 'target': 'worker'})
+        self.store.operation(native, 'uncertain', {'state': 'uncertain', 'request_id': native})
+        self.assertEqual(check(), {'state': 'busy', 'step': 'source_inflight', 'operation_id': operation,
+                                   'blocking_ids': sorted([handoff, native]), 'blockers_truncated': False})
+        self.assertIsNotNone(ledger.handoff(handoff, 'fixture'))
+        ledger.clear_handoff(handoff)
+        self.store.operation(native, 'delivered', {'state': 'delivered', 'request_id': native})
+        with self.store.transaction() as db:
+            db.execute("INSERT INTO nats_move_pauses VALUES (?,?,?,'paused')", ('worker', self.thread, operation))
+        self.assertEqual(check(), {'state': 'ready', 'step': 'source_guard', 'operation_id': operation})
+        request['operation_id'] = str(uuid.uuid4())
+        self.assertEqual(check()['step'], 'source_not_paused')
 
     def test_codex_move_drains_only_after_native_delivery_is_settled(self):
         with self.store.transaction() as db:

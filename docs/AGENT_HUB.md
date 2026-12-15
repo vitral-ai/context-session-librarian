@@ -313,9 +313,15 @@ csl agents rebind NAME --from-machine OLD --machine NEW --thread UUID --id OPERA
 
 An authenticated coordinator's onboarding request produces an approval line.
 The owner adds `--nats-config` and `--owner-creds` to approve that line. Both
-native clients need a live session for the delivery test. For a rebind the owner
-must stop the source receiver and remove that local mapping first. Keep the same
-operation ID and arguments if the rebind is interrupted.
+native clients need a live session for the delivery test. For a cross-machine
+Codex rebind, use the managed `csl agents move` workflow. The source connector must
+confirm the pause for that exact operation while its mapping is still present.
+The cutover waits at `source_inflight` and reports blocking message IDs if the
+source has unresolved handoffs or pending, invoking, or uncertain native
+operations. If the source cannot confirm the pause, the cutover also waits.
+For a manual Claude rebind, stop the source receiver and remove the local
+mapping before cutover. Keep the same operation ID and arguments if a rebind
+is interrupted.
 
 ### Owner machine telemetry
 
