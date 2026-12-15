@@ -263,7 +263,7 @@ func (s *Service) ReconcileMessageIndexes(ctx context.Context) error {
 		(cursor != 0 || ready) {
 		s.config.Logger.Warn("control message indexes rebuilding", "tenant", s.config.Tenant,
 			"reason", "delete_marker_gap", "elapsed", started.Sub(reconciled), "marker_ttl", markerTTL)
-		index.invalidate()
+		s.invalidateMessageIndex("delete_marker_gap", "message.*,msg.*", nil)
 		ready = false
 	}
 	if !ready {

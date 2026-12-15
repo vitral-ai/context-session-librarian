@@ -33,6 +33,7 @@ func (s *Service) setReviewer(ctx context.Context, name string, caller Agent, bo
 	if !slices.Contains(reviewer.ReviewerBy, name) {
 		reviewer.Reviewer = true
 		reviewer.ReviewerBy = append(reviewer.ReviewerBy, name)
+		s.invalidateHierarchy("roster_write", key)
 		if err := writeState(ctx, s.state, key, reviewer, revision); err != nil {
 			return nil, err
 		}

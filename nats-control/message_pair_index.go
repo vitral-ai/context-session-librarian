@@ -146,6 +146,12 @@ func (index *messagePairIndex) apply(key string, value any, revision uint64) {
 	setDeliveryMember(index.deleted, id, !messagePresent && row.receipt == "")
 }
 
+func (s *Service) invalidateMessageIndex(cause, key string, err error) {
+	s.messageIndex.invalidate()
+	s.config.Logger.Warn("control message index invalidated", "tenant", s.config.Tenant,
+		"cause", cause, "key", key, "error", err)
+}
+
 // Invalidate on ambiguous writes. The bounded fallback stays authoritative
 // until the next snapshot completes.
 func (index *messagePairIndex) invalidate() {

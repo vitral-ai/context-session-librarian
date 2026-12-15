@@ -94,6 +94,7 @@ func (s *Service) finishCommsJoin(ctx context.Context, invite commsInvite) (comm
 		}
 		agent = Agent{Role: "worker", CLI: invite.CLI, Machine: invite.Machine, Coordinators: coordinators,
 			Delivery: defaultDelivery("worker"), Status: "idle", RegisteredAt: invite.ClaimedAt, CommsInviteID: invite.ID}
+		s.invalidateHierarchy("roster_write", agentKey)
 		if err := writeState(ctx, s.state, agentKey, agent, 0); err != nil {
 			return result, err
 		}

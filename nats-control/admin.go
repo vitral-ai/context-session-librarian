@@ -259,6 +259,7 @@ func (s *Service) register(ctx context.Context, request adminRequest) (any, erro
 	}
 	if errors.Is(err, jetstream.ErrKeyNotFound) {
 		agent.RegisteredAt = s.clock().UTC()
+		s.invalidateHierarchy("roster_write", key)
 		if err := writeState(ctx, s.state, key, agent, 0); err != nil {
 			return nil, err
 		}
@@ -350,6 +351,9 @@ func (s *Service) adminSettings(ctx context.Context, request adminRequest) (any,
 		if request.Role != "worker" && request.Role != "orchestrator" {
 			return nil, invalid("invalid agent role")
 		}
+		if agent.Role != request.Role {
+			s.invalidateHierarchy("roster_write", "agent."+request.Name)
+		}
 		agent.Role = request.Role
 	}
 	if request.Delivery != "" {
@@ -396,6 +400,7 @@ func (s *Service) changeRole(ctx context.Context, name, role string) (any, error
 	if agent.Delivery == defaultDelivery(agent.Role) {
 		agent.Delivery = defaultDelivery(role)
 	}
+	s.invalidateHierarchy("roster_write", "agent."+name)
 	agent.Role = role
 	return agent, writeState(ctx, s.state, "agent."+name, agent, revision)
 }

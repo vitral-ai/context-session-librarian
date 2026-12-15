@@ -83,6 +83,7 @@ func (s *Service) delegations(ctx context.Context, action string, update *hierar
 		return nil, err
 	}
 	markdown := renderHierarchy(*update, agents)
+	s.invalidateHierarchy("policy_write", delegationsKey)
 	if err := writeState(ctx, s.state, delegationsKey, *update, revision); err != nil {
 		return nil, err
 	}
@@ -141,10 +142,39 @@ func (s *Service) hierarchyResponse(request hierarchyRequest, markdown string, r
 }
 
 type preparedHierarchy struct {
-	watermark uint64
-	fenced    bool
-	agents    map[string]Agent
-	markdown  string
+	generation uint64
+	watermark  uint64
+	fenced     bool
+	agents     map[string]Agent
+	markdown   string
+}
+
+// All roster and delegation changes go through the active control writer.
+// Invalidate under Service.mu before writing, including writes whose outcome
+// may be ambiguous. Runtime-only agent updates do not change this document.
+func (s *Service) invalidateHierarchy(cause, key string) {
+	s.hierarchyRevision.Store(0)
+	s.hierarchyGeneration++
+	s.config.Logger.Info("control hierarchy revision invalidated", "tenant", s.config.Tenant, "cause", cause, "key", key)
+}
+
+func (s *Service) unchangedHierarchy(request hierarchyRequest) uint64 {
+	if request.Offset == 0 && request.Revision != 0 && request.Revision == s.hierarchyRevision.Load() {
+		return request.Revision
+	}
+	return 0
+}
+
+// A roster key must never age out or be evicted by unrelated KV writes.
+// Noncanonical bucket policies keep the original live snapshot path.
+func canFenceHierarchy(ctx context.Context, kv jetstream.KeyValue) bool {
+	status, err := kv.Status(ctx)
+	bucket, ok := status.(*jetstream.KeyValueBucketStatus)
+	if err != nil || !ok {
+		return false
+	}
+	config := bucket.StreamInfo().Config
+	return config.MaxAge == 0 && config.Discard == jetstream.DiscardNew
 }
 
 func (s *Service) hierarchyWatermark(ctx context.Context) (uint64, bool, error) {
@@ -162,25 +192,42 @@ func (s *Service) hierarchyWatermark(ctx context.Context) (uint64, bool, error) 
 func (s *Service) prepareHierarchy(ctx context.Context) (preparedHierarchy, error) {
 	var plan preparedHierarchy
 	var err error
-	plan.watermark, plan.fenced, err = s.hierarchyWatermark(ctx)
-	if err != nil {
-		return plan, err
+	if s.hierarchyCache {
+		// Capture a generation after any in-flight mutation has completed.
+		// Taking the snapshot itself must not hold the writer lock.
+		s.mu.Lock()
+		plan.generation = s.hierarchyGeneration
+		s.mu.Unlock()
+		if err = ctx.Err(); err != nil {
+			return plan, err
+		}
+	} else {
+		plan.watermark, plan.fenced, err = s.hierarchyWatermark(ctx)
+		if err != nil {
+			return plan, err
+		}
 	}
 	plan.agents, plan.markdown, err = s.hierarchyContents(ctx)
 	return plan, err
 }
 
-// Publish a precomputed document only if the snapshot has survived every KV
-// write since preparation. On contention rebuild under the writer lock.
+// Commit under Service.mu. A concurrent roster or policy mutation requires a
+// fresh render before publishing. Unrelated KV writes do not affect the plan.
 func (s *Service) commitHierarchy(ctx context.Context, plan preparedHierarchy) (string, uint64, error) {
-	watermark, fenced, err := s.hierarchyWatermark(ctx)
-	if err != nil {
-		return "", 0, err
-	}
-	if !fenced || !plan.fenced || watermark != plan.watermark {
+	if s.hierarchyCache && plan.generation != s.hierarchyGeneration {
 		return s.currentHierarchy(ctx)
 	}
+	if !s.hierarchyCache {
+		watermark, fenced, err := s.hierarchyWatermark(ctx)
+		if err != nil {
+			return "", 0, err
+		}
+		if !fenced || !plan.fenced || watermark != plan.watermark {
+			return s.currentHierarchy(ctx)
+		}
+	}
 	if plan.agents == nil {
+		s.hierarchyRevision.Store(0)
 		return "", 0, nil
 	}
 	revision, err := s.publishHierarchy(ctx, plan.agents, plan.markdown)
@@ -205,6 +252,9 @@ func (s *Service) hierarchyContents(ctx context.Context) (map[string]Agent, stri
 func (s *Service) currentHierarchy(ctx context.Context) (string, uint64, error) {
 	agents, markdown, err := s.hierarchyContents(ctx)
 	if err != nil || agents == nil {
+		if err == nil {
+			s.hierarchyRevision.Store(0)
+		}
 		return "", 0, err
 	}
 	revision, err := s.publishHierarchy(ctx, agents, markdown)
@@ -297,6 +347,9 @@ func (s *Service) publishHierarchy(ctx context.Context, agents map[string]Agent,
 		}
 	}
 	if revision == s.hierarchyAnnounced {
+		if s.hierarchyCache {
+			s.hierarchyRevision.Store(revision)
+		}
 		return revision, nil
 	}
 	hint, err := json.Marshal(struct {
@@ -311,6 +364,9 @@ func (s *Service) publishHierarchy(ctx context.Context, agents map[string]Agent,
 		}
 	}
 	s.hierarchyAnnounced = revision
+	if s.hierarchyCache {
+		s.hierarchyRevision.Store(revision)
+	}
 	return revision, nil
 }
 

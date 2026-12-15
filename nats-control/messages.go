@@ -116,12 +116,13 @@ func (s *Service) handleSend(msg *nats.Msg) {
 	if !isRegisteredName(caller) || !strings.HasPrefix(msg.Reply, agentInboxPrefix(s.config.Tenant, caller)+".") {
 		return
 	}
+	rpc := controlRPC{caller: caller, operation: "send", started: time.Now()}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	s.mu.Lock()
 	response, err := s.send(ctx, caller, msg.Data)
 	s.mu.Unlock()
-	s.respond(msg, "send", response, err)
+	s.respond(msg, rpc, response, err)
 }
 
 func (s *Service) send(ctx context.Context, caller string, body []byte) (deliveryReceipt, error) {
@@ -477,7 +478,7 @@ func (s *Service) writeExpiring(ctx context.Context, key string, value any, revi
 			if failure == nil {
 				s.messageIndex.observe(key, value, written)
 			} else {
-				s.messageIndex.invalidate()
+				s.invalidateMessageIndex("write_failed", key, failure)
 			}
 		}()
 	}

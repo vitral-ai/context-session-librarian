@@ -85,6 +85,9 @@ func (s *Service) setCoordinators(ctx context.Context, name string, coordinators
 	if err != nil {
 		return Agent{}, err
 	}
+	if !slices.Equal(record.Coordinators, coordinators) {
+		s.invalidateHierarchy("roster_write", "agent."+name)
+	}
 	record.Coordinators = coordinators
 	return record, writeState(ctx, s.state, "agent."+name, record, rev)
 }

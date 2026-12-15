@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -69,7 +70,10 @@ type Service struct {
 	credentialNoticeMu   sync.Mutex
 	credentialNoticeNext time.Time
 	enrollmentMu         sync.Mutex
+	hierarchyCache       bool
 	hierarchyAnnounced   uint64
+	hierarchyGeneration  uint64
+	hierarchyRevision    atomic.Uint64
 	messageIndex         *messagePairIndex
 	leaseClock           func() (leaseStamp, error)
 }
@@ -102,6 +106,7 @@ func Open(ctx context.Context, conn *nats.Conn, config Config) (*Service, error)
 		return nil, fmt.Errorf("open CSL_FILES: %w", err)
 	}
 	return &Service{config: config, conn: conn, js: js, state: kv, stream: stream, files: files, clock: time.Now,
+		hierarchyCache: canFenceHierarchy(ctx, kv),
 		revocationWake: make(chan struct{}, 1), readSlots: make(chan struct{}, 2), fleetSlots: make(chan struct{}, 2), messageIndex: newMessagePairIndex()}, nil
 }
 
@@ -229,6 +234,13 @@ func controlRequestContext(msg *nats.Msg, budget time.Duration) (context.Context
 	return context.WithDeadline(context.Background(), deadline)
 }
 
+type controlRPC struct {
+	caller, operation string
+	started           time.Time
+	lockWait          time.Duration
+	conversationRead  bool
+}
+
 func (s *Service) handleControl(msg *nats.Msg) {
 	tokens := strings.Split(msg.Subject, ".")
 	caller, verb := tokens[4], tokens[3]
@@ -239,6 +251,7 @@ func (s *Service) handleControl(msg *nats.Msg) {
 		!strings.HasPrefix(msg.Reply, agentInboxPrefix(s.config.Tenant, caller)+".") {
 		return
 	}
+	rpc := controlRPC{caller: caller, operation: verb, started: time.Now()}
 	if (caller != "owner" && (verb == "unread" || verb == "history" || verb == "hierarchy")) ||
 		verb == "versions" || verb == "status" {
 		slots := s.readSlots
@@ -249,10 +262,10 @@ func (s *Service) handleControl(msg *nats.Msg) {
 		case slots <- struct{}{}:
 			go func() {
 				defer func() { <-slots }()
-				s.handleConversationRead(msg, caller, verb)
+				s.handleConversationRead(msg, rpc)
 			}()
 		default:
-			s.respond(msg, verb, nil, &apiError{"busy", "conversation reads are busy"})
+			s.respond(msg, rpc, nil, &apiError{"busy", "conversation reads are busy"})
 		}
 		return
 	}
@@ -270,10 +283,10 @@ func (s *Service) handleControl(msg *nats.Msg) {
 						ctx, cancel := controlRequestContext(msg, 10*time.Second)
 						defer cancel()
 						result, err := s.adminAs(ctx, msg.Data, "owner")
-						s.respond(msg, "status", result, err)
+						s.respond(msg, rpc, result, err)
 					}()
 				default:
-					s.respond(msg, "status", nil, &apiError{"busy", "fleet reads are busy"})
+					s.respond(msg, rpc, nil, &apiError{"busy", "fleet reads are busy"})
 				}
 				return
 			}
@@ -282,7 +295,7 @@ func (s *Service) handleControl(msg *nats.Msg) {
 					ctx, cancel := controlRequestContext(msg, 45*time.Second)
 					defer cancel()
 					result, err := s.runInspection(ctx, request.Action, msg.Data)
-					s.respond(msg, request.Action, result, err)
+					s.respond(msg, rpc, result, err)
 				}()
 				return
 			}
@@ -294,7 +307,7 @@ func (s *Service) handleControl(msg *nats.Msg) {
 					result, err := s.runEnrollment(ctx, request.Action, msg.Data, "owner")
 					s.config.Logger.Info("control enrollment", "tenant", s.config.Tenant,
 						"action", request.Action, "state", result.State, "step", result.Step)
-					s.respond(msg, request.Action, result, err)
+					s.respond(msg, rpc, result, err)
 				}()
 				return
 			}
@@ -305,40 +318,32 @@ func (s *Service) handleControl(msg *nats.Msg) {
 	}
 	ctx, cancel := controlRequestContext(msg, timeout)
 	defer cancel()
-	started := time.Now()
+	locked := time.Now()
 	s.mu.Lock()
-	acquired := time.Now()
+	rpc.lockWait = time.Since(locked)
 	var response any
 	err := ctx.Err()
 	if err == nil {
 		response, err = s.control(ctx, caller, verb, msg.Data)
 	}
 	s.mu.Unlock()
-	if elapsed := time.Since(started); elapsed >= time.Second {
-		s.config.Logger.Info("slow control request", "tenant", s.config.Tenant, "operation", verb,
-			"lock_wait", acquired.Sub(started), "elapsed", elapsed)
-	}
-	s.respond(msg, verb, response, err)
+	s.respond(msg, rpc, response, err)
 }
 
-func (s *Service) handleConversationRead(msg *nats.Msg, caller, verb string) {
+func (s *Service) handleConversationRead(msg *nats.Msg, rpc controlRPC) {
+	caller, verb := rpc.caller, rpc.operation
+	rpc.conversationRead = true
 	budget := 10 * time.Second
 	if verb == "unread" {
 		budget = time.Second
 	}
 	ctx, cancel := controlRequestContext(msg, budget)
 	defer cancel()
-	started := time.Now()
 	if caller == "owner" {
 		response, err := s.fleet(ctx, verb, msg.Data)
-		s.respond(msg, verb, response, err)
+		s.respond(msg, rpc, response, err)
 		return
 	}
-	defer func() {
-		if elapsed := time.Since(started); elapsed >= time.Second {
-			s.config.Logger.Info("slow conversation read", "tenant", s.config.Tenant, "operation", verb, "elapsed", elapsed)
-		}
-	}()
 	authorize := func() (Agent, error) {
 		agent, _, err := s.controlAgent(ctx, caller)
 		if err == nil && !agent.conversational() {
@@ -351,11 +356,12 @@ func (s *Service) handleConversationRead(msg *nats.Msg, caller, verb string) {
 	}
 	agent, err := authorize()
 	if err != nil {
-		s.respond(msg, verb, nil, err)
+		s.respond(msg, rpc, nil, err)
 		return
 	}
 	var response any
 	var hierarchy preparedHierarchy
+	var knownHierarchy uint64
 	var hierarchyQuery hierarchyRequest
 	switch verb {
 	case "unread":
@@ -367,17 +373,22 @@ func (s *Service) handleConversationRead(msg *nats.Msg, caller, verb string) {
 	case "hierarchy":
 		hierarchyQuery, err = parseHierarchyRequest(msg.Data)
 		if err == nil {
-			hierarchy, err = s.prepareHierarchy(ctx)
+			knownHierarchy = s.unchangedHierarchy(hierarchyQuery)
+			if knownHierarchy == 0 {
+				hierarchy, err = s.prepareHierarchy(ctx)
+			}
 		}
 	}
 	if err != nil {
-		s.respond(msg, verb, nil, err)
+		s.respond(msg, rpc, nil, err)
 		return
 	}
 	// The scans run concurrently with delivery. Serialize only the final
 	// authorization and reply with revocation and identity replacement.
+	locked := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	rpc.lockWait = time.Since(locked)
 	current, err := authorize()
 	if err == nil && (!current.RegisteredAt.Equal(agent.RegisteredAt) ||
 		current.RebindID != agent.RebindID) {
@@ -386,29 +397,66 @@ func (s *Service) handleConversationRead(msg *nats.Msg, caller, verb string) {
 	if err == nil && verb == "hierarchy" {
 		var markdown string
 		var revision uint64
-		markdown, revision, err = s.commitHierarchy(ctx, hierarchy)
+		switch {
+		case knownHierarchy != 0 && knownHierarchy == s.hierarchyRevision.Load():
+			revision = knownHierarchy
+		case knownHierarchy != 0:
+			markdown, revision, err = s.currentHierarchy(ctx)
+		default:
+			markdown, revision, err = s.commitHierarchy(ctx, hierarchy)
+		}
 		if err == nil {
 			response, err = s.hierarchyResponse(hierarchyQuery, markdown, revision)
 		}
 	}
-	s.respond(msg, verb, response, err)
+	s.respond(msg, rpc, response, err)
 }
 
-func (s *Service) respond(msg *nats.Msg, verb string, response any, err error) {
+func (rpc controlRPC) action(body []byte) string {
+	// The operation comes from the authenticated route. For multiplexed
+	// requests, log only a bounded action token, never the request body.
+	switch rpc.operation {
+	case "admin", "delegated", "channels", "settle", "pairs", "watch", "onboard",
+		"settings":
+		var request struct{ Action string }
+		if json.Unmarshal(body, &request) == nil && agentName.MatchString(request.Action) {
+			return request.Action
+		}
+	}
+	return rpc.operation
+}
+
+func (s *Service) respond(msg *nats.Msg, rpc controlRPC, response any, err error) {
+	elapsed := time.Since(rpc.started)
+	fields := func() []any {
+		return []any{"tenant", s.config.Tenant, "operation", rpc.operation,
+			"caller", rpc.caller, "action", rpc.action(msg.Data), "elapsed", elapsed}
+	}
+	if elapsed >= time.Second {
+		label := "slow control request"
+		if rpc.conversationRead {
+			label = "slow conversation read"
+		}
+		s.config.Logger.Info(label, append(fields(), "lock_wait", rpc.lockWait)...)
+	}
 	if err != nil {
 		var rejection *apiError
-		if !errors.As(err, &rejection) {
-			s.config.Logger.Error("control operation failed", "tenant", s.config.Tenant, "operation", verb, "error", err)
+		if errors.As(err, &rejection) {
+			s.config.Logger.Info("control operation rejected", append(fields(), "code", rejection.Code)...)
+		} else {
+			s.config.Logger.Error("control operation failed", append(fields(), "error", err)...)
 			rejection = &apiError{"invalid", "control operation unavailable"}
 		}
 		response = rejection
+	} else if result, ok := response.(enrollmentResult); ok && (result.State == "failed" || result.State == "aborted") {
+		s.config.Logger.Info("control enrollment rejected", append(fields(), "state", result.State, "step", result.Step)...)
 	}
 	body, err := json.Marshal(response)
 	if err == nil {
 		err = msg.Respond(body)
 	}
 	if err != nil {
-		s.config.Logger.Error("control response failed", "tenant", s.config.Tenant, "operation", verb, "error", err)
+		s.config.Logger.Error("control response failed", append(fields(), "error", err)...)
 	}
 }
 
