@@ -155,6 +155,72 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.native_operation(old_id, old_thread), original_operation)
         self.assertEqual(dict(old_ledger.handoff(old_id, fingerprint)), original_handoff)
 
+    async def test_codex_busy_admission_preserves_first_frame_and_settles_later_originals(self):
+        pending = CodexPending()
+        self.connection.publish = AsyncMock()
+        pending.bind(self.client)
+        blocked_id = str(uuid.uuid4())
+        later = [str(uuid.uuid4()) for _ in range(3)]
+        frames = {}
+        for index, message_id in enumerate([blocked_id, *later], start=1):
+            envelope = {'v': 1, 'id': message_id, 'from': 'bob', 'to': 'alice',
+                        'body': 'Retained original', 'kind': 'message'}
+            frames[message_id] = SimpleNamespace(
+                subject=self.message.subject, reply=f'$JS.ACK.CSL_MSG.agent-alice.1.{index}.{index}.1234.0',
+                data=encode(envelope).encode())
+            self.assertFalse(await receive_one(self.client, self.ledger, frames[message_id], self.deliver,
+                                               defer=pending.hold))
+
+        blocked_fingerprint = delivery_fingerprint(json.loads(frames[blocked_id].data))
+        handoff = dict(self.ledger.handoff(blocked_id, blocked_fingerprint, [blocked_id]))
+        broker_token = str(uuid.uuid4())
+
+        async def admission(subject, body, *, timeout):
+            self.assertEqual((subject, body['action'], timeout), ('ctl.delivery_status', 'admit', 12))
+            if body['ids'] == [blocked_id]:
+                self.assertNotEqual(body['handoff'], broker_token)
+                self.assertEqual(body['handoff'], handoff['token'])
+                return {'expired': [], 'busy': [blocked_id]}
+            return {'expired': [], 'busy': []}
+
+        self.client.request = AsyncMock(side_effect=admission)
+        self.client.receipt = AsyncMock()
+        for _ in range(2):
+            await pending.settle(self.client, self.ledger, self.deliver, None, lambda: None,
+                                 (BridgeError,), lambda: False)
+        self.assertEqual(list(pending.messages), [blocked_id])
+        self.assertEqual(dict(self.ledger.handoff(blocked_id, blocked_fingerprint)), handoff)
+        self.assertIsNone(self.store.native_operation(blocked_id, self.thread))
+        self.assertEqual([call.args[0]['id'] for call in self.deliver.call_args_list], later)
+        self.assertEqual([call.args for call in self.connection.request.await_args_list],
+                         [(frames[message_id].reply, b'+ACK') for message_id in later])
+        self.assertEqual([call.args for call in self.client.receipt.await_args_list],
+                         [(message_id, state) for message_id in later for state in ('delivered', 'acked')])
+        self.assertCountEqual([(row['id'], row['ack_state']) for row in self.rows()],
+                              [(message_id, 'acked') for message_id in later])
+
+    async def test_codex_unconfirmed_admission_still_stops_pass(self):
+        pending = CodexPending()
+        self.connection.publish = AsyncMock()
+        pending.bind(self.client)
+        other_id = str(uuid.uuid4())
+        other = SimpleNamespace(subject=self.message.subject,
+                                reply='$JS.ACK.CSL_MSG.agent-alice.1.43.3.1234.0',
+                                data=encode(dict(json.loads(self.message.data), id=other_id)).encode())
+        for message in (self.message, other):
+            await receive_one(self.client, self.ledger, message, self.deliver, defer=pending.hold)
+        for result in (TimeoutError('lost reply'), {'expired': []}, {'expired': [], 'busy': [other_id]},
+                       {'expired': [], 'busy': [self.id, self.id]}, {'expired': [self.id], 'busy': [self.id]}):
+            with self.subTest(result=result):
+                self.client.request = AsyncMock(side_effect=[result])
+                await pending.settle(self.client, self.ledger, self.deliver, None, lambda: None,
+                                     (BridgeError, OSError), lambda: False)
+                self.assertEqual(list(pending.messages), [self.id, other_id])
+                self.client.request.assert_awaited_once()
+                self.deliver.assert_not_called()
+                self.connection.request.assert_not_awaited()
+                self.assertEqual(self.rows(), [])
+
     async def test_codex_never_sends_old_progress_to_a_recreated_consumer(self):
         pending = CodexPending()
         self.client.consumer_created = 'old-consumer'
