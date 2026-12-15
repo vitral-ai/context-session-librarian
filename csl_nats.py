@@ -1079,6 +1079,10 @@ def is_enrollment_test(envelope):
             and envelope['body'] == ENROLLMENT_TEST_BODY)
 
 
+class DeliveryAdmissionBusy(BridgeError):
+    """Control confirmed that a competing handoff blocks this admission."""
+
+
 async def expired_delivery_ids(client, ids, *, action=None, token=None):
     expired = set()
     for offset in range(0, len(ids), 128):
@@ -1097,8 +1101,15 @@ async def expired_delivery_ids(client, ids, *, action=None, token=None):
         if (not isinstance(values, list) or any(value not in batch for value in values)
                 or len(set(values)) != len(values)):
             raise BridgeError('Unexpected NATS delivery status')
-        if action and result.get('busy') != []:
-            raise BridgeError('NATS delivery admission is busy or unconfirmed')
+        if action:
+            busy = result.get('busy')
+            if (not isinstance(busy, list) or any(value not in batch for value in busy)
+                    or len(set(busy)) != len(busy) or set(busy).intersection(values)):
+                raise BridgeError('Unexpected NATS delivery admission status')
+            if busy:
+                if action == 'admit':
+                    raise DeliveryAdmissionBusy('NATS delivery admission is busy')
+                raise BridgeError('NATS delivery release is busy or unconfirmed')
         expired.update(values)
     return expired
 
@@ -1381,6 +1392,8 @@ class CodexPending:
                 self.messages.pop(message_id, None)
             except NativeOperationThreadMismatch:
                 LOG.debug('Held Codex message %s is pinned to a different thread', message_id)
+            except DeliveryAdmissionBusy:
+                LOG.debug('Held Codex message %s has a competing admission', message_id)
             except expected_errors:
                 if ledger.broker_confirmed(message_id, client.broker):
                     self.messages.pop(message_id, None)
