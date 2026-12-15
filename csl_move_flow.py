@@ -119,7 +119,8 @@ def run_move(path: Path, operation, request, prepare, rebind, rollback, finish, 
               and receipt.get('source_resume_safe') is True):
             save('rollback', failure='pre_fence')
         else:
-            return {'id': operation, 'state': 'pending', 'step': receipt.get('step', 'rebind_unconfirmed')}
+            return {'id': operation, 'state': 'pending', 'step': receipt.get('step', 'rebind_unconfirmed'),
+                    **{key: receipt[key] for key in ('blocking_ids', 'blockers_truncated') if key in receipt}}
 
     if journal['phase'] == 'rollback':
         cleanup = rollback(operation, request)

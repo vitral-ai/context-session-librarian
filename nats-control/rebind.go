@@ -183,6 +183,11 @@ func (s *Service) rebind(ctx context.Context, request rebindRequest) (enrollment
 		return pending("configuration"), nil
 	}
 	if op.Phase == "fence" {
+		// Check the exact source pause before writing an issuance fence or
+		// revoking any credential. Recheck while retrying the fence phase.
+		if blocked, err := s.crossHostSourceGuard(ctx, request); blocked.Step != "" || err != nil {
+			return blocked, err
+		}
 		if err := s.fenceRebind(ctx, key, &op, &revision); err != nil {
 			return pending("broker_revocation"), nil
 		}
@@ -213,6 +218,50 @@ func (s *Service) rebind(ctx context.Context, request rebindRequest) (enrollment
 		return pending("delivery_ack"), nil
 	}
 	return s.finishRebind(ctx, key, op, revision, true)
+}
+
+const sourceBlockerLimit = 128
+
+func (s *Service) crossHostSourceGuard(ctx context.Context, request rebindRequest) (enrollmentResult, error) {
+	blocked := enrollmentResult{ID: request.ID, State: "pending", Step: "source_guard"}
+	agent, _, err := s.rebindAgent(ctx, request)
+	if err != nil {
+		return blocked, err
+	}
+	if agent.Machine != request.FromMachine {
+		return blocked, forbidden("agent source binding changed")
+	}
+	if agent.CLI != "codex" {
+		return enrollmentResult{}, nil
+	}
+	result := s.exchangeProvision(ctx, request.FromMachine, provisionRequest{
+		Action: "rebind-source-check", Name: request.Name, OperationID: request.ID,
+	})
+	if result.OperationID != request.ID {
+		return blocked, nil
+	}
+	switch result.State {
+	case "ready":
+		if result.Step == "source_guard" && len(result.BlockingIDs) == 0 && !result.BlockersTruncated {
+			return enrollmentResult{}, nil
+		}
+	case "busy":
+		switch result.Step {
+		case "source_inflight":
+			ids := slices.Compact(slices.Sorted(slices.Values(result.BlockingIDs)))
+			if len(ids) != 0 && len(ids) == len(result.BlockingIDs) && len(ids) <= sourceBlockerLimit {
+				for _, id := range ids {
+					if !messageID.MatchString(id) {
+						return blocked, nil
+					}
+				}
+				blocked.Step, blocked.BlockingIDs, blocked.BlockersTruncated = result.Step, ids, result.BlockersTruncated
+			}
+		case "source_not_paused", "source_idle":
+			blocked.Step = result.Step
+		}
+	}
+	return blocked, nil
 }
 
 func (s *Service) finishRebind(ctx context.Context, key string, op rebindOperation, revision uint64, verified bool) (enrollmentResult, error) {

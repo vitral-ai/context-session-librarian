@@ -18,7 +18,7 @@ from threading import Event, RLock, Thread
 
 from csl_bridge_rpc import RuntimeRejected, RuntimeUnavailable
 from csl_bridge_store import BridgeError, Store, decode, encode, identifier, private_directory
-from csl_nats import Client, agent_name, close_best_effort, config, private_file, report_nats_error, run_receiver
+from csl_nats import NATIVE_PEER, Client, agent_name, close_best_effort, config, private_file, report_nats_error, run_receiver
 from csl_nats_enrollment import machine
 from csl_nats_renewal import JWT_START, SEED_START, CredentialChangeActive, claims, renewal_lock
 
@@ -27,6 +27,7 @@ PROVISION_WAIT = 8
 WATCHDOG_INTERVAL = 10
 STUCK_AFTER = 180
 SUBSCRIBE_RETRY_DELAY = 2
+SOURCE_BLOCKER_LIMIT = 128
 LOG = logging.getLogger(__name__)
 APPLY_ERRORS = (BridgeError, OSError, ValueError, KeyError, TypeError, sqlite3.Error,
                 RuntimeRejected, RuntimeUnavailable, subprocess.SubprocessError)
@@ -350,6 +351,40 @@ class Receivers:
             db.execute("DELETE FROM nats_move_pauses WHERE agent=? AND operation=? AND state='draining'",
                        (name, operation))
 
+    def codex_source_blockers(self, tenant, name, session):
+        rows = self.connector.store.rows("""
+            SELECT id FROM nats_handoffs WHERE tenant=? AND agent=? AND thread=?
+            UNION
+            SELECT o.id FROM operations o
+            JOIN event_native_ids n ON n.id=o.id AND n.purpose='operation' AND n.binding=o.hash
+            WHERE n.thread=? AND o.peer=? AND o.state IN ('pending','invoking','uncertain')
+            ORDER BY id LIMIT ?
+        """, (tenant, name, session, session, NATIVE_PEER, SOURCE_BLOCKER_LIMIT + 1))
+        if not rows:
+            return {}
+        return {'step': 'source_inflight',
+                'blocking_ids': [row['id'] for row in rows[:SOURCE_BLOCKER_LIMIT]],
+                'blockers_truncated': len(rows) > SOURCE_BLOCKER_LIMIT}
+
+    def rebind_source_check(self, name, operation):
+        # The move pause is persistent and operation-bound. A point-in-time
+        # clean ledger on a running receiver is insufficient to fence cutover.
+        with self.lock:
+            session = identifier(self.connector.store.agents().get(name))
+            settings, endpoint = self.move_endpoint(name, session)
+            if endpoint.get('cli', 'codex') != 'codex':
+                raise BridgeError('Expected a Codex source')
+            blocked = self.codex_source_blockers(settings['tenant'], name, session)
+            if blocked:
+                return {'state': 'busy', 'operation_id': operation, **blocked}
+            pause = self.paused(name)
+            if (not pause or (pause['session'], pause['operation'], pause['state']) !=
+                    (session, operation, 'paused') or name in self.running):
+                return {'state': 'busy', 'step': 'source_not_paused', 'operation_id': operation}
+            if not self.source_idle(name, endpoint, settings['tenant']):
+                return {'state': 'busy', 'step': 'source_idle', 'operation_id': operation}
+            return {'state': 'ready', 'step': 'source_guard', 'operation_id': operation}
+
     def move_pause(self, name, session, operation, *, resume=False):
         name = agent_name(name, registration=True)
         binding = (identifier(session), identifier(operation))
@@ -388,7 +423,9 @@ class Receivers:
                 drain.carry_claude = endpoint.get('cli') == 'claude'
                 drain.request = request
                 if not request.wait(6) or not self.source_idle(name, endpoint, settings['tenant']):
-                    return {'state': 'busy', 'step': 'source_drain'}
+                    blocked = (self.codex_source_blockers(settings['tenant'], name, session)
+                               if endpoint.get('cli', 'codex') == 'codex' else {})
+                    return {'state': 'busy', 'step': 'source_drain', **blocked}
                 with self.connector.store.transaction() as db:
                     db.execute("UPDATE nats_move_pauses SET state='paused' WHERE agent=? AND operation=?",
                                (name, operation))
@@ -1021,6 +1058,11 @@ class Machine:
         from csl_nats_codex_rebind import ACTIONS as REBIND_ACTIONS, apply as apply_rebind, protected
 
         action, name = request['action'], agent_name(request['name'], registration=True)
+        if action == 'rebind-source-check':
+            if set(request) != {'action', 'name', 'operation_id'}:
+                raise BridgeError('Unexpected source check fields')
+            self.step = 'source_guard'
+            return self.receivers.rebind_source_check(name, identifier(request['operation_id']))
         if action in REBIND_ACTIONS:
             return apply_rebind(self, name, request)
         if action in ('inspect', 'doctor'):

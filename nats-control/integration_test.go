@@ -2611,6 +2611,58 @@ func TestOperatorMode(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			answerSource := func(result provisionResult) {
+				t.Helper()
+				if cli != "codex" {
+					return
+				}
+				message, err := requests.NextMsg(5 * time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var request provisionRequest
+				if err := json.Unmarshal(message.Data, &request); err != nil ||
+					request != (provisionRequest{Action: "rebind-source-check", Name: name, OperationID: move.ID}) {
+					t.Fatalf("unexpected source guard request: %+v, %v", request, err)
+				}
+				body, err := json.Marshal(result)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := message.Respond(body); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if cli == "codex" {
+				blocker := randomID()
+				for _, probe := range []struct {
+					reply provisionResult
+					step  string
+					ids   []string
+				}{
+					{provisionResult{State: "ready", Step: "source_guard", OperationID: randomID()}, "source_guard", nil},
+					{provisionResult{State: "busy", Step: "source_inflight", OperationID: move.ID, BlockingIDs: []string{blocker}},
+						"source_inflight", []string{blocker}},
+				} {
+					result := sendOwner(move)
+					answerSource(probe.reply)
+					var refused enrollmentResult
+					if res := <-result; res == nil || json.Unmarshal(res.Data, &refused) != nil ||
+						refused.State != "pending" || refused.Step != probe.step || !slices.Equal(refused.BlockingIDs, probe.ids) {
+						t.Fatalf("source guard returned %+v", refused)
+					}
+					agent, _, err := readState[Agent](ctx, service.state, "agent."+name)
+					if err != nil || agent.Machine != "fixture" || agent.RebindID != "" {
+						t.Fatalf("blocked source changed the live identity: %+v, %v", agent, err)
+					}
+					state, _, _, err := service.readRebind(ctx, "rebind."+move.ID)
+					if err != nil || state.Key != "" || len(state.Batch) != 0 {
+						t.Fatalf("blocked source advanced credential mutation: %+v, %v", state, err)
+					}
+				}
+			}
+			sourceReady := provisionResult{State: "ready", Step: "source_guard", OperationID: move.ID}
+
 			// Source JWT issuance precedes this simulated backward clock step.
 			originalClock := service.clock
 			backwardClock := func() time.Time { return time.Now().Add(-time.Hour) }
@@ -2625,7 +2677,13 @@ func TestOperatorMode(t *testing.T) {
 			service.config.RevokeUsers = func(context.Context, []string, time.Time) error {
 				return errors.New("injected peer unavailable")
 			}
-			got = call(owner, "ctl.admin.owner", move, "")
+			result := sendOwner(move)
+			answerSource(sourceReady)
+			reply := <-result
+			if reply == nil {
+				t.Fatal("source guard did not reach the revocation path")
+			}
+			got = reply.Data
 			service.config.RevokeUsers = revoke
 			var pending enrollmentResult
 			if err := json.Unmarshal(got, &pending); err != nil || pending.State != "pending" ||
@@ -2652,6 +2710,7 @@ func TestOperatorMode(t *testing.T) {
 				result, _ := service.runEnrollment(callCtx, "rebind", body, "owner")
 				moving <- result
 			}()
+			answerSource(sourceReady)
 			installed := expectProvision(destination, "onboard")
 			if installed.Thread != move.Thread || installed.CLI != cli {
 				t.Fatal("destination did not receive the requested thread")

@@ -34,13 +34,15 @@ type enrollmentRequest struct {
 }
 
 type enrollmentResult struct {
-	ID               string `json:"id,omitempty"`
-	SourceResumeSafe bool   `json:"source_resume_safe,omitempty"`
-	State            string `json:"state"`
-	Step             string `json:"step"`
-	Detail           string `json:"detail,omitempty"`
-	ApprovalLine     string `json:"approval_line,omitempty"`
-	Hierarchy        string `json:"hierarchy,omitempty"`
+	ID                string   `json:"id,omitempty"`
+	SourceResumeSafe  bool     `json:"source_resume_safe,omitempty"`
+	State             string   `json:"state"`
+	Step              string   `json:"step"`
+	Detail            string   `json:"detail,omitempty"`
+	ApprovalLine      string   `json:"approval_line,omitempty"`
+	Hierarchy         string   `json:"hierarchy,omitempty"`
+	BlockingIDs       []string `json:"blocking_ids,omitempty"`
+	BlockersTruncated bool     `json:"blockers_truncated,omitempty"`
 }
 
 type provisionRequest struct {
@@ -55,9 +57,11 @@ type provisionRequest struct {
 }
 
 type provisionResult struct {
-	State       string `json:"state"`
-	Step        string `json:"step"`
-	OperationID string `json:"operation_id"`
+	State             string   `json:"state"`
+	Step              string   `json:"step"`
+	OperationID       string   `json:"operation_id"`
+	BlockingIDs       []string `json:"blocking_ids,omitempty"`
+	BlockersTruncated bool     `json:"blockers_truncated,omitempty"`
 }
 
 func (s *Service) validateEnrollment(ctx context.Context, request enrollmentRequest) error {
