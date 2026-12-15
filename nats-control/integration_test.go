@@ -2840,13 +2840,18 @@ func TestOperatorMode(t *testing.T) {
 		if same := read(next.Revision); same.Revision != next.Revision || same.Markdown != "" {
 			t.Fatalf("identical policy unexpectedly republished the file: %#v", same)
 		}
+		// Seed a large roster in one batch under the active writer lock.
+		service.mu.Lock()
+		service.invalidateHierarchy("roster_write", "agent.*")
 		for i := range 480 {
 			name := fmt.Sprintf("hierarchy-growth-%03d", i)
 			agent := Agent{Role: "worker", CLI: "codex", Machine: strings.Repeat("x", 120), Delivery: "immediate"}
 			if err := writeState(ctx, service.state, "agent."+name, agent, 0); err != nil {
+				service.mu.Unlock()
 				t.Fatal(err)
 			}
 		}
+		service.mu.Unlock()
 		paged := read(next.Revision)
 		if paged.Revision <= next.Revision || paged.NextOffset == 0 || paged.NextOffset != len(paged.Markdown) {
 			t.Fatalf("roster growth did not publish a new paged revision: %d offset %d", paged.Revision, paged.NextOffset)

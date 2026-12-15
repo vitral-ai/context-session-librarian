@@ -95,6 +95,7 @@ func (s *Service) revoke(ctx context.Context, name string) (any, error) {
 	}
 	if !record.Blocked {
 		record = revocation{Blocked: true, At: s.clock().UTC()}
+		s.invalidateHierarchy("roster_revocation", key)
 		if err := writeState(ctx, s.state, key, record, revision); err != nil {
 			return nil, err
 		}

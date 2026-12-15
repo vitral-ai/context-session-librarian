@@ -176,12 +176,13 @@ func (s *Service) handleCommsJoin(msg *nats.Msg) {
 	if !messageID.MatchString(id) || !strings.HasPrefix(msg.Reply, prefix) || len(msg.Reply) == len(prefix) {
 		return
 	}
+	rpc := controlRPC{caller: "invite", operation: "comms-join", started: time.Now()}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	s.mu.Lock()
 	response, err := s.claimCommsInvite(ctx, id, msg.Data)
 	s.mu.Unlock()
-	s.respond(msg, "comms-join", response, err)
+	s.respond(msg, rpc, response, err)
 }
 
 func (s *Service) claimCommsInvite(ctx context.Context, id string, body []byte) (any, error) {

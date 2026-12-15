@@ -622,6 +622,7 @@ func (s *Service) removeAgentRecord(ctx context.Context, name string) bool {
 	if err := s.stream.DeleteConsumer(ctx, "agent-"+name); err != nil && !errors.Is(err, jetstream.ErrConsumerNotFound) {
 		ok = false
 	}
+	s.invalidateHierarchy("roster_delete", "agent."+name)
 	if err := s.state.Delete(ctx, "agent."+name); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
 		ok = false
 	}

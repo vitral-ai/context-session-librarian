@@ -108,8 +108,9 @@ func (s *Service) eraseTenant(ctx context.Context, tenant, confirm string) (any,
 		return nil, err
 	}
 	if s.messageIndex != nil {
-		defer s.messageIndex.invalidate()
+		defer s.invalidateMessageIndex("tenant_erase", "KV_CSL_STATE", nil)
 	}
+	s.invalidateHierarchy("tenant_erase", "KV_CSL_STATE")
 	// Keep the broker resources and erase only the selected tenant's data. The
 	// state and confirmation are removed last so an interrupted purge can retry.
 	for _, stream := range []jetstream.Stream{s.stream, objects, kv} {

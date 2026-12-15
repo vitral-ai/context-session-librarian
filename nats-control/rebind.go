@@ -450,6 +450,7 @@ func (s *Service) issueRebind(ctx context.Context, key string, op *rebindOperati
 			agent.HistoryPins = append(agent.HistoryPins, agent.Machine)
 		}
 		agent.Machine = request.Machine
+		s.invalidateHierarchy("roster_write", "agent."+request.Name)
 		if err := writeState(ctx, s.state, "agent."+request.Name, agent, agentRevision); err != nil {
 			return credentials{}, "", err
 		}

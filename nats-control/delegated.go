@@ -17,9 +17,10 @@ func (s *Service) handleDelegated(msg *nats.Msg) {
 		!strings.HasPrefix(msg.Reply, "_INBOX.csl."+s.config.Tenant+".delegated."+caller+".") {
 		return
 	}
+	rpc := controlRPC{caller: caller, operation: "delegated", started: time.Now()}
 	var header struct{ Action, Name string }
 	if err := json.Unmarshal(msg.Data, &header); err != nil {
-		s.respond(msg, "delegated", nil, invalid("invalid delegated request"))
+		s.respond(msg, rpc, nil, invalid("invalid delegated request"))
 		return
 	}
 	actor := caller + " for owner"
@@ -40,10 +41,10 @@ func (s *Service) handleDelegated(msg *nats.Msg) {
 			if err == nil && (!current.RegisteredAt.Equal(agent.RegisteredAt) || current.RebindID != agent.RebindID) {
 				err = forbidden("delegate identity changed during read")
 			}
-			s.respond(msg, header.Action, response, err)
+			s.respond(msg, rpc, response, err)
 			s.mu.Unlock()
 		} else {
-			s.respond(msg, header.Action, nil, err)
+			s.respond(msg, rpc, nil, err)
 		}
 		s.auditDelegated(actor, header.Action, header.Name, "", err == nil)
 		return
@@ -61,7 +62,7 @@ func (s *Service) handleDelegated(msg *nats.Msg) {
 	if err != nil {
 		s.mu.Unlock()
 		s.auditDelegated(actor, header.Action, header.Name, "", false)
-		s.respond(msg, header.Action, nil, err)
+		s.respond(msg, rpc, nil, err)
 		return
 	}
 	var response any
@@ -80,7 +81,7 @@ func (s *Service) handleDelegated(msg *nats.Msg) {
 		ok = err == nil
 	}
 	s.auditDelegated(actor, header.Action, header.Name, step, ok, issueAuditMachine(header.Action, msg.Data))
-	s.respond(msg, header.Action, response, err)
+	s.respond(msg, rpc, response, err)
 }
 
 func (s *Service) auditDelegated(actor, action, agent, step string, success bool, machine ...string) {
