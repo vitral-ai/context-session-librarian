@@ -811,7 +811,10 @@ same task name and options, then start the task again. A sync pass already
 in progress can still hold the collector lock after the task stops. At startup,
 the watcher waits up to 30 seconds for a busy installation lock, including
 during Host registration. A verified live watcher or a permanent lock error
-ends the attempt immediately. No pass starts until the lock is acquired. Recheck
+ends the attempt immediately. No pass starts until the lock is acquired.
+On its first token access only, the first pass waits up to seven seconds for
+a concurrent Host attestation to release the OAuth lock. This wait precedes
+credential access and does not retry authentication failures. Recheck
 the named task with `Get-ScheduledTask` after startup to confirm it stays
 `Running`. If it stops during startup, let the old pass finish, retry
 `Start-ScheduledTask`, and recheck the task. For a persistent failure, inspect

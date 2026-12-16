@@ -1,5 +1,5 @@
 """Foreground pass supervisor. Native crashes never run inside the supervisor."""
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext
 import json
 import os
 from pathlib import Path, PureWindowsPath
@@ -10,11 +10,11 @@ import sys
 import time
 
 from csl_sync_fs import WINDOWS, try_lock
-from csl_sync_state import SyncError, exclusive
+from csl_sync_state import SyncError, exclusive, startup_lock
 
 LOCK_ENV = 'CSL_SYNC_PASS_LOCK_FD'
 WATCH_TERMINAL_EXIT = 78
-WATCH_START_WAIT_SECONDS = 30
+FIRST_PASS_ENV = 'CSL_SYNC_WATCH_FIRST_PASS'
 AUTH_ERRORS = {'sign_in_required', 'credential_revoked', 'session_revoked', 'refresh_outcome_unknown'}
 
 
@@ -169,7 +169,7 @@ def pass_lock(root):
         os.close(fd)
 
 
-def run_pass(args, fd):
+def run_pass(args, fd, first=False):
     command = [sys.executable, str(Path(__file__).with_name('codex_sessions.py')), 'sync', '--home',
                str(args.sync_home), 'run', '--days', str(args.days)]
     command.extend(['--budget-seconds', str(getattr(args, 'budget_seconds', 30)),
@@ -177,6 +177,7 @@ def run_pass(args, fd):
     if args.all: command.append('--all')
     for provider in args.providers or []: command.extend(['--provider', provider])
     env = dict(os.environ)
+    env[FIRST_PASS_ENV] = '1' if first else '0'
     options = {}
     if WINDOWS:
         import msvcrt
@@ -236,28 +237,6 @@ def send_stop_notice(args, code):
         print(json.dumps({'state': 'notice_unconfirmed'}), file=sys.stderr, flush=True)
 
 
-@contextmanager
-def watch_start_lock(state):
-    """Allow a concurrent Host bind to finish before publishing watch ownership."""
-    deadline = time.monotonic() + WATCH_START_WAIT_SECONDS
-    with ExitStack() as stack:
-        while True:
-            try:
-                fd = stack.enter_context(exclusive(state.root))
-                break
-            except SyncError as error:
-                if error.code != 'collector_busy' or watch_identity(state) is not None:
-                    raise
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise
-                time.sleep(min(0.25, remaining))
-                if time.monotonic() >= deadline:
-                    raise
-        # Errors from an admitted supervisor must never restart it here.
-        yield fd
-
-
 def watch(args, state, hints):
     """Keep one installation lock while each independent interpreter runs a pass."""
     backoff = 1
@@ -275,15 +254,18 @@ def watch(args, state, hints):
         notifications = DirectoryChanges(roots, lambda root, filename:
                                          any(history_notification(p, filename) for p in roots[root]))
     try:
-        with watch_start_lock(state) as fd, watch_owner(state), notifications as changes:
+        with startup_lock(state.root, 'collector.lock', 30, stop=lambda: watch_identity(state) is not None) as fd, \
+                watch_owner(state), notifications as changes:
             state.set('lock_action', 'watch')
+            first = True
             while True:
                 serve(state, fd)
                 started = time.monotonic()
                 try:
-                    code, stdout, stderr, pid = run_pass(args, fd)
+                    code, stdout, stderr, pid = run_pass(args, fd, first)
                 except OSError:
                     code, stdout, stderr, pid = 127, '', '', None
+                first = False
                 detail, terminal = pass_error(stderr)
                 # Child diagnostics are intentionally not echoed: native crashes
                 # may emit paths. Only validated CLI summaries and safe codes pass.

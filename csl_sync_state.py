@@ -1,11 +1,12 @@
 """Private collector state. No transcript text is stored in its journal."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import sqlite3
 import tempfile
+import time
 import uuid
 import hashlib
 
@@ -110,6 +111,27 @@ def exclusive(root, name='collector.lock'):
         yield fd
     finally:
         os.close(fd)
+
+
+@contextmanager
+def startup_lock(root, name, seconds, *, stop=None):
+    """Wait only for initial lock admission, never replay the protected operation."""
+    deadline = time.monotonic() + seconds
+    with ExitStack() as stack:
+        while True:
+            try:
+                fd = stack.enter_context(exclusive(root, name))
+                break
+            except SyncError as error:
+                if error.code != 'collector_busy' or (stop and stop()):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                time.sleep(min(0.25, remaining))
+                if time.monotonic() >= deadline:
+                    raise
+        yield fd
 
 
 class State:

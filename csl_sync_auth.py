@@ -11,7 +11,7 @@ import urllib.parse
 import webbrowser
 
 from csl_sync_http import HTTP, RequestNotSent, checked_url
-from csl_sync_state import SyncError, exclusive, private_json, read_private_json
+from csl_sync_state import SyncError, exclusive, private_json, read_private_json, startup_lock
 
 
 def token_response(value):
@@ -30,8 +30,9 @@ def token_response(value):
 
 
 class Tokens:
-    def __init__(self, root, config, *, http=None, clock=time.time, allow_inflight_replay=True):
+    def __init__(self, root, config, *, http=None, clock=time.time, allow_inflight_replay=True, watch_startup=False):
         self.root, self.config = root, config
+        self.watch_startup = watch_startup
         self.path = root / 'credentials.json'
         self.http, self.clock = http or HTTP(), clock
         self.allow_inflight_replay = allow_inflight_replay
@@ -58,7 +59,10 @@ class Tokens:
                                     'urn:ietf:params:oauth:grant-type:device_code' else {}))
 
     def access_token(self, force_refresh=False):
-        with exclusive(self.root, 'oauth.lock'):
+        # Host pre-bind attestation may still be refreshing. Wait once, before
+        # reading credentials. All refresh and replay decisions stay unchanged.
+        first, self.watch_startup = self.watch_startup, False
+        with (startup_lock(self.root, 'oauth.lock', 7) if first else exclusive(self.root, 'oauth.lock')):
             value = read_private_json(self.path)
             if not value or value.get('refresh_state') == 'revoked':
                 raise SyncError('sign_in_required')
