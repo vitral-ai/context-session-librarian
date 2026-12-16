@@ -808,7 +808,10 @@ The task uses the profile paths from the PowerShell
 session that registers it. To update an existing task, stop it with
 `Stop-ScheduledTask`, run the registration script with `-Replace` and the
 same task name and options, then start the task again. A sync pass already
-in progress can still hold the collector lock after the task stops. Recheck
+in progress can still hold the collector lock after the task stops. At startup,
+the watcher waits up to 30 seconds for a busy installation lock, including
+during Host registration. A verified live watcher or a permanent lock error
+ends the attempt immediately. No pass starts until the lock is acquired. Recheck
 the named task with `Get-ScheduledTask` after startup to confirm it stays
 `Running`. If it stops during startup, let the old pass finish, retry
 `Start-ScheduledTask`, and recheck the task. For a persistent failure, inspect
