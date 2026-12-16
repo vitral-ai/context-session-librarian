@@ -1083,6 +1083,10 @@ class DeliveryAdmissionBusy(BridgeError):
     """Control confirmed that a competing handoff blocks this admission."""
 
 
+class DeliveryReleaseBusy(BridgeError):
+    """Control confirmed that a competing handoff blocks this release."""
+
+
 async def expired_delivery_ids(client, ids, *, action=None, token=None):
     expired = set()
     for offset in range(0, len(ids), 128):
@@ -1109,6 +1113,8 @@ async def expired_delivery_ids(client, ids, *, action=None, token=None):
             if busy:
                 if action == 'admit':
                     raise DeliveryAdmissionBusy('NATS delivery admission is busy')
+                if action == 'release':
+                    raise DeliveryReleaseBusy('NATS delivery release is busy')
                 raise BridgeError('NATS delivery release is busy or unconfirmed')
         expired.update(values)
     return expired
@@ -1394,6 +1400,8 @@ class CodexPending:
                 LOG.debug('Held Codex message %s is pinned to a different thread', message_id)
             except DeliveryAdmissionBusy:
                 LOG.debug('Held Codex message %s has a competing admission', message_id)
+            except DeliveryReleaseBusy:
+                LOG.debug('Held Codex message %s has a competing release', message_id)
             except expected_errors:
                 if ledger.broker_confirmed(message_id, client.broker):
                     self.messages.pop(message_id, None)

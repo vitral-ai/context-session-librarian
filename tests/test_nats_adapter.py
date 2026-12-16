@@ -199,6 +199,64 @@ class NatsAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertCountEqual([(row['id'], row['ack_state']) for row in self.rows()],
                               [(message_id, 'acked') for message_id in later])
 
+    async def test_codex_persisted_release_only_continues_on_valid_competition(self):
+        pending = CodexPending()
+        self.connection.publish = AsyncMock()
+        pending.bind(self.client)
+        other_id = str(uuid.uuid4())
+        other = SimpleNamespace(subject=self.message.subject,
+                                reply='$JS.ACK.CSL_MSG.agent-alice.1.43.3.1234.0',
+                                data=encode(dict(json.loads(self.message.data), id=other_id)).encode())
+        for message in (self.message, other):
+            await receive_one(self.client, self.ledger, message, self.deliver, defer=pending.hold)
+
+        fingerprint = delivery_fingerprint(json.loads(self.message.data))
+        self.ledger.handoff(self.id, fingerprint, [self.id])
+        self.ledger.update_handoff(self.id, releasing=True)
+        handoff = dict(self.ledger.handoff(self.id, fingerprint))
+        self.store.close()
+        reopened = Store(self.home)
+        self.addCleanup(reopened.close)
+        ledger = Ledger(reopened, 'vi', 'alice', self.thread)
+        self.client.receipt = AsyncMock()
+        settle = partial(pending.settle, self.client, ledger, self.deliver, None, lambda: None,
+                         (BridgeError, OSError), lambda: False)
+        release = {'ids': [self.id], 'action': 'release', 'handoff': handoff['token']}
+        for result in (TimeoutError('lost release reply'), {'expired': []},
+                       {'expired': [], 'busy': [other_id]},
+                       {'expired': [], 'busy': [self.id, self.id]},
+                       {'expired': [self.id], 'busy': [self.id]}):
+            with self.subTest(result=result):
+                self.client.request = AsyncMock(side_effect=[result])
+                await settle()
+                self.client.request.assert_awaited_once_with('ctl.delivery_status', release, timeout=12)
+                self.assertEqual(list(pending.messages), [self.id, other_id])
+                self.assertEqual(dict(ledger.handoff(self.id, fingerprint)), handoff)
+                self.deliver.assert_not_called()
+                self.client.receipt.assert_not_awaited()
+                self.connection.request.assert_not_awaited()
+
+        async def delivery_status(subject, body, *, timeout):
+            self.assertEqual((subject, timeout), ('ctl.delivery_status', 12))
+            if body['ids'] == [self.id]:
+                self.assertEqual(body, release)
+                return {'expired': [], 'busy': [self.id]}
+            self.assertEqual((body['ids'], body['action']), ([other_id], 'admit'))
+            return {'expired': [], 'busy': []}
+
+        self.client.request = AsyncMock(side_effect=delivery_status)
+        await settle()
+        await settle()
+        self.assertEqual(list(pending.messages), [self.id])
+        self.assertEqual(dict(ledger.handoff(self.id, fingerprint)), handoff)
+        self.assertIsNone(reopened.native_operation(self.id, self.thread))
+        self.assertEqual([call.args[0]['id'] for call in self.deliver.call_args_list], [other_id])
+        self.connection.request.assert_awaited_once_with(other.reply, b'+ACK', timeout=3)
+        self.assertEqual([call.args for call in self.client.receipt.await_args_list],
+                         [(other_id, 'delivered'), (other_id, 'acked')])
+        self.assertEqual(reopened.rows('SELECT id,ack_state FROM nats_delivered'),
+                         [{'id': other_id, 'ack_state': 'acked'}])
+
     async def test_codex_unconfirmed_admission_still_stops_pass(self):
         pending = CodexPending()
         self.connection.publish = AsyncMock()
