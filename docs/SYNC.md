@@ -488,6 +488,30 @@ only validates an already durable held result; an interrupted closure needs an
 explicit retry of the same stage request. Comparison I/O failures remain unknown
 rather than proving divergent bytes.
 
+### Recovering a stopped source after a late provider-busy refusal
+
+The Host can use the existing standalone writer cancellation operations when
+the broker authenticates a terminal busy refusal before target acquisition.
+The original launch UUID stays terminal. The owner must request recovery
+explicitly. A successful recovery restores the source writer at the target
+generation plus one. Starting a session requires a separate Resume request.
+
+The read-only `source-release-evidence` operation checks the exact original
+transfer digest, including whether the intent contained a workspace. For
+`target_provider_busy_v1`, the cancellation intent and receipt bind either
+the pinned manifest ID and publication generation (including zero), or
+`workspace_absent: true`. Only the pinned receipt carries
+`workspace_preparation_sha256`. The Registry must verify the pin or rule
+out any outstanding workspace obligation. Earlier evidence kinds still
+require the pinned form.
+
+The `cancel` worker checks the stopped keeper under the native lock. After a
+lost reply, it reads the same recovery UUID before any repeat exchange.
+Local publication remains fenced until the exact Registry receipt and a
+fresh writer read agree on the restored source and snapshot. The read-only
+`cancel-readback` operation cannot activate a writer. The collector capability
+marker alone neither enables cancellation nor authorizes a recovery.
+
 ### Workspace spools with a running watcher
 
 The installed Host calls `csl sync --home PROFILE workspace-push --json-stdin`

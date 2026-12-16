@@ -8,17 +8,30 @@ from csl_sync_state import SyncError, private_json, read_private_json
 from csl_sync_fs import observational_reads, flush_directory
 import csl_standalone_writer as writer
 
+PROVIDER_BUSY_RECOVERY_V1 = True
+
 INTENT = {'schema_version', 'recovery_id', 'owner', 'recording_id', 'native_id', 'snapshot_id',
           'request_id', 'request_sha256', 'source_device_id', 'target_device_id',
-          'source_generation', 'target_generation', 'workspace_manifest_id', 'workspace_generation'}
-EVIDENCE = {'source_stopped_proof_sha256', 'target_terminal_evidence_sha256',
-            'workspace_preparation_sha256'}
+          'source_generation', 'target_generation'}
+PINNED = {'workspace_manifest_id', 'workspace_generation'}
+BUSY = 'target_provider_busy_v1'
+EVIDENCE = {'source_stopped_proof_sha256', 'target_terminal_evidence_sha256'}
 
 
 def validate_intent(value):
     try:
-        if (not isinstance(value, dict) or set(value) != INTENT or
-                type(value['schema_version']) is not int or value['schema_version'] != 1 or
+        if not isinstance(value, dict):
+            raise ValueError()
+        # Absence is a positive assertion bound into cancel_sha256. Neither a
+        # missing pair nor generation zero establishes an absent workspace.
+        if set(value) == INTENT | PINNED:
+            if (not writer.matches(r'[0-9a-f]{64}', value['workspace_manifest_id']) or
+                    type(value['workspace_generation']) is not int or
+                    not 0 <= value['workspace_generation'] < 2**53):
+                raise ValueError()
+        elif set(value) != INTENT | {'workspace_absent'} or value['workspace_absent'] is not True:
+            raise ValueError()
+        if (type(value['schema_version']) is not int or value['schema_version'] != 1 or
                 not writer.matches(r'[0-9a-f]{24}', value['owner']) or
                 not writer.matches(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}', value['recording_id']) or
                 not writer.snapshot_id(value['snapshot_id']) or
@@ -26,13 +39,11 @@ def validate_intent(value):
                     ('recovery_id', 'request_id', 'native_id', 'source_device_id', 'target_device_id')) or
                 value['recovery_id'] == value['request_id'] or
                 value['source_device_id'] == value['target_device_id'] or
-                any(not writer.matches(r'[0-9a-f]{64}', value[k]) for k in
-                    ('request_sha256', 'workspace_manifest_id')) or
+                not writer.matches(r'[0-9a-f]{64}', value['request_sha256']) or
                 any(type(value[k]) is not int for k in
-                    ('source_generation', 'target_generation', 'workspace_generation')) or
+                    ('source_generation', 'target_generation')) or
                 not 0 < value['source_generation'] < 2**53 - 2 or
-                value['target_generation'] != value['source_generation'] + 1 or
-                not 0 <= value['workspace_generation'] < 2**53):
+                value['target_generation'] != value['source_generation'] + 1):
             raise ValueError()
         return deepcopy(value)
     except (ValueError, TypeError, KeyError, AttributeError):
@@ -78,11 +89,15 @@ def receipt(intent, value, proof_digest):
         state='canceled', restored_device_id=intent['source_device_id'],
         restored_generation=intent['target_generation'] + 1,
         source_stopped_proof_sha256=proof_digest)
-    if (not isinstance(value, dict) or set(value) != INTENT | EVIDENCE | {
-            'cancel_sha256', 'state', 'restored_device_id', 'restored_generation', 'evidence_kind'} or
+    evidence = EVIDENCE
+    kinds = (BUSY,)
+    if 'workspace_absent' not in expected:
+        evidence = evidence | {'workspace_preparation_sha256'}
+        kinds += ('target_terminal_v1', 'legacy_target_terminal_v1')
+    if (not isinstance(value, dict) or set(value) != set(expected) | evidence | {'evidence_kind'} or
             any(type(value[k]) is not type(v) or value[k] != v for k, v in expected.items()) or
-            any(not writer.matches(r'[0-9a-f]{64}', value[k]) for k in EVIDENCE) or
-            value['evidence_kind'] not in ('target_terminal_v1', 'legacy_target_terminal_v1')):
+            any(not writer.matches(r'[0-9a-f]{64}', value[k]) for k in evidence) or
+            value['evidence_kind'] not in kinds):
         raise SyncError('invalid_writer_response')
     return deepcopy(value)
 
