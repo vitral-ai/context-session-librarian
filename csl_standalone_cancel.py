@@ -9,6 +9,8 @@ from csl_sync_fs import observational_reads, flush_directory
 import csl_standalone_writer as writer
 
 PROVIDER_BUSY_RECOVERY_V1 = True
+PROVIDER_BUSY_RECONCILE_ONLY_V1 = True
+RECONCILE_ONLY = 'vitral.reconcile_only.v1'
 
 INTENT = {'schema_version', 'recovery_id', 'owner', 'recording_id', 'native_id', 'snapshot_id',
           'request_id', 'request_sha256', 'source_device_id', 'target_device_id',
@@ -183,7 +185,7 @@ def _exchange(state, registry, q, release):
     cannot make the source locally ready, including after a lost reply.
     """
     q = validate(q)
-    if q['action'] != 'cancel' or completed_release(state, q['intent']) != release:
+    if q['action'] != 'cancel' or q['authorization'] == RECONCILE_ONLY or completed_release(state, q['intent']) != release:
         raise SyncError('writer_fenced')
     intent = q['intent']
     path = recovery_path(state, intent)
@@ -255,7 +257,7 @@ def stopped_checkpoint(value, release):
         raise SyncError('invalid_standalone_cancel_request') from None
 
 
-def reconcile(state, registry, intent, *, observe=False):
+def reconcile(state, registry, intent, *, observe=False, repair_proof=None):
     """Caller holds the admitted source native lock; GET never repairs closure.
 
     Explicit cancellation owns recovery of a SQLite/fence split. An observation
@@ -267,6 +269,15 @@ def reconcile(state, registry, intent, *, observe=False):
         raise SyncError('writer_outcome_unknown', retryable=True)
     release = saved['binding']['release']
     generation = saved['receipt']['restored_generation']
+    if repair_proof is not None:
+        # A local repair has no authority to create a cancellation. Match the
+        # original stopped checkpoint and independently read back the commit.
+        if (saved['receipt']['evidence_kind'] != BUSY or
+                saved['binding'] != recovery_binding(state, intent, release, repair_proof)):
+            raise SyncError('writer_request_conflict')
+        remote = registry.call('GET', registry_path(intent, readback=True))
+        if receipt(intent, remote, saved['binding']['source_stopped_proof_sha256']) != saved['receipt']:
+            raise SyncError('writer_fenced')
     # An old receipt is never authority to restore a writer that moved again.
     row = writer.remote_row(registry, release)
     if not writer.active_owner(row, intent['source_device_id'], generation):
@@ -366,6 +377,8 @@ def execute(state, q):
         # Require the installed source Host to still prove the exact stopped
         # keeper/process scope before any cancellation or local reconciliation.
         writer.probe(state, release)
+        if q['authorization'] == RECONCILE_ONLY:
+            return reconcile(state, registry, intent, repair_proof=q['source_stopped_proof'])
         previous = read_private_json(recovery_path(state, intent))
         if previous is None or validate_recovery(state, intent, previous)['receipt'] is None:
             writer.verify_local_owner(state, release, completed=True)

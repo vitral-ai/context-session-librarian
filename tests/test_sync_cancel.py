@@ -82,7 +82,17 @@ class CancelCheckpointTests(unittest.TestCase):
                         patch('csl_sync_providers.provider_home', return_value=native):
                     self.check_busy_replay(state, absent)
 
-    def check_busy_replay(self, state, absent):
+    def test_busy_receipt_only_repair_after_interrupted_local_commit(self):
+        for absent in (False, True):
+            for fault in ('csl_sync_writer.save_fence', 'csl_standalone_cancel.private_json'):
+                with self.subTest(absent=absent, fault=fault), tempfile.TemporaryDirectory() as directory:
+                    native = Path(directory)/'native'
+                    native.mkdir()
+                    with closing(State(Path(directory)/'profile')) as state, \
+                            patch('csl_sync_providers.provider_home', return_value=native):
+                        self.check_busy_replay(state, absent, fault)
+
+    def check_busy_replay(self, state, absent, fault=None):
         from csl_sync_writer import write_headers
         intent, rc = self.busy_receipt(absent)
         q = dict(schema_version=1, action='cancel', intent=intent,
@@ -123,8 +133,17 @@ class CancelCheckpointTests(unittest.TestCase):
                 cancel.execute(state, q)
             registry.call.assert_not_called()
             probe.side_effect = None
+            repair = q | dict(authorization='vitral.reconcile_only.v1')
+            if fault:
+                with self.assertRaises(SyncError):
+                    cancel.execute(state, repair)
+                self.assertFalse(cancel.recovery_path(state, intent).exists())
+                registry.call.assert_not_called()
             with self.assertRaisesRegex(SyncError, 'response_lost'):
                 cancel.execute(state, q)
+            if fault:
+                with self.assertRaises(SyncError):
+                    cancel.execute(state, repair)
             with self.assertRaises(SyncError):
                 cancel.execute(state, q | dict(intent=self.busy_receipt(not absent)[0]))
             with self.assertRaisesRegex(SyncError, 'writer_fenced'):
@@ -134,6 +153,45 @@ class CancelCheckpointTests(unittest.TestCase):
             row['writer'].update(device_id=intent['source_device_id'], generation=4)
             with self.assertRaises(SyncError):
                 cancel.reconcile(state, registry, intent, observe=True)
+            if fault:
+                with patch(fault, side_effect=OSError('interrupted')), self.assertRaises(OSError):
+                    cancel.execute(state, q)
+                path = cancel.recovery_path(state, intent)
+                before = path.read_bytes()
+                self.assertEqual(json.loads(before)['state'], 'pending')
+                with self.assertRaises(SyncError):
+                    cancel.reconcile(state, registry, intent, observe=True)
+                with patch.object(cancel, '_exchange', side_effect=AssertionError('unexpected exchange')):
+                    for bad in (repair | dict(intent=intent | dict(recovery_id=intent['native_id'])),
+                                repair | dict(source_stopped_proof={})):
+                        with self.assertRaises(SyncError):
+                            cancel.execute(state, bad)
+                    with patch.object(registry, 'call', side_effect=SyncError('not_found', status=404)) as missing:
+                        with self.assertRaises(SyncError):
+                            cancel.execute(state, repair)
+                        missing.assert_called_once_with('GET', cancel.registry_path(intent, readback=True))
+                    if not absent:
+                        old = json.loads(before)
+                        old['receipt']['evidence_kind'] = 'target_terminal_v1'
+                        private_json(path, old, durable=True)
+                        with patch.dict(rc, evidence_kind='target_terminal_v1'), self.assertRaises(SyncError):
+                            cancel.execute(state, repair)
+                        private_json(path, json.loads(before), durable=True)
+                    with patch.dict(rc, target_terminal_evidence_sha256='0'*64), self.assertRaises(SyncError):
+                        cancel.execute(state, repair)
+                    with patch.dict(row, snapshot_id='moved'), self.assertRaises(SyncError):
+                        cancel.execute(state, repair)
+                    probe.side_effect = SyncError('resume_stop_proof_required')
+                    with self.assertRaises(SyncError):
+                        cancel.execute(state, repair)
+                    probe.side_effect = None
+                    self.assertEqual(path.read_bytes(), before)
+                    self.assertEqual(cancel.execute(state, repair), rc)
+                    self.assertEqual(cancel.execute(state, repair), rc)
+                    self.assertEqual(cancel.reconcile(state, registry, intent, observe=True), rc)
+                self.assertEqual(posts, [intent['recovery_id']])
+                self.assertEqual(journal.read_bytes(), original)
+                return
             with patch.object(cancel.writer, 'record_writer', wraps=cancel.writer.record_writer) as restore:
                 self.assertEqual(cancel.execute(state, q), rc)
                 self.assertEqual(cancel.execute(state, q), rc)

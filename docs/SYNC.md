@@ -510,7 +510,15 @@ lost reply, it reads the same recovery UUID before any repeat exchange.
 Local publication remains fenced until the exact Registry receipt and a
 fresh writer read agree on the restored source and snapshot. The read-only
 `cancel-readback` operation cannot activate a writer. The collector capability
-marker alone neither enables cancellation nor authorizes a recovery.
+markers alone neither enable cancellation nor authorize a recovery.
+
+If local publication was interrupted after the busy receipt was saved, an
+explicit retry of the same recovery can use `vitral.reconcile_only.v1` in
+the authorization field. This value permits no Registry cancellation POST.
+The worker requires the exact saved binding and stopped proof, a matching
+authenticated receipt readback and the current restored source writer before
+finishing the local fence and journal. The Host requires both
+`PROVIDER_BUSY_RECOVERY_V1` and `PROVIDER_BUSY_RECONCILE_ONLY_V1` for this flow.
 
 ### Workspace spools with a running watcher
 
