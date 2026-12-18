@@ -154,6 +154,17 @@ class ReturnTests(unittest.TestCase):
                     returns.inspect_retirement(self.state, self, q, self.target)
                 self.assertEqual(refused.exception.code, 'native_destination_conflict')
 
+    def test_return_after_a_collector_update_changed_the_setup(self):
+        self.fixture()
+        self.q |= dict(setup_sha256='d' * 64)
+        value = returns.inspect_retirement(self.state, self, self.q, self.target)
+        self.assertEqual(value['retired']['binding'], writer.binding(self.old_q))
+        self.assertEqual(self.probe.call_args.args[1]['setup_sha256'], 'd' * 64)
+        for changed in (dict(account_id='f' * 24), dict(expected_device_id='99999999-9999-4999-8999-999999999999')):
+            with self.subTest(changed=changed), self.assertRaises(SyncError) as refused:
+                returns.inspect_retirement(self.state, self, self.q | changed, self.target)
+            self.assertEqual(refused.exception.code, 'native_destination_conflict')
+
     def test_codex_return_and_exact_replay_archive_retired_bytes(self):
         self.fixture()
         self.assertEqual(writer.execute(self.state,self.q)['state'],'staged')
