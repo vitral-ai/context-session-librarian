@@ -567,8 +567,7 @@ def stage(state, registry, q, journal, intent, previous):
             if existing.exists(): returning = returns.prepare(state, registry, q, existing)
         private_json(journal, {'binding': intent, 'state': 'pending'}, durable=True)
     if returning:
-        prior = returning['retired']['binding']
-        probe(state, prior)
+        probe(state, returns.stopped_receipt_binding(returning['retired']['binding'], q))
         if returning['plan'] is None and returns.current_inventory(state, q, returning) != returning['retired']['files']:
             if returning['acquired'] is not None: returns.conflict(state, q, returning)
             raise SyncError('native_destination_conflict')
