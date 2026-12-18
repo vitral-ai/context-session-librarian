@@ -165,6 +165,15 @@ class ReturnTests(unittest.TestCase):
                 returns.inspect_retirement(self.state, self, self.q | changed, self.target)
             self.assertEqual(refused.exception.code, 'native_destination_conflict')
 
+    def test_return_stage_after_a_collector_update_changed_the_setup(self):
+        self.fixture()
+        self.q |= dict(setup_sha256='d' * 64)
+        self.probe.reset_mock()
+        self.assertEqual(writer.execute(self.state, self.q)['state'], 'staged')
+        self.assertTrue(self.probe.call_args_list)
+        for call in self.probe.call_args_list:
+            self.assertEqual(call.args[1]['setup_sha256'], 'd' * 64)
+
     def test_codex_return_and_exact_replay_archive_retired_bytes(self):
         self.fixture()
         self.assertEqual(writer.execute(self.state,self.q)['state'],'staged')

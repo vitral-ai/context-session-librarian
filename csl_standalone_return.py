@@ -65,6 +65,16 @@ def capture(state, q, manifest):
         if error.code != 'writer_checkpoint_limit': raise
 
 
+def stopped_receipt_binding(prior, q):
+    """The binding to read the stopped receipt with on a return.
+
+    The receipt is read from this machine's current Host and collector setup:
+    a collector update rewrites the setup digest, and a re-enrolled Host has new
+    host and environment ids. The retirement itself is checked separately.
+    """
+    return prior | {k: q[k] for k in ('host_id', 'environment_id', 'setup_sha256')}
+
+
 def inspect_retirement(state, registry, q, target, *, observational=False):
     """Observe retirement eligibility under the native lock; persist nothing.
 
@@ -115,8 +125,7 @@ def inspect_retirement(state, registry, q, target, *, observational=False):
     receipt = handoff(registry, prior)
     if receipt['state'] != 'acquired':
         raise SyncError('native_destination_conflict')
-    # The stopped receipt is read from this machine's current Host and collector setup.
-    current = prior | {k: q[k] for k in host + ('setup_sha256',)}
+    current = stopped_receipt_binding(prior, q)
     probe(state, current, observational=True) if observational else probe(state, current)
     return dict(schema_version=1, binding=binding(q), retired=proof,
                 prior_receipt=receipt, target=str(target), acquired=None, plan=None, conflict=False)
