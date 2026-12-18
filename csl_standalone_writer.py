@@ -207,7 +207,12 @@ def probe(state, q, *, observational=False):
                 'native_id', 'keeper_session_id', 'process', 'end'} or
                 type(value['schema_version']) is not int or value['schema_version'] != 1):
             raise ValueError()
-        if value['collector'] != {k: q[k] for k in ('account_id', 'setup_sha256')} | {'device_id': q['expected_device_id']}:
+        # A stopped receipt names the collector its keeper started with; a
+        # guided update since then changes only the setup digest.
+        collector = value['collector']
+        if (not isinstance(collector, dict) or set(collector) != {'account_id', 'device_id', 'setup_sha256'} or
+                not isinstance(collector['setup_sha256'], str) or not matches(r'[0-9a-f]{64}', collector['setup_sha256']) or
+                (collector['account_id'], collector['device_id']) != (q['account_id'], q['expected_device_id'])):
             raise ValueError()
         if any(value[k] != q[k] for k in ('host_id', 'environment_id', 'provider', 'native_id')):
             raise ValueError()
