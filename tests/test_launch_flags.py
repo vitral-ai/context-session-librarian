@@ -53,6 +53,33 @@ class LaunchFlagsTests(unittest.TestCase):
         launch.assert_called_once_with(["codex", "-C", "/tmp/project with spaces", "resume", "--all",
                                         "new-session-uuid", *flags])
 
+    def test_open_keeps_the_recorded_codex_sandbox(self):
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            rollout = Path(root) / "rollout.jsonl"
+            rows = [{"type": "session_meta", "payload": {}},
+                    {"type": "turn_context", "payload": {"sandbox_policy": {"type": "read-only"}}},
+                    {"type": "turn_context", "payload": {"cwd": "C:\\work", "sandbox_policy": {"type": "workspace-write"}}}]
+            rollout.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            cases = [((), ["--sandbox", "workspace-write"]),
+                     (("--no-alt-screen",), ["--no-alt-screen", "--sandbox", "workspace-write"]),
+                     (("--sandbox", "read-only"), ["--sandbox", "read-only"]),
+                     (("--dangerously-bypass-approvals-and-sandbox",), ["--dangerously-bypass-approvals-and-sandbox"])]
+            for flags, expected in cases:
+                with patch.object(transfer.subprocess, "call", return_value=0) as launch, self.assertRaises(SystemExit):
+                    transfer.open_sessions(["sid"], Path("/w"), list(flags), "codex", {"sid": rollout})
+                launch.assert_called_once_with(["codex", "-C", "/w", "resume", "--all", "sid", *expected])
+            with patch.object(transfer.subprocess, "call", return_value=0) as launch, self.assertRaises(SystemExit):
+                transfer.open_sessions(["sid"], Path("/w"), [], "codex", {"sid": Path(root) / "missing.jsonl"})
+            launch.assert_called_once_with(["codex", "-C", "/w", "resume", "--all", "sid"])
+            full = Path(root) / "full.jsonl"
+            full.write_text("".join(json.dumps(row) + "\n" for row in rows + [
+                {"type": "turn_context", "payload": {"sandbox_policy": {"type": "danger-full-access"}}}]))
+            with patch.object(transfer.subprocess, "call", return_value=0) as launch, self.assertRaises(SystemExit):
+                transfer.open_sessions(["sid"], Path("/w"), [], "codex", {"sid": full})
+            launch.assert_called_once_with(["codex", "-C", "/w", "resume", "--all", "sid"])
+
 
 if __name__ == "__main__":
     unittest.main()
