@@ -162,6 +162,30 @@ class MutationTests(unittest.TestCase):
             self.assertIsNotNone(children[0].poll())
             self.assertIsNotNone(watch_identity(self.state))
 
+    def test_client_waits_for_a_short_queue_claim_instead_of_failing_busy(self):
+        directory = self.state.root / 'writer-mutation'
+        held, release = threading.Event(), threading.Event()
+        def claim():
+            with exclusive(directory, 'queue.lock'):
+                held.set(); release.wait(5)
+        holder = threading.Thread(target=claim); holder.start()
+        try:
+            held.wait(5)
+            threading.Timer(.3, release.set).start()
+            started = time.monotonic()
+            with broker.queue_lock(directory):
+                waited = time.monotonic() - started
+            self.assertGreaterEqual(waited, .2)
+        finally:
+            release.set(); holder.join()
+        # A busy error raised inside the locked body is not a lock wait.
+        with self.assertRaises(SyncError), broker.queue_lock(directory):
+            raise SyncError('collector_busy')
+        with exclusive(directory, 'queue.lock'), patch.object(broker, 'QUEUE_LOCK_WAIT', .05), \
+                self.assertRaises(SyncError) as busy:
+            with broker.queue_lock(directory): pass
+        self.assertEqual(busy.exception.code, 'collector_busy')
+
     def test_real_cli_rendezvous_with_running_watch_lock_and_empty_failure_stdout(self):
         self.state.set('settings', {'enabled':True,'kind':'local','endpoint':'https://fixture.invalid'})
         command = [sys.executable, '-E', str(Path(__file__).resolve().parents[1]/'csl'),
