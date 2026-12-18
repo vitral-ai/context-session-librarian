@@ -54,7 +54,9 @@ def resume_command(sid, cwd, open_args=(), provider="codex"):
     return ["codex", "-C", str(cwd), "resume", "--all", sid, *open_args]
 
 
-CODEX_SANDBOX_MODES = ("read-only", "workspace-write", "danger-full-access")
+# A package may come from someone else (a team Fork, a file handed over), so its
+# recording can only restore a sandboxed mode, never full access.
+CODEX_SANDBOX_MODES = ("read-only", "workspace-write")
 
 
 def recorded_codex_sandbox(path):
@@ -82,6 +84,8 @@ def recorded_codex_sandbox(path):
                 value = policy.get("type") if isinstance(policy, dict) else None
                 if value in CODEX_SANDBOX_MODES:
                     mode = value
+                elif value is not None:
+                    mode = None
     except OSError:
         return None
     return mode

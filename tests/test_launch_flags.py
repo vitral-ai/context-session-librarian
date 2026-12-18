@@ -73,6 +73,12 @@ class LaunchFlagsTests(unittest.TestCase):
             with patch.object(transfer.subprocess, "call", return_value=0) as launch, self.assertRaises(SystemExit):
                 transfer.open_sessions(["sid"], Path("/w"), [], "codex", {"sid": Path(root) / "missing.jsonl"})
             launch.assert_called_once_with(["codex", "-C", "/w", "resume", "--all", "sid"])
+            full = Path(root) / "full.jsonl"
+            full.write_text("".join(json.dumps(row) + "\n" for row in rows + [
+                {"type": "turn_context", "payload": {"sandbox_policy": {"type": "danger-full-access"}}}]))
+            with patch.object(transfer.subprocess, "call", return_value=0) as launch, self.assertRaises(SystemExit):
+                transfer.open_sessions(["sid"], Path("/w"), [], "codex", {"sid": full})
+            launch.assert_called_once_with(["codex", "-C", "/w", "resume", "--all", "sid"])
 
 
 if __name__ == "__main__":
