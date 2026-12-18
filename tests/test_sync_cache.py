@@ -104,6 +104,31 @@ class CacheTests(unittest.TestCase):
                         self.assertTrue(collector.run(days=None, providers=[provider])['sessions'][0]['unchanged'])
                     self.assertEqual(path.read_bytes(), original)
 
+    def hand_off(self, status='synced'):
+        local = self.local()
+        local.update(status=status, writer={'state': 'released', 'device_id': self.state.get('device_id'), 'generation': 2})
+        if status == 'error':
+            local['last_error'] = 'writer_fenced'
+        self.state.save_session('codex', self.sid, local)
+
+    def test_handed_off_unchanged_session_does_not_fail_every_pass(self):
+        self.assertEqual(self.run_pass()['synced'], 1)
+        for status in ('synced', 'error'):
+            self.hand_off(status)
+            result = self.run_pass()
+            self.assertEqual(result['errors'], 0, result)
+            self.assertTrue(result['sessions'][0]['unchanged'])
+            self.assertEqual((self.local()['status'], self.local()['last_error']), ('synced', None))
+
+    def test_handed_off_session_changed_here_still_reports_the_fence(self):
+        self.assertEqual(self.run_pass()['synced'], 1)
+        self.hand_off()
+        self.clock[0] += 5
+        self.rows.append({'type': 'response_item', 'payload': {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'written after the move'}]}})
+        self.write()
+        result = self.run_pass()
+        self.assertEqual((result['errors'], result['sessions'][0].get('error')), (1, 'writer_fenced'), result)
+
     def test_unchanged_skips_parsing_hashing_views_and_per_session_http(self):
         self.assertEqual(self.run_pass()['synced'], 1)
         before = self.local()['last_synced_at']; calls = len(self.peer.calls)

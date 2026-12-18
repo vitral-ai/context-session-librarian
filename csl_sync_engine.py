@@ -109,6 +109,9 @@ class Providers:
         return bool(self.cache and local.get('status') == 'synced' and
                     self.cache.unchanged(provider, native_id, local.get('verified_cache')))
 
+    def unchanged_since_verified(self, provider, native_id, local):
+        return bool(self.cache and self.cache.unchanged(provider, native_id, local.get('verified_cache')))
+
     def verified_cache(self, provider, native_id):
         return self.cache.signature(provider, native_id) if self.cache else None
 
@@ -256,7 +259,19 @@ class Collector:
                 if metadata.get('state') == 'active' and metadata.get('updated_at'):
                     active.append({'provider': provider, 'native_id': native_id, 'last_write_at': metadata['updated_at']})
                 try:
-                    if getattr(self.providers, 'unchanged', lambda *a: False)(provider, native_id, self.state.session(provider, native_id)):
+                    local = self.state.session(provider, native_id)
+                    writer = local.get('writer') or {}
+                    # Handed off from this device (moved away) and unchanged since its last
+                    # verified sync: nothing to upload and nothing this device may write.
+                    if (provider in ('codex', 'claude') and writer.get('state') == 'released' and
+                            writer.get('device_id') == self.state.get('device_id') and
+                            getattr(self.providers, 'unchanged_since_verified', lambda *a: False)(provider, native_id, local)):
+                        if local.get('status') != 'synced':
+                            local.update(status='synced', last_error=None)
+                            self.state.save_session(provider, native_id, local)
+                        results.append({'provider': provider, 'native_id': safe_id(native_id), 'status': 'synced', 'unchanged': True})
+                        continue
+                    if getattr(self.providers, 'unchanged', lambda *a: False)(provider, native_id, local):
                         if provider in ('codex', 'claude'):
                             from csl_sync_writer import write_headers
                             with sync_native_lock(provider, native_id):
