@@ -199,6 +199,11 @@ class PreflightTests(unittest.TestCase):
 
 class SourceReleaseEvidenceTests(unittest.TestCase):
     def test_source_evidence_requires_complete_exact_release_and_is_read_only(self):
+        for workspace in (True, False):
+            with self.subTest(workspace=workspace):
+                self.check_source_evidence(workspace)
+
+    def check_source_evidence(self, workspace):
         from contextlib import closing
         import hashlib
         from csl_sync_state import State, exclusive, private_json
@@ -206,6 +211,9 @@ class SourceReleaseEvidenceTests(unittest.TestCase):
         from test_sync_mutation import request
         value = envelope()
         value['action'] = 'source-release-evidence'
+        if not workspace:
+            del value['intent']['workspace']
+            value['request_sha256'] = writer.manifest_digest(value['intent'])
         intent, source = value['intent'], value['intent']['source']
         release = request(action='release', request_id=intent['request_id'],
             request_sha256=value['request_sha256'], provider=intent['provider'], native_id=intent['native_id'],
@@ -281,12 +289,13 @@ class SourceReleaseEvidenceTests(unittest.TestCase):
                     state.set('host_binding', None)
                     self.assertEqual(observe()['status'], 'unverified')
 
-    def test_source_evidence_requires_workspace_and_never_creates_absent_profile(self):
+    def test_source_evidence_binds_workspace_choice_and_never_creates_absent_profile(self):
         value = envelope() | {'action':'source-release-evidence'}
         with tempfile.TemporaryDirectory() as directory:
             missing = Path(directory)/'absent'
             self.assertEqual(preflight.observe_source(missing, value)['status'], 'unverified')
             self.assertFalse(missing.exists())
         del value['intent']['workspace']
-        value['request_sha256'] = writer.manifest_digest(value['intent'])
         with self.assertRaises(SyncError): preflight.validate(value)
+        value['request_sha256'] = writer.manifest_digest(value['intent'])
+        self.assertEqual(preflight.validate(value), value)

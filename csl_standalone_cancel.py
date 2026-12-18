@@ -8,17 +8,32 @@ from csl_sync_state import SyncError, private_json, read_private_json
 from csl_sync_fs import observational_reads, flush_directory
 import csl_standalone_writer as writer
 
+PROVIDER_BUSY_RECOVERY_V1 = True
+PROVIDER_BUSY_RECONCILE_ONLY_V1 = True
+RECONCILE_ONLY = 'vitral.reconcile_only.v1'
+
 INTENT = {'schema_version', 'recovery_id', 'owner', 'recording_id', 'native_id', 'snapshot_id',
           'request_id', 'request_sha256', 'source_device_id', 'target_device_id',
-          'source_generation', 'target_generation', 'workspace_manifest_id', 'workspace_generation'}
-EVIDENCE = {'source_stopped_proof_sha256', 'target_terminal_evidence_sha256',
-            'workspace_preparation_sha256'}
+          'source_generation', 'target_generation'}
+PINNED = {'workspace_manifest_id', 'workspace_generation'}
+BUSY = 'target_provider_busy_v1'
+EVIDENCE = {'source_stopped_proof_sha256', 'target_terminal_evidence_sha256'}
 
 
 def validate_intent(value):
     try:
-        if (not isinstance(value, dict) or set(value) != INTENT or
-                type(value['schema_version']) is not int or value['schema_version'] != 1 or
+        if not isinstance(value, dict):
+            raise ValueError()
+        # Absence is a positive assertion bound into cancel_sha256. Neither a
+        # missing pair nor generation zero establishes an absent workspace.
+        if set(value) == INTENT | PINNED:
+            if (not writer.matches(r'[0-9a-f]{64}', value['workspace_manifest_id']) or
+                    type(value['workspace_generation']) is not int or
+                    not 0 <= value['workspace_generation'] < 2**53):
+                raise ValueError()
+        elif set(value) != INTENT | {'workspace_absent'} or value['workspace_absent'] is not True:
+            raise ValueError()
+        if (type(value['schema_version']) is not int or value['schema_version'] != 1 or
                 not writer.matches(r'[0-9a-f]{24}', value['owner']) or
                 not writer.matches(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}', value['recording_id']) or
                 not writer.snapshot_id(value['snapshot_id']) or
@@ -26,13 +41,11 @@ def validate_intent(value):
                     ('recovery_id', 'request_id', 'native_id', 'source_device_id', 'target_device_id')) or
                 value['recovery_id'] == value['request_id'] or
                 value['source_device_id'] == value['target_device_id'] or
-                any(not writer.matches(r'[0-9a-f]{64}', value[k]) for k in
-                    ('request_sha256', 'workspace_manifest_id')) or
+                not writer.matches(r'[0-9a-f]{64}', value['request_sha256']) or
                 any(type(value[k]) is not int for k in
-                    ('source_generation', 'target_generation', 'workspace_generation')) or
+                    ('source_generation', 'target_generation')) or
                 not 0 < value['source_generation'] < 2**53 - 2 or
-                value['target_generation'] != value['source_generation'] + 1 or
-                not 0 <= value['workspace_generation'] < 2**53):
+                value['target_generation'] != value['source_generation'] + 1):
             raise ValueError()
         return deepcopy(value)
     except (ValueError, TypeError, KeyError, AttributeError):
@@ -78,11 +91,15 @@ def receipt(intent, value, proof_digest):
         state='canceled', restored_device_id=intent['source_device_id'],
         restored_generation=intent['target_generation'] + 1,
         source_stopped_proof_sha256=proof_digest)
-    if (not isinstance(value, dict) or set(value) != INTENT | EVIDENCE | {
-            'cancel_sha256', 'state', 'restored_device_id', 'restored_generation', 'evidence_kind'} or
+    evidence = EVIDENCE
+    kinds = (BUSY,)
+    if 'workspace_absent' not in expected:
+        evidence = evidence | {'workspace_preparation_sha256'}
+        kinds += ('target_terminal_v1', 'legacy_target_terminal_v1')
+    if (not isinstance(value, dict) or set(value) != set(expected) | evidence | {'evidence_kind'} or
             any(type(value[k]) is not type(v) or value[k] != v for k, v in expected.items()) or
-            any(not writer.matches(r'[0-9a-f]{64}', value[k]) for k in EVIDENCE) or
-            value['evidence_kind'] not in ('target_terminal_v1', 'legacy_target_terminal_v1')):
+            any(not writer.matches(r'[0-9a-f]{64}', value[k]) for k in evidence) or
+            value['evidence_kind'] not in kinds):
         raise SyncError('invalid_writer_response')
     return deepcopy(value)
 
@@ -168,7 +185,7 @@ def _exchange(state, registry, q, release):
     cannot make the source locally ready, including after a lost reply.
     """
     q = validate(q)
-    if q['action'] != 'cancel' or completed_release(state, q['intent']) != release:
+    if q['action'] != 'cancel' or q['authorization'] == RECONCILE_ONLY or completed_release(state, q['intent']) != release:
         raise SyncError('writer_fenced')
     intent = q['intent']
     path = recovery_path(state, intent)
@@ -240,7 +257,7 @@ def stopped_checkpoint(value, release):
         raise SyncError('invalid_standalone_cancel_request') from None
 
 
-def reconcile(state, registry, intent, *, observe=False):
+def reconcile(state, registry, intent, *, observe=False, repair_proof=None):
     """Caller holds the admitted source native lock; GET never repairs closure.
 
     Explicit cancellation owns recovery of a SQLite/fence split. An observation
@@ -252,6 +269,15 @@ def reconcile(state, registry, intent, *, observe=False):
         raise SyncError('writer_outcome_unknown', retryable=True)
     release = saved['binding']['release']
     generation = saved['receipt']['restored_generation']
+    if repair_proof is not None:
+        # A local repair has no authority to create a cancellation. Match the
+        # original stopped checkpoint and independently read back the commit.
+        if (saved['receipt']['evidence_kind'] != BUSY or
+                saved['binding'] != recovery_binding(state, intent, release, repair_proof)):
+            raise SyncError('writer_request_conflict')
+        remote = registry.call('GET', registry_path(intent, readback=True))
+        if receipt(intent, remote, saved['binding']['source_stopped_proof_sha256']) != saved['receipt']:
+            raise SyncError('writer_fenced')
     # An old receipt is never authority to restore a writer that moved again.
     row = writer.remote_row(registry, release)
     if not writer.active_owner(row, intent['source_device_id'], generation):
@@ -351,6 +377,8 @@ def execute(state, q):
         # Require the installed source Host to still prove the exact stopped
         # keeper/process scope before any cancellation or local reconciliation.
         writer.probe(state, release)
+        if q['authorization'] == RECONCILE_ONLY:
+            return reconcile(state, registry, intent, repair_proof=q['source_stopped_proof'])
         previous = read_private_json(recovery_path(state, intent))
         if previous is None or validate_recovery(state, intent, previous)['receipt'] is None:
             writer.verify_local_owner(state, release, completed=True)

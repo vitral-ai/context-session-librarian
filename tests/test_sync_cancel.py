@@ -36,6 +36,172 @@ class CancelCheckpointTests(unittest.TestCase):
             source_device_id=self.release['source_device_id'], target_device_id=self.release['target_device_id'],
             source_generation=2, target_generation=3, workspace_manifest_id='e'*64, workspace_generation=0)
 
+    def busy_receipt(self, absent):
+        intent = self.intent()
+        if absent:
+            del intent['workspace_generation'], intent['workspace_manifest_id']
+            intent['workspace_absent'] = True
+        value = intent | dict(cancel_sha256=cancel.writer.manifest_digest(intent),
+            state='canceled', restored_device_id=intent['source_device_id'], restored_generation=4,
+            source_stopped_proof_sha256=stopped_checkpoint(self.proof, self.release)[1],
+            target_terminal_evidence_sha256='f'*64, evidence_kind='target_provider_busy_v1')
+        if not absent:
+            value['workspace_preparation_sha256'] = '0'*64
+        return intent, value
+
+    def test_busy_workspace_choice_is_explicit_and_digest_bound(self):
+        self.assertIs(cancel.PROVIDER_BUSY_RECOVERY_V1, True)
+        absent, bare = self.busy_receipt(True)
+        pinned, full = self.busy_receipt(False)
+        digest = bare['source_stopped_proof_sha256']
+        self.assertNotEqual(cancel.registry_path(absent, readback=True), cancel.registry_path(pinned, readback=True))
+        for bad in (pinned | dict(workspace_absent=True), absent | dict(workspace_generation=0),
+                    absent | dict(workspace_manifest_id='e'*64), pinned | dict(workspace_generation=False),
+                    {k: v for k, v in absent.items() if k != 'workspace_absent'},
+                    *(absent | dict(workspace_absent=v) for v in (False, None, 1, 'true'))):
+            with self.subTest(intent=bad), self.assertRaises(SyncError):
+                cancel.validate_intent(bad)
+        for intent, bad in (
+                (absent, full), (pinned, bare), (absent, bare | dict(workspace_absent=1)),
+                (absent, bare | dict(workspace_preparation_sha256='0'*64)),
+                (absent, bare | dict(evidence_kind='target_terminal_v1')),
+                (absent, bare | dict(evidence_kind='legacy_target_terminal_v1')),
+                (absent, bare | dict(target_terminal_evidence_sha256='')),
+                (absent, bare | dict(cancel_sha256=full['cancel_sha256'])),
+                (pinned, full | dict(workspace_generation=False)),
+                (pinned, {k: v for k, v in full.items() if k != 'workspace_preparation_sha256'})):
+            with self.subTest(receipt=bad), self.assertRaises(SyncError):
+                cancel.receipt(intent, bad, digest)
+
+    def test_busy_lost_ack_restores_only_exact_current_stopped_source(self):
+        for absent in (False, True):
+            with self.subTest(absent=absent), tempfile.TemporaryDirectory() as directory:
+                native = Path(directory)/'native'
+                native.mkdir()
+                with closing(State(Path(directory)/'profile')) as state, \
+                        patch('csl_sync_providers.provider_home', return_value=native):
+                    self.check_busy_replay(state, absent)
+
+    def test_busy_receipt_only_repair_after_interrupted_local_commit(self):
+        for absent in (False, True):
+            for fault in ('csl_sync_writer.save_fence', 'csl_standalone_cancel.private_json'):
+                with self.subTest(absent=absent, fault=fault), tempfile.TemporaryDirectory() as directory:
+                    native = Path(directory)/'native'
+                    native.mkdir()
+                    with closing(State(Path(directory)/'profile')) as state, \
+                            patch('csl_sync_providers.provider_home', return_value=native):
+                        self.check_busy_replay(state, absent, fault)
+
+    def check_busy_replay(self, state, absent, fault=None):
+        from csl_sync_writer import write_headers
+        intent, rc = self.busy_receipt(absent)
+        q = dict(schema_version=1, action='cancel', intent=intent,
+                 authorization='opaque.payload.signature', source_stopped_proof=self.proof,
+                 expected_watch_pid=123, expected_watch_birth=['fixture'])
+        state.set('settings', dict(enabled=True, endpoint='https://registry.invalid/session-registry/v1'))
+        state.set('device_id', intent['source_device_id'])
+        release = cancel.writer.binding(self.release)
+        journal = state.root/'standalone-writer'/(intent['request_id']+'-release.json')
+        private_json(journal, dict(binding=release, state='complete'), durable=True)
+        original = journal.read_bytes()
+        cancel.writer.record_writer(state, release, 'released', 2)
+        registry = Mock()
+        row = dict(id=intent['recording_id'], provider=release['provider'], native_id=intent['native_id'],
+                   snapshot_id=intent['snapshot_id'], writer=dict(state='active',
+                   device_id=intent['target_device_id'], generation=3))
+        posts = []
+
+        def exchange(method, path, **kwargs):
+            if method == 'POST':
+                self.assertEqual(path, cancel.registry_path(intent))
+                self.assertEqual(kwargs['body']['intent'], intent)
+                posts.append(kwargs['key'])
+                raise SyncError('response_lost', retryable=True)
+            self.assertEqual(method, 'GET')
+            if path == cancel.registry_path(intent, readback=True):
+                if not posts:
+                    raise SyncError('not_found', status=404)
+                return rc
+            self.assertEqual(path, '/sessions/'+intent['recording_id'])
+            return row
+
+        registry.call.side_effect = exchange
+        with patch('csl_sync_http.Registry', return_value=registry), \
+                patch('csl_sync_writer.Writer.attest', return_value=intent['owner']), \
+                patch.object(cancel.writer, 'probe', side_effect=SyncError('resume_stop_proof_required')) as probe:
+            with self.assertRaises(SyncError):
+                cancel.execute(state, q)
+            registry.call.assert_not_called()
+            probe.side_effect = None
+            repair = q | dict(authorization='vitral.reconcile_only.v1')
+            if fault:
+                with self.assertRaises(SyncError):
+                    cancel.execute(state, repair)
+                self.assertFalse(cancel.recovery_path(state, intent).exists())
+                registry.call.assert_not_called()
+            with self.assertRaisesRegex(SyncError, 'response_lost'):
+                cancel.execute(state, q)
+            if fault:
+                with self.assertRaises(SyncError):
+                    cancel.execute(state, repair)
+            with self.assertRaises(SyncError):
+                cancel.execute(state, q | dict(intent=self.busy_receipt(not absent)[0]))
+            with self.assertRaisesRegex(SyncError, 'writer_fenced'):
+                cancel.execute(state, q)
+            with self.assertRaisesRegex(SyncError, 'writer_fenced'):
+                write_headers(state, release['provider'], intent['native_id'], registry)
+            row['writer'].update(device_id=intent['source_device_id'], generation=4)
+            with self.assertRaises(SyncError):
+                cancel.reconcile(state, registry, intent, observe=True)
+            if fault:
+                with patch(fault, side_effect=OSError('interrupted')), self.assertRaises(OSError):
+                    cancel.execute(state, q)
+                path = cancel.recovery_path(state, intent)
+                before = path.read_bytes()
+                self.assertEqual(json.loads(before)['state'], 'pending')
+                with self.assertRaises(SyncError):
+                    cancel.reconcile(state, registry, intent, observe=True)
+                with patch.object(cancel, '_exchange', side_effect=AssertionError('unexpected exchange')):
+                    for bad in (repair | dict(intent=intent | dict(recovery_id=intent['native_id'])),
+                                repair | dict(source_stopped_proof={})):
+                        with self.assertRaises(SyncError):
+                            cancel.execute(state, bad)
+                    with patch.object(registry, 'call', side_effect=SyncError('not_found', status=404)) as missing:
+                        with self.assertRaises(SyncError):
+                            cancel.execute(state, repair)
+                        missing.assert_called_once_with('GET', cancel.registry_path(intent, readback=True))
+                    if not absent:
+                        old = json.loads(before)
+                        old['receipt']['evidence_kind'] = 'target_terminal_v1'
+                        private_json(path, old, durable=True)
+                        with patch.dict(rc, evidence_kind='target_terminal_v1'), self.assertRaises(SyncError):
+                            cancel.execute(state, repair)
+                        private_json(path, json.loads(before), durable=True)
+                    with patch.dict(rc, target_terminal_evidence_sha256='0'*64), self.assertRaises(SyncError):
+                        cancel.execute(state, repair)
+                    with patch.dict(row, snapshot_id='moved'), self.assertRaises(SyncError):
+                        cancel.execute(state, repair)
+                    probe.side_effect = SyncError('resume_stop_proof_required')
+                    with self.assertRaises(SyncError):
+                        cancel.execute(state, repair)
+                    probe.side_effect = None
+                    self.assertEqual(path.read_bytes(), before)
+                    self.assertEqual(cancel.execute(state, repair), rc)
+                    self.assertEqual(cancel.execute(state, repair), rc)
+                    self.assertEqual(cancel.reconcile(state, registry, intent, observe=True), rc)
+                self.assertEqual(posts, [intent['recovery_id']])
+                self.assertEqual(journal.read_bytes(), original)
+                return
+            with patch.object(cancel.writer, 'record_writer', wraps=cancel.writer.record_writer) as restore:
+                self.assertEqual(cancel.execute(state, q), rc)
+                self.assertEqual(cancel.execute(state, q), rc)
+                self.assertEqual(cancel.reconcile(state, registry, intent, observe=True), rc)
+                restore.assert_called_once()
+            self.assertEqual(write_headers(state, release['provider'], intent['native_id'], registry),
+                             {'X-Vitral-Session-Writer': '4'})
+        self.assertEqual(posts, [intent['recovery_id']])
+        self.assertEqual(journal.read_bytes(), original)
+
     def test_readback_is_closed_without_watch_or_effect_fields(self):
         q = dict(schema_version=1, action='cancel-readback', intent=self.intent())
         self.assertEqual(cancel.validate(q), q)

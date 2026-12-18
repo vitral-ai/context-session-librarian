@@ -60,8 +60,6 @@ def validate(value):
                 raise ValueError()
         if writer.manifest_digest(q) != value['request_sha256']:
             raise ValueError()
-        if value['action'] == 'source-release-evidence' and 'workspace' not in q:
-            raise ValueError()
         if len(json.dumps(value, sort_keys=True, ensure_ascii=True, allow_nan=False,
                           separators=(',', ':')).encode('ascii')) > 8192:
             raise ValueError()
