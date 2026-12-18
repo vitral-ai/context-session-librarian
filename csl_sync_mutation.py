@@ -13,12 +13,32 @@ import sys
 import tempfile
 import time
 import uuid
+from contextlib import contextmanager
 
 from csl_sync_state import SyncError, exclusive, private_json, read_private_json
 
 QUEUE_SECONDS = 60
 WORKER_SECONDS = 120
 MAX_WIRE = 16 * 1024
+QUEUE_LOCK_WAIT = 5
+
+
+@contextmanager
+def queue_lock(directory):
+    """queue.lock guards only a rename or one small file write. A client that
+    finds it held by the watcher's claim (or another cleanup) waits briefly
+    instead of failing as busy; the client lock still admits one client."""
+    deadline = time.monotonic() + QUEUE_LOCK_WAIT
+    while True:
+        acquired = False
+        try:
+            with exclusive(directory, 'queue.lock'):
+                acquired = True
+                yield
+            return
+        except SyncError as error:
+            if acquired or error.code != 'collector_busy' or time.monotonic() > deadline: raise
+        time.sleep(0.01)
 
 
 def encoded(value):
@@ -80,7 +100,7 @@ def submit(state, request):
                             deadline=time.monotonic() + QUEUE_SECONDS, request=request)
             encoded(envelope)
             if not owner_matches(state, expected): raise SyncError('writer_watch_changed')
-            with exclusive(directory, 'queue.lock'):
+            with queue_lock(directory):
                 private_json(directory / 'request.json', envelope)
             # The worker has its own bounded deadline; a caller timeout is never
             # permission to manufacture another operation UUID.
@@ -125,7 +145,7 @@ def submit(state, request):
 
 
 def cleanup_request(directory, invocation):
-    with exclusive(directory, 'queue.lock'):
+    with queue_lock(directory):
         current = read_private_json(directory / 'request.json')
         if invocation and current and current.get('invocation') == invocation:
             (directory / 'request.json').unlink(missing_ok=True)
