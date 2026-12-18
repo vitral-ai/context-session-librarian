@@ -333,6 +333,33 @@ class TransferTests(unittest.TestCase):
         self.assertNotEqual(argv[5], self.sid)
         self.assertFalse(launch.call_args.kwargs.get("shell", False))
 
+    def import_with_new_id(self, new_id):
+        args = SimpleNamespace(bundle=self.bundle, cwd=self.cwd, list=False, open=False, name=None,
+                               db=self.home / "test.sqlite", new_id=new_id, refresh_native_index=False)
+        with patch.object(csl, "DEFAULT_CODEX_HOME", self.home), \
+             patch.object(csl, "DEFAULT_SESSIONS_DIR", self.home / "sessions"), \
+             patch.object(csl, "DEFAULT_SESSION_INDEX", self.home / "session_index.jsonl"), \
+             patch("sys.stdout", new_callable=io.StringIO):
+            return transfer.import_bundle(args, csl)
+
+    # T87: a Vitral Fork copy is installed under the exact ID the server
+    # granted to the Host; an existing or malformed ID is refused.
+    def test_new_id_installs_the_granted_copy_once(self):
+        new_id = "3f2a6c1e-8b4d-4e0f-9a7b-1c2d3e4f5a6b"
+        self.export()
+        imported = self.import_with_new_id(new_id)
+        self.assertEqual([str(item) for item in (imported or [])][-1:], [new_id])
+        with self.assertRaises(transfer.TransferError):
+            self.import_with_new_id(new_id)
+        for bad in ("3F2A6C1E-8B4D-4E0F-9A7B-1C2D3E4F5A6B", "not-a-uuid", "{3f2a6c1e-8b4d-4e0f-9a7b-1c2d3e4f5a6b}"):
+            with self.assertRaises(transfer.TransferError):
+                self.import_with_new_id(bad)
+
+    def test_new_id_is_not_for_writer_handoff(self):
+        args = SimpleNamespace(resume_same_id=True, new_id="3f2a6c1e-8b4d-4e0f-9a7b-1c2d3e4f5a6b")
+        with self.assertRaises(transfer.TransferError):
+            transfer.import_bundle(args, csl)
+
     def test_clean_team_install_launches_from_symlink(self):
         prefix = self.root / "fresh prefix"
         installed = subprocess.run([str(REPO / "install.sh"), str(prefix)],

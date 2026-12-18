@@ -175,7 +175,7 @@ def _rewrite_paths(value,source_id,new_root,files,key=None):
     return value
 
 
-def import_native(archive,manifest,cwd,*,name=None,max_context_chars=None):
+def import_native(archive,manifest,cwd,*,name=None,max_context_chars=None,new_id=None):
     """Install independent native copies; never overwrite existing source IDs."""
     import csl_claude
     from csl_transfer import read_records,json_line,rewrite_import_record
@@ -185,7 +185,7 @@ def import_native(archive,manifest,cwd,*,name=None,max_context_chars=None):
     installed=[];plans=[]
     with tempfile.TemporaryDirectory(prefix='csl-native-import-') as tmp:
         for entry in manifest['sessions']:
-            sid=str(uuid.uuid4());provider=entry['provider'];source_id=entry['id']
+            sid=new_id or str(uuid.uuid4());provider=entry['provider'];source_id=entry['id']
             if provider=='codex' and 'codex_history' in entry:
                 import csl_codex_history
                 if name or max_context_chars is not None:

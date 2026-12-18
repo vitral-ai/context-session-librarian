@@ -743,8 +743,14 @@ def publish_session_file(source_path, target):
         os.link(staged, target, follow_symlinks=False)
 
 
+def new_id_exists(csl, provider, sid, cwd):
+    return csl_claude.target_path(sid, cwd).exists() if provider == "claude" else csl.session_id_exists(sid)
+
+
 def import_bundle(args, csl):
     if getattr(args, 'resume_same_id', False):
+        if getattr(args, 'new_id', None) is not None:
+            raise TransferError('--new-id is for Fork copies; omit it with --resume-same-id')
         from csl_resume import import_same_id
         from csl_sync_state import SyncError
         try:
@@ -756,6 +762,14 @@ def import_bundle(args, csl):
     if any(getattr(args, key, None) is not None for key in
            ('registry_session_id', 'expected_snapshot_id', 'expected_generation', 'request_id', 'expected_device_id')):
         raise TransferError('Writer handoff arguments require --resume-same-id; omit them for Fork.')
+    new_id = getattr(args, 'new_id', None)
+    if new_id is not None:
+        try:
+            canonical = str(uuid.UUID(new_id))
+        except ValueError:
+            canonical = None
+        if canonical != new_id:
+            raise TransferError("--new-id must be a lowercase UUID")
     cwd = args.cwd.expanduser().resolve()
     if not args.list and not cwd.is_dir():
         raise TransferError(f"Working directory does not exist: {cwd}")
@@ -774,11 +788,15 @@ def import_bundle(args, csl):
             if args.list:
                 for entry in entries: print(f"{entry['id']}  [{provider}]  native files: {len(entry['files'])}")
                 return []
+            if new_id is not None and (len(entries)!=1 or provider not in ('codex','claude')):
+                raise TransferError('--new-id requires a single Codex or Claude session')
+            if new_id is not None and new_id_exists(csl, provider, new_id, cwd):
+                raise TransferError('--new-id already exists on this machine')
             native_executable='agy' if provider=='antigravity' else provider
             if args.open and (len(entries)!=1 or not shutil.which(native_executable)):
                 raise TransferError('Opening native-file packages requires one session and its installed CLI')
             from csl_provider_bundle import import_native
-            rows=import_native(archive,manifest,cwd,name=args.name,max_context_chars=getattr(args,'max_context_chars',None))
+            rows=import_native(archive,manifest,cwd,name=args.name,max_context_chars=getattr(args,'max_context_chars',None),new_id=new_id)
             for row in rows:
                 print(f"imported: {row['id']} (source: {row['source_id']}); native companion files retained")
                 print('continuity: archive checksums verified; identity/cwd/policy rebound; native loading and model recall not tested by this import; history is not execution authority')
@@ -801,11 +819,15 @@ def import_bundle(args, csl):
             raise TransferError("--open with multiple sessions needs an interactive terminal; import without --open")
         if args.name and len(entries) != 1:
             raise TransferError("--name requires a single-session bundle")
+        if new_id is not None and (len(entries) != 1 or provider not in ("codex", "claude")):
+            raise TransferError("--new-id requires a single Codex or Claude session")
         staged, conservation = [], {}
         # Validate every member, checksum and replay before installing any session.
         for entry in entries:
-            sid = str(uuid.uuid4())
-            if (csl_claude.target_path(sid, cwd).exists() if provider == "claude" else csl.session_id_exists(sid)):
+            sid = new_id or str(uuid.uuid4())
+            if new_id_exists(csl, provider, sid, cwd):
+                if new_id is not None:
+                    raise TransferError("--new-id already exists on this machine")
                 raise TransferError("Generated UUID already exists; retry the import")
             now = csl.utc_now()
             digest = hashlib.sha256()
@@ -966,6 +988,7 @@ def add_commands(subparsers, csl):
     imp.add_argument('--request-id')
     imp.add_argument('--expected-device-id')
     imp.add_argument("--name", help="Rename a single imported session.")
+    imp.add_argument("--new-id", help="Install a single-session Fork copy under this exact new UUID (Vitral grants it to the Host first).")
     imp.add_argument("--provider", choices=("codex", "claude", "antigravity"), help="Require this native CLI; defaults to the package provider, not conversion.")
     from csl_conversion import add_conversion_options
     add_conversion_options(imp)
