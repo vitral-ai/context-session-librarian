@@ -83,7 +83,7 @@ def execute(state, request):
     from csl_standalone_writer import installed_host
     from csl_sync_auth import Tokens
     from csl_sync_http import Registry
-    from csl_sync_writer import Writer, native_lock
+    from csl_sync_writer import NATIVE_LOCK_WAIT, Writer, native_lock
     from csl_workspace import check_spool
     from csl_workspace_publish import advance as push
     from csl_workspace_fetch import Destination, advance as fetch, retained
@@ -101,7 +101,7 @@ def execute(state, request):
     operation = 'workspace-fetch' if restoring else 'workspace-push'
     journal = (state.root / operation / request['provider'] / request['native_id'] /
                (request['request_id'] + '.json'))
-    with native_lock(request['provider'], request['native_id']):
+    with native_lock(request['provider'], request['native_id'], wait=NATIVE_LOCK_WAIT):
         if restoring:
             binding = {key: request[key] for key in
                        ('provider', 'native_id', 'request_id', 'request_sha256',

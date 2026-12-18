@@ -449,14 +449,14 @@ def recover_local_publication(state, q):
 def execute(state, q):
     from csl_sync_auth import Tokens
     from csl_sync_http import Registry, HTTP
-    from csl_sync_writer import Writer, native_lock, check_fence
+    from csl_sync_writer import NATIVE_LOCK_WAIT, Writer, native_lock, check_fence
     settings = state.get('settings', {})
     if not settings.get('enabled'): raise SyncError('sign_in_required')
     http = HTTP(timeout=7, attempts=1)
     registry = Registry(settings['endpoint'], Tokens(state.root, settings, http=http, allow_inflight_replay=False), http=http)
     if Writer(state, registry).attest(q['expected_device_id']) != q['account_id']:
         raise SyncError('writer_device_required')
-    with native_lock(q['provider'], q['native_id']):
+    with native_lock(q['provider'], q['native_id'], wait=NATIVE_LOCK_WAIT):
         path = state.root / 'standalone-writer' / (q['request_id'] + '-' + operation(q) + '.json')
         intent = binding(q)
         previous = read_private_json(path)

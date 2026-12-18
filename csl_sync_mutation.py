@@ -13,9 +13,8 @@ import sys
 import tempfile
 import time
 import uuid
-from contextlib import contextmanager
 
-from csl_sync_state import SyncError, exclusive, private_json, read_private_json
+from csl_sync_state import SyncError, exclusive, exclusive_wait, private_json, read_private_json
 
 QUEUE_SECONDS = 60
 WORKER_SECONDS = 120
@@ -23,22 +22,11 @@ MAX_WIRE = 16 * 1024
 QUEUE_LOCK_WAIT = 5
 
 
-@contextmanager
 def queue_lock(directory):
     """queue.lock guards only a rename or one small file write. A client that
     finds it held by the watcher's claim (or another cleanup) waits briefly
     instead of failing as busy; the client lock still admits one client."""
-    deadline = time.monotonic() + QUEUE_LOCK_WAIT
-    while True:
-        acquired = False
-        try:
-            with exclusive(directory, 'queue.lock'):
-                acquired = True
-                yield
-            return
-        except SyncError as error:
-            if acquired or error.code != 'collector_busy' or time.monotonic() > deadline: raise
-        time.sleep(0.01)
+    return exclusive_wait(directory, 'queue.lock', QUEUE_LOCK_WAIT)
 
 
 def encoded(value):

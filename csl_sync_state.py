@@ -84,6 +84,25 @@ def read_private_json(path):
 
 
 @contextmanager
+def exclusive_wait(root, name, wait):
+    """exclusive() for a short-held lock: wait up to `wait` seconds for a
+    holder to finish instead of failing as busy. A busy error raised inside
+    the locked body is not a lock wait."""
+    import time
+    deadline = time.monotonic() + wait
+    while True:
+        acquired = False
+        try:
+            with exclusive(root, name):
+                acquired = True
+                yield
+            return
+        except SyncError as error:
+            if acquired or error.code != 'collector_busy' or time.monotonic() > deadline: raise
+        time.sleep(0.01)
+
+
+@contextmanager
 def exclusive(root, name='collector.lock'):
     root = private_directory(root)
     try:
