@@ -10,10 +10,11 @@ import sys
 import time
 
 from csl_sync_fs import WINDOWS, try_lock
-from csl_sync_state import SyncError, exclusive
+from csl_sync_state import SyncError, exclusive, startup_lock
 
 LOCK_ENV = 'CSL_SYNC_PASS_LOCK_FD'
 WATCH_TERMINAL_EXIT = 78
+FIRST_PASS_ENV = 'CSL_SYNC_WATCH_FIRST_PASS'
 AUTH_ERRORS = {'sign_in_required', 'credential_revoked', 'session_revoked', 'refresh_outcome_unknown'}
 
 
@@ -168,7 +169,7 @@ def pass_lock(root):
         os.close(fd)
 
 
-def run_pass(args, fd):
+def run_pass(args, fd, first=False):
     command = [sys.executable, str(Path(__file__).with_name('codex_sessions.py')), 'sync', '--home',
                str(args.sync_home), 'run', '--days', str(args.days)]
     command.extend(['--budget-seconds', str(getattr(args, 'budget_seconds', 30)),
@@ -176,6 +177,7 @@ def run_pass(args, fd):
     if args.all: command.append('--all')
     for provider in args.providers or []: command.extend(['--provider', provider])
     env = dict(os.environ)
+    env[FIRST_PASS_ENV] = '1' if first else '0'
     options = {}
     if WINDOWS:
         import msvcrt
@@ -252,15 +254,18 @@ def watch(args, state, hints):
         notifications = DirectoryChanges(roots, lambda root, filename:
                                          any(history_notification(p, filename) for p in roots[root]))
     try:
-        with exclusive(state.root) as fd, watch_owner(state), notifications as changes:
+        with startup_lock(state.root, 'collector.lock', 30, stop=lambda: watch_identity(state) is not None) as fd, \
+                watch_owner(state), notifications as changes:
             state.set('lock_action', 'watch')
+            first = True
             while True:
                 serve(state, fd)
                 started = time.monotonic()
                 try:
-                    code, stdout, stderr, pid = run_pass(args, fd)
+                    code, stdout, stderr, pid = run_pass(args, fd, first)
                 except OSError:
                     code, stdout, stderr, pid = 127, '', '', None
+                first = False
                 detail, terminal = pass_error(stderr)
                 # Child diagnostics are intentionally not echoed: native crashes
                 # may emit paths. Only validated CLI summaries and safe codes pass.

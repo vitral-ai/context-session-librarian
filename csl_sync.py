@@ -21,7 +21,7 @@ from csl_sync_engine import Collector, PROVIDERS, Providers
 from csl_sync_fs import WINDOWS, protect_fd, protect_path, reparse, replace
 from csl_sync_http import HTTP, Registry, checked_url
 from csl_sync_state import State, SyncError, exclusive, now, private_json
-from csl_sync_watch import WATCH_TERMINAL_EXIT, pass_lock
+from csl_sync_watch import FIRST_PASS_ENV, LOCK_ENV, WATCH_TERMINAL_EXIT, pass_lock
 
 WARNING = ('Raw sync uploads the complete transcript bytes and supported companion files, '
            'including any secrets they contain. It does not scrub or encrypt them for the registry. '
@@ -314,6 +314,8 @@ def command(args, csl):
             print(json.dumps(pull(Registry(settings['endpoint'], tokens), args.session_id,
                                   args.out_dir or state.root / 'pulled'), separators=(',', ':')))
             return
+        watch_startup = (action == 'run' and LOCK_ENV in os.environ
+                         and os.environ.pop(FIRST_PASS_ENV, None) == '1')
         with pass_lock(state.root):
             state.set('lock_action', action)
             if action == 'configure':
@@ -418,7 +420,7 @@ def command(args, csl):
                 return
             if not settings.get('enabled'):
                 raise SyncError('sign_in_required')
-            tokens = Tokens(state.root, settings)
+            tokens = Tokens(state.root, settings, watch_startup=watch_startup)
             if not tokens.status()['signed_in']:
                 raise SyncError('sign_in_required')
             registry = Registry(settings['endpoint'], tokens)
