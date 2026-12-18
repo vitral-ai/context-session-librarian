@@ -80,6 +80,22 @@ class LaunchFlagsTests(unittest.TestCase):
                 transfer.open_sessions(["sid"], Path("/w"), [], "codex", {"sid": full})
             launch.assert_called_once_with(["codex", "-C", "/w", "resume", "--all", "sid"])
 
+    def test_native_file_open_keeps_the_recorded_codex_sandbox(self):
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            rollout = Path(root) / "main.jsonl"
+            rollout.write_text(json.dumps({"type": "turn_context", "payload": {
+                "sandbox_policy": {"type": "workspace-write", "network_access": False}}}) + "\n")
+            row = {"id": "sid", "path": str(rollout)}
+            with patch.object(transfer.subprocess, "call", return_value=0) as launch, self.assertRaises(SystemExit):
+                transfer.open_native(row, Path("/w"), [], "codex")
+            launch.assert_called_once_with(["codex", "-C", "/w", "resume", "--all", "sid", "--sandbox", "workspace-write"],
+                                           cwd=Path("/w"))
+            with patch.object(transfer.subprocess, "call", return_value=0) as launch, self.assertRaises(SystemExit):
+                transfer.open_native(row, Path("/w"), [], "claude")
+            launch.assert_called_once_with(["claude", "--resume", "sid"], cwd=Path("/w"))
+
 
 if __name__ == "__main__":
     unittest.main()
