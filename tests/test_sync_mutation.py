@@ -74,6 +74,17 @@ class MutationTests(unittest.TestCase):
                     else:
                         with self.assertRaises(SyncError): writer.validate(q)
 
+    def test_standalone_unconfirmed_stop_has_no_exit_status(self):
+        for end, ok in (({'unconfirmed': True}, True), ({'unconfirmed': True, 'exit_status': 137}, False),
+                        ({'unconfirmed': False}, False), ({'unconfirmed': 1}, False), ({'other': True}, False)):
+            with self.subTest(end=end):
+                q = request()
+                q['stopped_proof']['end'].update(end)
+                if ok:
+                    self.assertIs(writer.validate(q)['stopped_proof']['end']['unconfirmed'], True)
+                else:
+                    with self.assertRaises(SyncError): writer.validate(q)
+
     def test_snapshot_ids_are_exact_bounded_utf8_and_query_encoded(self):
         from urllib.parse import parse_qs, urlsplit
         for value in ('source-checkpoint', 'opaque /?&# +é', 'é'*256):
