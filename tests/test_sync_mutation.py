@@ -275,7 +275,7 @@ class MutationTests(unittest.TestCase):
         q = request(action='readback', readback_action='adopt_legacy')
         self.state.set('settings', {'enabled':True,'endpoint':'https://fixture.invalid'})
         with patch('csl_sync_writer.Writer.attest', return_value=q['account_id']), \
-                patch('csl_sync_writer.native_lock', side_effect=lambda *a: exclusive(self.state.root/'native')), \
+                patch('csl_sync_writer.native_lock', side_effect=lambda *a, **k: exclusive(self.state.root/'native')), \
                 patch.object(writer, 'probe') as probe, patch('csl_sync_http.Registry.call') as call:
             with self.assertRaises(SyncError) as result: writer.execute(self.state, q)
             self.assertEqual(result.exception.code,'writer_outcome_unknown')

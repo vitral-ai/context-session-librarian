@@ -359,7 +359,7 @@ def execute(state, q):
     """Effectful cancellation is admitted only by the ordinary watcher worker."""
     from csl_sync_auth import Tokens
     from csl_sync_http import HTTP, Registry
-    from csl_sync_writer import Writer, native_lock
+    from csl_sync_writer import NATIVE_LOCK_WAIT, Writer, native_lock
     q = validate(q)
     if q['action'] != 'cancel':
         raise SyncError('invalid_standalone_cancel_request')
@@ -373,7 +373,7 @@ def execute(state, q):
                         allow_inflight_replay=False), http=http)
     if Writer(state, registry).attest(intent['source_device_id']) != intent['owner']:
         raise SyncError('writer_device_required')
-    with native_lock(release['provider'], release['native_id']):
+    with native_lock(release['provider'], release['native_id'], wait=NATIVE_LOCK_WAIT):
         # Require the installed source Host to still prove the exact stopped
         # keeper/process scope before any cancellation or local reconciliation.
         writer.probe(state, release)

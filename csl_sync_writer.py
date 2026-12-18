@@ -64,13 +64,19 @@ def native_id(value):
     return value
 
 
+# Resume steps wait this long for a conversation's native lock, which the
+# Host holds only briefly while it checks or records a stopped session.
+NATIVE_LOCK_WAIT = 2
+
+
 @contextmanager
-def native_lock(provider, identifier):
+def native_lock(provider, identifier, wait=0):
     from csl_sync_providers import provider_home
+    from csl_sync_state import exclusive_wait
     if provider not in ('codex', 'claude'):
         raise SyncError('writer_unsupported_source')
     key = hashlib.sha256(native_id(identifier).encode()).hexdigest()
-    with exclusive(provider_home(provider) / '.csl-writers', key + '.lock'):
+    with exclusive_wait(provider_home(provider) / '.csl-writers', key + '.lock', wait):
         yield
 
 

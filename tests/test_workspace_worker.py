@@ -209,7 +209,7 @@ class WorkspaceWorkerTests(unittest.TestCase):
             stack.enter_context(patch('csl_sync_auth.Tokens', return_value=tokens))
             stack.enter_context(patch('csl_sync_writer.Writer.attest', return_value='a'*24))
             stack.enter_context(patch('csl_standalone_writer.installed_host', return_value=(host,host/'vitral-host')))
-            stack.enter_context(patch('csl_sync_writer.native_lock', side_effect=lambda *args:nullcontext()))
+            stack.enter_context(patch('csl_sync_writer.native_lock', side_effect=lambda *args, **kwargs:nullcontext()))
             stack.enter_context(patch('csl_sync_writer.write_headers', return_value={}))
             with self.assertRaises(SyncError): execute(self.state,q)
             answer = execute(self.state,dict(q,action='readback'))
