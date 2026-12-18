@@ -737,7 +737,7 @@ def import_bundle(args, csl):
             if provider=='codex' and getattr(args,'refresh_native_index',True):
                 refresh_native_picker(csl)
             if args.open:
-                raise SystemExit(subprocess.call(provider_argv(resume_command(rows[0]['id'],cwd,getattr(args,'open_args',()),provider)),cwd=cwd))
+                open_native(rows[0], cwd, getattr(args,'open_args',()), provider)
             return [row['id'] for row in rows]
         validate_expected_sources(entries, getattr(args, "expected_source_ids", None))
         provider = selected_provider(entries, getattr(args, "provider", None))
@@ -851,6 +851,13 @@ def import_bundle(args, csl):
     if args.open:
         open_sessions(imported, cwd, getattr(args, "open_args", ()), provider, imported_paths)
     return imported
+
+
+def open_native(row, cwd, open_args=(), provider="codex"):
+    """Open one installed native-file (v3) copy, keeping Codex's recorded sandbox."""
+    if provider == "codex":
+        open_args = sandbox_open_args(Path(row["path"]), open_args)
+    raise SystemExit(subprocess.call(provider_argv(resume_command(row["id"], cwd, open_args, provider)), cwd=cwd))
 
 
 def open_sessions(imported, cwd, open_args=(), provider="codex", paths=None):
