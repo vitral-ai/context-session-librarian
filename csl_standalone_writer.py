@@ -47,7 +47,10 @@ def stopped(value):
                 set(value['process']) != {'pid', 'start_identity'} or
                 type(value['process']['pid']) is not int or not 1 <= value['process']['pid'] <= 2147483647 or
                 not matches(r'[a-z0-9._:-]{1,128}', value['process']['start_identity']) or
-                set(value['end']) != {'exited_at', 'exit_status'} or
+                set(value['end']) - {'unconfirmed'} != {'exited_at', 'exit_status'} or
+                # A restarted Host's proof that the process is gone has no exit status.
+                ('unconfirmed' in value['end'] and
+                    (value['end']['unconfirmed'] is not True or value['end']['exit_status'] != 0)) or
                 type(value['end']['exit_status']) is not int or
                 not 0 <= value['end']['exit_status'] <= (4294967295 if value['process']['start_identity'].startswith('windows:') else 255) or
                 not matches(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z', value['end']['exited_at'])):
