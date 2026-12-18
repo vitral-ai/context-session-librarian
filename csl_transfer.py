@@ -54,6 +54,47 @@ def resume_command(sid, cwd, open_args=(), provider="codex"):
     return ["codex", "-C", str(cwd), "resume", "--all", sid, *open_args]
 
 
+CODEX_SANDBOX_MODES = ("read-only", "workspace-write", "danger-full-access")
+
+
+def recorded_codex_sandbox(path):
+    """The sandbox mode of the conversation's last recorded turn, or None.
+
+    Codex restores a resumed conversation's permissions from that turn, but the
+    recorded profile names the folder of the machine that wrote it: a Windows path
+    is not absolute on Linux or macOS (nor a POSIX path on Windows), so Codex drops
+    it and starts read-only. Opening passes the recorded mode explicitly instead.
+    """
+    mode = None
+    try:
+        with open(path, "rb") as handle:
+            for line in handle:
+                if b'"turn_context"' not in line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict) or row.get("type") != "turn_context":
+                    continue
+                payload = row.get("payload")
+                policy = payload.get("sandbox_policy") if isinstance(payload, dict) else None
+                value = policy.get("type") if isinstance(policy, dict) else None
+                if value in CODEX_SANDBOX_MODES:
+                    mode = value
+    except OSError:
+        return None
+    return mode
+
+
+def sandbox_open_args(path, open_args):
+    if any(arg in ("-s", "--sandbox", "--dangerously-bypass-approvals-and-sandbox", "--full-auto")
+           or arg.startswith("--sandbox=") for arg in open_args):
+        return list(open_args)
+    mode = recorded_codex_sandbox(path) if path is not None else None
+    return [*open_args, "--sandbox", mode] if mode else list(open_args)
+
+
 
 def provider_argv(command):
     """Execute Windows npm providers through Node, preserving literal arguments.
@@ -666,6 +707,7 @@ def import_bundle(args, csl):
     if not args.list and not cwd.is_dir():
         raise TransferError(f"Working directory does not exist: {cwd}")
     imported = []
+    imported_paths = {}
     with zipfile.ZipFile(args.bundle.expanduser()) as archive, tempfile.TemporaryDirectory(prefix="csl-import-") as tmp:
         manifest = inspect_bundle(archive)
         entries = manifest["sessions"]
@@ -779,6 +821,7 @@ def import_bundle(args, csl):
                           else csl.target_session_path(sid, dt.datetime.now(dt.UTC)))
                 publish_session_file(local, target)
                 imported.append(sid)
+                imported_paths[sid] = target
                 title = safe_text(args.name or entry["title"])
                 if provider == "codex":
                     csl.register_native_session(conn, target, sid, title, now)
@@ -802,11 +845,11 @@ def import_bundle(args, csl):
     if provider == "codex" and getattr(args, "refresh_native_index", True):
         refresh_native_picker(csl)
     if args.open:
-        open_sessions(imported, cwd, getattr(args, "open_args", ()), provider)
+        open_sessions(imported, cwd, getattr(args, "open_args", ()), provider, imported_paths)
     return imported
 
 
-def open_sessions(imported, cwd, open_args=(), provider="codex"):
+def open_sessions(imported, cwd, open_args=(), provider="codex", paths=None):
     if not imported:
         raise TransferError("No imported sessions to open")
     selected = 0
@@ -819,6 +862,8 @@ def open_sessions(imported, cwd, open_args=(), provider="codex"):
                 raise ValueError
         except ValueError as exc:
             raise TransferError("Sessions imported; invalid selection, use a printed resume command") from exc
+    if provider == "codex":
+        open_args = sandbox_open_args((paths or {}).get(imported[selected]), open_args)
     command = resume_command(imported[selected], cwd, open_args, provider)
     raise SystemExit(subprocess.call(provider_argv(command), **({"cwd": cwd} if provider == "claude" else {})))
 
