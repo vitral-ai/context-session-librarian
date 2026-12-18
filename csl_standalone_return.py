@@ -92,9 +92,14 @@ def inspect_retirement(state, registry, q, target, *, observational=False):
             complete != {'binding': proof['binding'], 'state': 'complete'}):
         raise SyncError('native_destination_conflict')
     prior = validate(proof['binding'] | {k: q[k] for k in ('expected_watch_pid', 'expected_watch_birth')})
-    keys = ('account_id', 'expected_device_id', 'host_id', 'environment_id', 'setup_sha256',
-            'provider', 'native_id', 'registry_session_id')
-    if (prior['action'] != 'release' or any(prior[k] != q[k] for k in keys) or
+    keys = ('account_id', 'expected_device_id', 'setup_sha256', 'provider', 'native_id', 'registry_session_id')
+    # The retirement was written by this collector's own state for this same
+    # device and setup. A Host re-enrolled on this machine since then has a new
+    # host and environment; both change together, never only one.
+    host = ('host_id', 'environment_id')
+    same_host = all(prior[k] == q[k] for k in host)
+    reenrolled = all(prior[k] != q[k] for k in host)
+    if (prior['action'] != 'release' or any(prior[k] != q[k] for k in keys) or not (same_host or reenrolled) or
             prior['source_generation'] != old['generation'] or prior['snapshot_id'] != old.get('snapshot_id') or
             prior['request_sha256'] != old.get('standalone_request') or
             local.get('snapshot_id') != prior['snapshot_id']):
@@ -108,7 +113,9 @@ def inspect_retirement(state, registry, q, target, *, observational=False):
     receipt = handoff(registry, prior)
     if receipt['state'] != 'acquired':
         raise SyncError('native_destination_conflict')
-    probe(state, prior, observational=True) if observational else probe(state, prior)
+    # The stopped receipt is read from this machine's current Host.
+    current = prior | {k: q[k] for k in host}
+    probe(state, current, observational=True) if observational else probe(state, current)
     return dict(schema_version=1, binding=binding(q), retired=proof,
                 prior_receipt=receipt, target=str(target), acquired=None, plan=None, conflict=False)
 

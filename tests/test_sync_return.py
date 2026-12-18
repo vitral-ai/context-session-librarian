@@ -137,6 +137,23 @@ class ReturnTests(unittest.TestCase):
         self.assertTrue(self.calls)
         self.assertTrue(all(method == 'GET' for method, _, _ in self.calls))
 
+    def test_return_to_this_machine_after_its_host_reenrolled(self):
+        self.fixture()
+        self.q |= dict(host_id='host-' + 'f' * 16, environment_id=str(uuid.uuid4()))
+        value = returns.inspect_retirement(self.state, self, self.q, self.target)
+        self.assertEqual(value['retired']['binding'], writer.binding(self.old_q))
+        probed = self.probe.call_args.args[1]
+        self.assertEqual((probed['host_id'], probed['environment_id']), (self.q['host_id'], self.q['environment_id']))
+        for changed in (dict(host_id='host-' + 'e' * 16), dict(environment_id=str(uuid.uuid4()))):
+            with self.subTest(changed=changed):
+                q = self.old_q | dict(action='stage', request_id=self.q['request_id'], request_sha256=self.q['request_sha256'],
+                    snapshot_id=self.q['snapshot_id'], source_generation=2, source_device_id=self.q['source_device_id'],
+                    target_device_id=self.q['target_device_id'], cwd=self.q['cwd'], manifest_sha256=self.q['manifest_sha256']) | changed
+                q.pop('stopped_proof')
+                with self.assertRaises(SyncError) as refused:
+                    returns.inspect_retirement(self.state, self, q, self.target)
+                self.assertEqual(refused.exception.code, 'native_destination_conflict')
+
     def test_codex_return_and_exact_replay_archive_retired_bytes(self):
         self.fixture()
         self.assertEqual(writer.execute(self.state,self.q)['state'],'staged')
