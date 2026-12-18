@@ -99,6 +99,41 @@ class WindowsProviderCommandTests(unittest.TestCase):
             with self.assertRaisesRegex(TransferError, 'repair the native CLI installation'):
                 provider_argv(['codex', 'resume', 'fixture'])
 
+    def test_npm_package_native_image_needs_no_node(self):
+        # T68: a Windows machine with the npm packages but no Node on PATH.
+        import json
+        from csl_transfer import provider_argv
+        with tempfile.TemporaryDirectory() as temporary:
+            modules = Path(temporary) / 'node_modules'
+            codex = modules / '@openai' / 'codex'
+            native_pkg = codex / 'node_modules' / '@openai' / 'codex-win32-x64'
+            codex_exe = native_pkg / 'vendor' / 'x86_64-pc-windows-msvc' / 'bin' / 'codex.exe'
+            claude = modules / '@anthropic-ai' / 'claude-code'
+            claude_exe = claude / 'bin' / 'claude.exe'
+            for path in (codex_exe, claude_exe):
+                path.parent.mkdir(parents=True)
+                path.touch()
+            (codex / 'package.json').write_text(json.dumps({
+                'name': '@openai/codex', 'version': '0.172.0',
+                'optionalDependencies': {'@openai/codex-win32-x64': 'npm:@openai/codex@0.172.0-win32-x64'}}))
+            (native_pkg / 'package.json').write_text(json.dumps({'name': '@openai/codex', 'version': '0.172.0-win32-x64'}))
+            (claude / 'package.json').write_text(json.dumps({
+                'name': '@anthropic-ai/claude-code', 'bin': {'claude': 'bin/claude.exe'}}))
+            for provider, executable in (('codex', codex_exe), ('claude', claude_exe)):
+                shim = Path(temporary) / (provider + '.cmd')
+                with self.subTest(provider=provider), patch('csl_transfer.sys.platform', 'win32'), \
+                     patch('csl_transfer.platform.machine', return_value='AMD64'), \
+                     patch('csl_transfer.shutil.which', side_effect=lambda name: str(shim) if name == provider else None):
+                    self.assertEqual(provider_argv([provider, 'resume', 'id']), [str(executable), 'resume', 'id'])
+            # A platform package of another version is not trusted.
+            (native_pkg / 'package.json').write_text(json.dumps({'name': '@openai/codex', 'version': '0.171.0-win32-x64'}))
+            with patch('csl_transfer.sys.platform', 'win32'), \
+                 patch('csl_transfer.platform.machine', return_value='AMD64'), \
+                 patch('csl_transfer.shutil.which', side_effect=lambda name: str(Path(temporary) / 'codex.cmd') if name == 'codex' else None):
+                from csl_transfer import TransferError
+                with self.assertRaisesRegex(TransferError, 'repair the native CLI installation'):
+                    provider_argv(['codex', 'resume', 'id'])
+
     def test_windows_executable_uses_resolved_path(self):
         from csl_transfer import provider_argv
         executable = str(Path('fixture') / 'codex.exe')

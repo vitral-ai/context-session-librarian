@@ -7,6 +7,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import platform
 import re
 import shlex
 import shutil
@@ -100,6 +101,51 @@ def sandbox_open_args(path, open_args):
 
 
 
+def _package(directory):
+    try:
+        value = json.loads((directory / "package.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def npm_native_executable(modules, provider):
+    """The native image an npm-installed provider ships, as the Host runs it.
+
+    Node is then not needed (a machine may have the package but no Node on
+    PATH). Returns None when the package does not carry a native image.
+    """
+    machine = platform.machine().lower()
+    arch = {"amd64": "x64", "x86_64": "x64", "arm64": "arm64", "aarch64": "arm64"}.get(machine)
+    if provider == "claude":
+        root = modules / "@anthropic-ai" / "claude-code"
+        pkg = _package(root)
+        bin_ = pkg.get("bin") if pkg else None
+        if (pkg and pkg.get("name") == "@anthropic-ai/claude-code" and isinstance(bin_, dict)
+                and bin_.get("claude") == "bin/claude.exe" and (root / "bin" / "claude.exe").is_file()):
+            return root / "bin" / "claude.exe"
+        return None
+    if provider != "codex" or arch is None:
+        return None
+    root = modules / "@openai" / "codex"
+    pkg = _package(root)
+    if not pkg or pkg.get("name") != "@openai/codex" or not isinstance(pkg.get("version"), str):
+        return None
+    name, version = "@openai/codex-win32-" + arch, pkg["version"] + "-win32-" + arch
+    optional = pkg.get("optionalDependencies")
+    if not isinstance(optional, dict) or optional.get(name) != "npm:@openai/codex@" + version:
+        return None
+    target = {"x64": "x86_64-pc-windows-msvc", "arm64": "aarch64-pc-windows-msvc"}[arch]
+    for base in (root / "node_modules", modules):
+        directory = base.joinpath(*name.split("/"))
+        metadata = _package(directory)
+        executable = directory / "vendor" / target / "bin" / "codex.exe"
+        if (metadata and metadata.get("name") == "@openai/codex" and metadata.get("version") == version
+                and executable.is_file()):
+            return executable
+    return None
+
+
 def provider_argv(command):
     """Execute Windows npm providers through Node, preserving literal arguments.
 
@@ -114,6 +160,9 @@ def provider_argv(command):
     path = Path(executable)
     if path.suffix.lower() not in (".cmd", ".bat"):
         return [str(path), *command[1:]]
+    native = npm_native_executable(path.parent / "node_modules", command[0])
+    if native is not None:
+        return [str(native), *command[1:]]
     entries = {"codex": ("@openai", "codex", "bin", "codex.js"),
                "claude": ("@anthropic-ai", "claude-code", "cli.js")}
     entry = entries.get(command[0])
