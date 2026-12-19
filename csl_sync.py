@@ -143,6 +143,10 @@ def status_snapshot(state):
     busy = running
     running = busy and state.get('lock_action') in ('run', 'watch')
     result['collector'] = {'running': running, 'busy': busy}
+    from csl_sync_watch import WATCH_ERROR_REPEATS
+    watch_error = state.get('watch_error')
+    if isinstance(watch_error, dict) and watch_error.get('repeats', 0) >= WATCH_ERROR_REPEATS:
+        result['collector']['watch_error'] = watch_error
     from csl_sync_watch import watch_identity
     owner = watch_identity(state) if busy else None
     if owner is not None:
@@ -167,6 +171,10 @@ def print_status(result, *, verbose=False):
     print(f"Collector {'running' if running else 'stopped'}; {'paired' if result['paired'] else 'not paired'}; policy {result['policy']['selection']}.")
     print(f"{totals['synced']} synced, {totals['pending']} pending, {totals['excluded']} excluded; {totals['synced_bytes']}/{totals['planned_bytes']} bytes uploaded.")
     if result.get('last_error'): print('Last error: ' + result['last_error'])
+    if result['collector'].get('watch_error'):
+        fault = result['collector']['watch_error']
+        print(f"Collector retrying after a repeated error: {fault['error']}"
+              f"{' (' + fault['message'] + ')' if fault.get('message') else ''}, {fault['repeats']} times since {fault['since']}.")
     if result.get('last_error') == 'workload_text_format_refused':
         print('Upload refused: unsupported workload transcript schema or version; update the managed collector. Source files are unchanged.')
     recovery = result.get('recovery')
