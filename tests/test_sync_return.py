@@ -209,11 +209,37 @@ class ReturnTests(unittest.TestCase):
         self.assertEqual(self.posts(),[])
         self.assertEqual(read_fence('codex',self.q['native_id'])['state'],'released')
 
-    def test_changed_retired_bytes_refuse_before_acquire(self):
+    def test_changed_released_copy_is_replaced_and_kept_as_backup(self):
+        # R8-4: a released copy that changed after the release no longer blocks a
+        # return; the incoming version replaces it and the changed bytes are archived.
         self.fixture()
-        self.target.write_bytes(self.old_raw+b'{"changed":true}\n')
-        with self.assertRaisesRegex(SyncError,'native_destination_conflict'): writer.execute(self.state,self.q)
-        self.assertEqual(self.posts(),[])
+        changed = self.old_raw+b'{"changed":true}\n'
+        self.target.write_bytes(changed)
+        self.assertEqual(writer.execute(self.state,self.q)['state'],'staged')
+        self.assertEqual(self.target.read_bytes(),self.new_raw)
+        self.assertEqual((returns.return_path(self.state,self.q).parent/'archive'/'0').read_bytes(),changed)
+        self.assertEqual(read_fence('codex',self.q['native_id'])['state'],'active')
+        # An exact replay stays staged and keeps the backup.
+        self.assertEqual(writer.execute(self.state,self.q)['state'],'staged')
+        self.assertEqual((returns.return_path(self.state,self.q).parent/'archive'/'0').read_bytes(),changed)
+
+    def test_return_after_a_sign_in_reset_the_checkpoints(self):
+        # R8-4: sign-in resets checkpoints; a released conversation keeps its snapshot.
+        self.fixture()
+        self.state.reset_checkpoints()
+        self.assertEqual(self.state.session('codex',self.q['native_id'])['snapshot_id'],self.old_q['snapshot_id'])
+        self.assertEqual(writer.execute(self.state,self.q)['state'],'staged')
+        self.assertEqual(self.target.read_bytes(),self.new_raw)
+
+    def test_return_after_an_older_sign_in_wiped_the_snapshot(self):
+        # Machines signed in before the fix lost the local snapshot id; the released
+        # writer record still pins the same snapshot, so the return goes ahead.
+        self.fixture()
+        local = self.state.session('codex',self.q['native_id'])
+        self.state.save_session('codex',self.q['native_id'],
+                                {'files':{}, 'view':{}, 'status':'pending', 'writer':local['writer']})
+        self.assertEqual(writer.execute(self.state,self.q)['state'],'staged')
+        self.assertEqual(self.target.read_bytes(),self.new_raw)
 
     def test_stopped_proof_refusal_precedes_acquire(self):
         self.fixture()

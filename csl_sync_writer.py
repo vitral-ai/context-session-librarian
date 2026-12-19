@@ -58,6 +58,16 @@ def check_fence(state, provider, identifier, *, uploading=False):
     return value
 
 
+def released_here(state, provider, identifier):
+    """This profile released the conversation to another device (a move)."""
+    try:
+        value = read_fence(provider, identifier)
+    except SyncError:
+        return False
+    return bool(value and value['state'] == 'released' and value.get('binding') == profile_binding(state)
+                and (state.session(provider, identifier).get('writer') or {}).get('state') == 'released')
+
+
 def native_id(value):
     if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', value):
         raise SyncError('invalid_native_id')
