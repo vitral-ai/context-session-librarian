@@ -181,7 +181,8 @@ def status_snapshot(state):
     rows = result['sessions']
     included = [row for row in rows if row['selected']]
     result['totals'] = dict(selected=len(included), synced=sum(row['status'] == 'synced' for row in included),
-                            pending=sum(row['status'] != 'synced' for row in included),
+                            pending=sum(row['status'] not in ('synced', 'moved') for row in included),
+                            moved=sum(row['status'] == 'moved' for row in included),
                             excluded=state.db.execute('SELECT COUNT(*) FROM selections WHERE included=0').fetchone()[0],
                             synced_bytes=sum(row['synced_bytes'] for row in included),
                             planned_bytes=sum(row['planned_bytes'] for row in included))
@@ -196,7 +197,8 @@ def print_status(result, *, verbose=False):
     totals = result['totals']
     running = result['collector']['running']
     print(f"Collector {'running' if running else 'stopped'}; {'paired' if result['paired'] else 'not paired'}; policy {result['policy']['selection']}.")
-    print(f"{totals['synced']} synced, {totals['pending']} pending, {totals['excluded']} excluded; {totals['synced_bytes']}/{totals['planned_bytes']} bytes uploaded.")
+    moved = f", {totals['moved']} moved to another machine" if totals.get('moved') else ''
+    print(f"{totals['synced']} synced, {totals['pending']} pending{moved}, {totals['excluded']} excluded; {totals['synced_bytes']}/{totals['planned_bytes']} bytes uploaded.")
     if result.get('last_error'): print('Last error: ' + result['last_error'])
     if result['collector'].get('watch_error'):
         fault = result['collector']['watch_error']
@@ -210,6 +212,10 @@ def print_status(result, *, verbose=False):
         if recovery.get('instructions'): print(recovery['instructions'])
     if verbose:
         for row in result['sessions']:
+            if row['status'] == 'moved':
+                where = f" (device {row['moved_to'][:8]})" if row.get('moved_to') else ''
+                print(f"{row['provider']} {row['native_id']} moved to another machine{where}")
+                continue
             print(f"{row['provider']} {row['native_id']} {row['status']} {row['last_error'] or ''}")
     if running:
         print('You can close this status view; the collector continues running.')
