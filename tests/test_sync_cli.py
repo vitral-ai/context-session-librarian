@@ -197,6 +197,20 @@ class CLITests(unittest.TestCase):
             self.assertEqual(stopped.exception.code,130);self.assertEqual(worker.call_count,2)
         self.assertIn('pass_failed',err.getvalue())
 
+    def test_a_lock_that_stays_busy_shows_in_status(self):
+        # A busy lock that never clears must not loop silently: after a few
+        # failed passes in a row, status names it (and doctor reads it).
+        s=State(self.home);s.set('settings',{'enabled':True,'endpoint':'http://127.0.0.1:1','token_endpoint':'http://127.0.0.1:1/token','client_id':'fake'});s.close()
+        private_json(self.home/'credentials.json',{'access_token':'fixture-access','refresh_token':'fixture-refresh','refresh_state':'ready','expires_at':time.time()+600})
+        args=argparse.Namespace(sync_home=self.home,sync_action='watch',all=False,days=30,providers=None,interval=2)
+        busy=(2,'','{"state":"stopped","error":"collector_busy","retryable":false}',123)
+        with patch('csl_sync_cache.CachedProviders'),patch('csl_sync_watch.run_pass',return_value=busy),patch('csl_sync_watch.time.sleep',side_effect=[None]*14+[KeyboardInterrupt]):
+            with redirect_stdout(io.StringIO()),redirect_stderr(io.StringIO()),self.assertRaises(SystemExit):command(args,None)
+        state=State(self.home)
+        try: fault=status_snapshot(state)['collector'].get('watch_error')
+        finally: state.close()
+        self.assertEqual(fault['error'],'collector_busy');self.assertGreaterEqual(fault['repeats'],3)
+
     def test_watch_survives_a_file_error_between_passes(self):
         # A file renamed while the watch re-lists provider files after a pass
         # must not stop the service (T99): it records the error and retries.
