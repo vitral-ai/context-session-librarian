@@ -122,10 +122,17 @@ def inspect_retirement(state, registry, q, target, *, observational=False):
     files = inventory(q['provider'], q['native_id'])
     if not any(f['path'] == str(target) and f['file_key'] == 'main' for f in files):
         raise SyncError('native_destination_conflict')
-    # R8-4: the released copy changed after the release (it is no longer this
-    # device's to write, so nothing uploads it). The incoming version replaces
-    # it; publish() archives these exact current bytes first, so nothing is lost.
+    # R8-4: a released copy whose conversation records are unchanged but whose
+    # other files changed (metadata) is replaced; publish() archives the current
+    # bytes first. New turns written to the released copy are real divergence:
+    # refuse, so the user keeps them and Fork stays the way out.
     diverged = files != proof['files']
+    if diverged:
+        def records(items):
+            return {f['relative_path']: (f['bytes'], f['sha256']) for f in items
+                    if f['role'] in ('transcript', 'subagent')}
+        if records(files) != records(proof['files']):
+            raise SyncError('native_destination_conflict')
     # The old immutable acquired receipt proves that this release really retired
     # the writer. It does not substitute for the member ancestry checks below.
     receipt = handoff(registry, prior)

@@ -191,12 +191,10 @@ class PreflightTests(unittest.TestCase):
         self.assertTrue(stopped.call_args.kwargs['observational'])
         self.assertEqual({str(p.relative_to(fixture.root)):p.read_bytes() for p in fixture.root.rglob('*') if p.is_file()}, before)
         self.assertFalse(any(call[0]=='POST' for call in fixture.calls if call[1].endswith('/acquire')))
-        # R8-4: a released copy that changed after the release is still a return
-        # (the incoming version replaces it; the changed copy is archived first).
         fixture.target.write_bytes(fixture.old_raw+b'{}\n')
-        with patch.object(writer,'probe'):
-            status, _ = preflight.eligibility(fixture.state, fixture, q)
-        self.assertEqual(status, 'eligible_return')
+        with self.assertRaises(SyncError) as error:
+            preflight.eligibility(fixture.state, fixture, q)
+        self.assertEqual(error.exception.code, 'native_destination_conflict')
 
 
 class SourceReleaseEvidenceTests(unittest.TestCase):
