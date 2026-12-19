@@ -148,3 +148,46 @@ class PullTests(unittest.TestCase):
 
 
 if __name__ == '__main__': unittest.main()
+
+
+class PullRetryTests(unittest.TestCase):
+    """Fork's download waits out a brief outage instead of failing at once."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='csl-pull-retry-'); self.root = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+
+    def registry(self, failures):
+        class Flaky:
+            calls = 0
+            def download(self, path, sink, limit):
+                Flaky.calls += 1
+                if failures:
+                    raise failures.pop(0)
+                body = package(); sink.write(body); return len(body)
+        return Flaky()
+
+    def test_retryable_outage_is_retried_until_the_download_succeeds(self):
+        from unittest import mock
+        registry = self.registry([SyncError('unavailable', retryable=True), SyncError('collector_busy')])
+        with mock.patch('csl_sync.time.sleep') as slept, mock.patch('sys.stderr', new_callable=io.StringIO) as err:
+            result = pull(registry, 'sess-a', self.root / 'out')
+        self.assertEqual((type(registry).calls, [c.args[0] for c in slept.call_args_list]), (3, [1, 2]))
+        self.assertEqual(err.getvalue().splitlines(), ['Waiting for Vitral... retry 1 of 6', 'Waiting for Vitral… retry 2 of 6'])
+        self.assertTrue(Path(result['path']).read_bytes().startswith(b'PK'))
+        self.assertEqual([p.name for p in (self.root / 'out').iterdir()], ['sess-a.zip'])
+
+    def test_refusals_are_not_retried(self):
+        from unittest import mock
+        registry = self.registry([SyncError('not_found')])
+        with mock.patch('csl_sync.time.sleep') as slept, self.assertRaises(SyncError) as raised:
+            pull(registry, 'sess-a', self.root / 'out')
+        self.assertEqual((raised.exception.code, type(registry).calls, slept.call_count), ('not_found', 1, 0))
+
+    def test_a_long_outage_still_fails_after_the_backoff(self):
+        from unittest import mock
+        from csl_sync import PULL_RETRY_DELAYS
+        registry = self.registry([SyncError('unavailable', retryable=True)] * (len(PULL_RETRY_DELAYS) + 1))
+        with mock.patch('csl_sync.time.sleep'), self.assertRaises(SyncError) as raised:
+            pull(registry, 'sess-a', self.root / 'out')
+        self.assertEqual((raised.exception.code, type(registry).calls), ('unavailable', len(PULL_RETRY_DELAYS) + 1))
+        self.assertEqual(list((self.root / 'out').glob('*')), [])

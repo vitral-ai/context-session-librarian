@@ -576,24 +576,10 @@ def output_directory(path):
     return path
 
 
-def pull(registry, session_id, out_dir):
-    """Fetch one package the signed-in account owns into a private file.
+PULL_RETRY_DELAYS = (1, 2, 4, 8, 16, 16)
 
-    The registry derives the owner from this device's own token, so another
-    account's session id is not_found. Nothing is written for a refused request.
-    """
-    if SESSION_ID.fullmatch(session_id) is None:
-        raise SyncError('invalid_session_id')
-    directory = output_directory(out_dir)
-    filename = session_id + '.zip'
-    if WINDOWS and (filename != filename.lower() or os.path.isreserved(filename)):
-        # '%' separates opaque names from the lowercase canonical registry IDs.
-        filename = 'session%' + hashlib.sha256(session_id.encode('ascii')).hexdigest() + '.zip'
-    target = directory / filename
-    # The same session can be resumed again (or retried after a failed import): replace
-    # a previous pull of it atomically, but never follow a symlink or replace a non-file.
-    if reparse(target) or (target.exists() and not target.is_file()):
-        raise SyncError('unsafe_output_file')
+
+def _pull_once(registry, session_id, directory, target):
     fd, temporary = tempfile.mkstemp(prefix='.pull-', suffix='.part', dir=directory)
     try:
         protect_fd(fd)
@@ -614,6 +600,41 @@ def pull(registry, session_id, out_dir):
     finally:
         if fd is not None: os.close(fd)
         if temporary is not None: os.unlink(temporary)
+    return size, digest
+
+
+def pull(registry, session_id, out_dir):
+    """Fetch one package the signed-in account owns into a private file.
+
+    The registry derives the owner from this device's own token, so another
+    account's session id is not_found. Nothing is written for a refused request.
+    """
+    if SESSION_ID.fullmatch(session_id) is None:
+        raise SyncError('invalid_session_id')
+    directory = output_directory(out_dir)
+    filename = session_id + '.zip'
+    if WINDOWS and (filename != filename.lower() or os.path.isreserved(filename)):
+        # '%' separates opaque names from the lowercase canonical registry IDs.
+        filename = 'session%' + hashlib.sha256(session_id.encode('ascii')).hexdigest() + '.zip'
+    target = directory / filename
+    # The same session can be resumed again (or retried after a failed import): replace
+    # a previous pull of it atomically, but never follow a symlink or replace a non-file.
+    if reparse(target) or (target.exists() and not target.is_file()):
+        raise SyncError('unsafe_output_file')
+    # A brief outage (a backend restart, a busy sign-in lock) must not fail a
+    # Fork: the download is a read, so it is retried with backoff (~47 s).
+    delays = list(PULL_RETRY_DELAYS)
+    while True:
+        try:
+            size, digest = _pull_once(registry, session_id, directory, target)
+            break
+        except SyncError as error:
+            if not (error.retryable or error.code == 'collector_busy') or not delays:
+                raise
+            delay = delays.pop(0)
+            attempt = len(PULL_RETRY_DELAYS) - len(delays)
+            print(f'Waiting for Vitral... retry {attempt} of {len(PULL_RETRY_DELAYS)}', file=sys.stderr, flush=True)
+            time.sleep(delay)
     return {'session_id': session_id, 'path': str(target), 'bytes': size, 'sha256': digest.hexdigest()}
 
 
