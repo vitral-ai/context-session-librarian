@@ -309,6 +309,13 @@ class Collector:
                                     'status': 'deferred', 'reason': 'pass_budget'})
                 except Exception as error:
                     code = getattr(error, 'code', 'sync_failed')
+                    if code == 'writer_fenced' and provider in ('codex', 'claude'):
+                        from csl_sync_writer import released_here
+                        if released_here(self.state, provider, native_id):
+                            # R8-4: this device released the conversation in a move;
+                            # not uploading it is correct, not a failed pass.
+                            results.append({'provider': provider, 'native_id': safe_id(native_id), 'status': 'released'})
+                            continue
                     local = self.state.session(provider, native_id)
                     # Lock contention did not start a sync or invalidate its last checkpoint.
                     # Resume still independently checks current native bytes against it.

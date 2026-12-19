@@ -219,6 +219,10 @@ class State:
                 data = {'files': {}, 'view': {}, 'status': 'pending'}
                 # Authorization changes must never erase a pending/released writer fence.
                 if 'writer' in previous: data['writer'] = previous['writer']
+                # A conversation released in a move keeps the snapshot its release
+                # proof names: a return compares it, and nothing re-uploads it (R8-4).
+                if (previous.get('writer') or {}).get('state') == 'released' and previous.get('snapshot_id'):
+                    data['snapshot_id'] = previous['snapshot_id']
                 self.db.execute('UPDATE sessions SET data=? WHERE provider=? AND native_id=?',
                                 (json.dumps(data), provider, native_id))
 

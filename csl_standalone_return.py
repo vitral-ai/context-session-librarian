@@ -114,12 +114,25 @@ def inspect_retirement(state, registry, q, target, *, observational=False):
     if (prior['action'] != 'release' or any(prior[k] != q[k] for k in keys) or not (same_host or reenrolled) or
             prior['source_generation'] != old['generation'] or prior['snapshot_id'] != old.get('snapshot_id') or
             prior['request_sha256'] != old.get('standalone_request') or
-            local.get('snapshot_id') != prior['snapshot_id']):
+            # A sign-in before R8-4's fix reset the local copy of the snapshot id;
+            # the released writer record above still pins the same snapshot.
+            local.get('snapshot_id') not in (None, prior['snapshot_id'])):
         raise SyncError('native_destination_conflict')
     manifest_entry(prior, proof['manifest'])
     files = inventory(q['provider'], q['native_id'])
-    if files != proof['files'] or not any(f['path'] == str(target) and f['file_key'] == 'main' for f in files):
+    if not any(f['path'] == str(target) and f['file_key'] == 'main' for f in files):
         raise SyncError('native_destination_conflict')
+    # R8-4: a released copy whose conversation records are unchanged but whose
+    # other files changed (metadata) is replaced; publish() archives the current
+    # bytes first. New turns written to the released copy are real divergence:
+    # refuse, so the user keeps them and Fork stays the way out.
+    diverged = files != proof['files']
+    if diverged:
+        def records(items):
+            return {f['relative_path']: (f['bytes'], f['sha256']) for f in items
+                    if f['role'] in ('transcript', 'subagent')}
+        if records(files) != records(proof['files']):
+            raise SyncError('native_destination_conflict')
     # The old immutable acquired receipt proves that this release really retired
     # the writer. It does not substitute for the member ancestry checks below.
     receipt = handoff(registry, prior)
@@ -127,8 +140,11 @@ def inspect_retirement(state, registry, q, target, *, observational=False):
         raise SyncError('native_destination_conflict')
     current = stopped_receipt_binding(prior, q)
     probe(state, current, observational=True) if observational else probe(state, current)
-    return dict(schema_version=1, binding=binding(q), retired=proof,
-                prior_receipt=receipt, target=str(target), acquired=None, plan=None, conflict=False)
+    value = dict(schema_version=1, binding=binding(q), retired=proof | {'files': files} if diverged else proof,
+                 prior_receipt=receipt, target=str(target), acquired=None, plan=None, conflict=False)
+    if diverged:
+        value['diverged'] = True
+    return value
 
 
 def prepare(state, registry, q, target):
@@ -141,8 +157,9 @@ def prepare(state, registry, q, target):
 def load(state, q):
     from csl_standalone_writer import binding
     value = read_private_json(return_path(state, q))
-    if value is not None and (set(value) != {'schema_version', 'binding', 'retired', 'prior_receipt',
-                                            'target', 'acquired', 'plan', 'conflict'} or
+    if value is not None and (set(value) - {'diverged'} != {'schema_version', 'binding', 'retired', 'prior_receipt',
+                                                          'target', 'acquired', 'plan', 'conflict'} or
+                              value.get('diverged', True) is not True or
                               value['schema_version'] != 1 or value['binding'] != binding(q)):
         raise SyncError('writer_request_conflict')
     return value
@@ -241,6 +258,8 @@ def validate_plan(state, q, value, entry, plans):
         new = by_path.get(old['path'])
         if new is None or not same_bytes(Path(old['path']), old['sha256']):
             conflict(state, q, value)
+        if value.get('diverged'):
+            continue  # Replaced wholesale; publish() archives the changed copy.
         if old['mode'] == 'append' and old['role'] in ('transcript', 'subagent'):
             if item['bytes'] < old['bytes']:
                 conflict(state, q, value)
