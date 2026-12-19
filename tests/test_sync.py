@@ -259,4 +259,34 @@ class SyncTests(unittest.TestCase):
         finally:other.close()
 
 
+
+
+class StagedSnapshotTests(unittest.TestCase):
+    """F5: a sync pass right after a standalone stage must not replace the staged snapshot."""
+    setUp, tearDown, run_pass, data = SyncTests.setUp, SyncTests.tearDown, SyncTests.run_pass, SyncTests.data
+
+    def stage(self):
+        from csl_standalone_writer import record_staged
+        self.source.write_bytes(b'one\ntwo\n')
+        with patch('csl_sync_providers.raw_files', self.provider.raw_files):
+            record_staged(self.state, 'codex', 'fake-session', 'staged-snapshot')
+        self.assertEqual(self.state.session('codex', 'fake-session')['staged']['snapshot_id'], 'staged-snapshot')
+
+    def test_pass_right_after_stage_uploads_nothing(self):
+        self.stage()
+        result = self.run_pass()
+        self.assertEqual(self.peer.writes, [])
+        self.assertNotIn('sessions/codex/fake-session', self.peer.sessions)
+        self.assertEqual(result['synced'], 1)
+        self.assertIn('staged', self.state.session('codex', 'fake-session'))
+
+    def test_first_provider_write_after_stage_uploads_and_clears_the_record(self):
+        self.stage()
+        self.run_pass()
+        self.source.write_bytes(b'one\ntwo\nthree\n')
+        self.run_pass()
+        self.assertEqual(self.data(), b'one\ntwo\nthree\n')
+        self.assertNotIn('staged', self.state.session('codex', 'fake-session'))
+
+
 if __name__=='__main__':unittest.main()

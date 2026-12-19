@@ -271,6 +271,23 @@ class Collector:
                             self.state.save_session(provider, native_id, local)
                         results.append({'provider': provider, 'native_id': safe_id(native_id), 'status': 'synced', 'unchanged': True})
                         continue
+                    staged = local.get('staged') if provider in ('codex', 'claude') else None
+                    if isinstance(staged, dict):
+                        # A standalone stage installed the Registry snapshot itself.
+                        # Until the provider writes, uploading it again would only
+                        # replace that snapshot with an identical new one.
+                        try:
+                            current = {f['file_key']: f['sha256'] for f in self.providers.raw_files(provider, native_id)}
+                        except Exception:
+                            current = None
+                        if current is not None and current == staged.get('files'):
+                            from csl_sync_writer import write_headers
+                            with sync_native_lock(provider, native_id):
+                                write_headers(self.state, provider, native_id, self.registry)
+                            results.append({'provider': provider, 'native_id': safe_id(native_id), 'status': 'synced', 'unchanged': True})
+                            continue
+                        local.pop('staged', None)
+                        self.state.save_session(provider, native_id, local)
                     if getattr(self.providers, 'unchanged', lambda *a: False)(provider, native_id, local):
                         if provider in ('codex', 'claude'):
                             from csl_sync_writer import write_headers
@@ -578,6 +595,7 @@ class Collector:
                 callback = getattr(self.registry, 'view_acknowledged', None)
                 if callback is not None: callback(path, local['view'])
             local.update(status='synced', last_synced_at=now(), last_error=None)
+            local.pop('staged', None)
             local['verified_cache'] = getattr(self.providers, 'verified_cache', lambda *a: None)(provider, native_id)
             self.state.save_session(provider, native_id, local)
             if writer_headers and self.on_writer_synced is not None:

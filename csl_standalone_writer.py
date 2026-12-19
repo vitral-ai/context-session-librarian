@@ -651,3 +651,21 @@ def stage(state, registry, q, journal, intent, previous):
                 flush_directory(destination.parent)
         Writer(state, registry).published(q['provider'], q['native_id'])
         state.select(q['provider'], q['native_id'], True)
+        record_staged(state, q['provider'], q['native_id'], q['snapshot_id'])
+
+
+def record_staged(state, provider, native_id, snapshot_id):
+    """The staged bytes are the Registry snapshot the Host will verify.
+
+    Record their exact inventory so a sync pass before the provider writes
+    does not upload them again as a new snapshot. Best effort: without the
+    record the next pass uploads as before.
+    """
+    from csl_sync_providers import ProviderError, raw_files
+    try:
+        files = {f['file_key']: f['sha256'] for f in raw_files(provider, native_id)}
+    except (ProviderError, OSError):
+        return
+    current = state.session(provider, native_id)
+    current['staged'] = {'snapshot_id': snapshot_id, 'files': files}
+    state.save_session(provider, native_id, current)
