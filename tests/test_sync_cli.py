@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -11,7 +12,8 @@ import time
 import unittest
 from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from csl_sync import status_snapshot, command, configure_choice
+import csl_sync
+from csl_sync import status_snapshot, command, configure_choice, collector_launcher, sign_in_retry_command
 from csl_sync_state import State, SyncError, private_json
 from csl_sync_state import exclusive
 from csl_sync_watch import process_birth, watch_owner
@@ -95,12 +97,29 @@ class CLITests(unittest.TestCase):
         self.assertFalse(status['paired'])
         recovery = status['recovery']
         self.assertEqual(recovery['reason'], 'refresh_outcome_unknown')
-        self.assertEqual(recovery['argv'][:5], ['csl', 'sync', '--home', str(self.home), 'sign-in'])
+        entry = str(Path(csl_sync.__file__).resolve().with_name('csl'))
+        self.assertEqual(recovery['argv'][:7], [sys.executable, '-E', entry, 'sync', '--home', str(self.home), 'sign-in'])
         self.assertIn('https://registry.example.test/v1', recovery['argv'])
         human = self.cli('status')
-        self.assertIn('Sign in again: csl sync --home', human.stdout)
+        self.assertIn('Sign in again: ' + shlex.join([sys.executable, '-E', entry, 'sync', '--home']), human.stdout)
         self.assertEqual(credentials.read_bytes(), before)
         self.assertNotIn('PRIVATE_', result.stdout + result.stderr + human.stdout + human.stderr)
+
+    def test_launcher_names_runtime_unless_this_csl_is_on_path(self):
+        entry = Path(csl_sync.__file__).resolve().with_name('csl')
+        with patch('csl_sync.shutil.which', return_value=None):
+            self.assertEqual(collector_launcher(), [sys.executable, '-E', str(entry)])
+        with patch('csl_sync.shutil.which', return_value=str(entry)):
+            self.assertEqual(collector_launcher(), ['csl'])
+        with patch('csl_sync.shutil.which', return_value='/elsewhere/csl'):
+            self.assertEqual(collector_launcher()[2], str(entry))
+        with patch('csl_sync.shutil.which', return_value=None), \
+                patch('csl_sync.sys.executable', r'C:\Users\A B\py\pythonw.exe'):
+            launcher = collector_launcher()
+        self.assertEqual(launcher[0], r'C:\Users\A B\py\python.exe')
+        # PowerShell runs a quoted path only with the call operator.
+        command = sign_in_retry_command([r'C:\Users\A B\py\python.exe', '-E', r"C:\it's\csl", 'sync'], windows=True)
+        self.assertEqual(command, "& 'C:\\Users\\A B\\py\\python.exe' '-E' 'C:\\it''s\\csl' 'sync'")
 
     def test_status_error_does_not_replace_collector_diagnostic(self):
         state = State(self.home)

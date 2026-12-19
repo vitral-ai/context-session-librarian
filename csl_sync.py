@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import re
 import shlex
-import subprocess
+import shutil
 import sqlite3
 import stat
 import sys
@@ -95,6 +95,21 @@ def reuse_sign_in(state, args):
     return True
 
 
+def collector_launcher():
+    """Argv prefix that starts this collector exactly as typed in a normal terminal."""
+    entry = Path(__file__).resolve().with_name('csl')
+    found = shutil.which('csl')
+    if found and Path(found).resolve() == entry:
+        return ['csl']
+    # Guided setups do not put csl on PATH (and Windows cannot run the
+    # extensionless entry), so name the private runtime and entry point.
+    runtime = sys.executable
+    if runtime.lower().endswith('pythonw.exe'):
+        # A windowless runtime would hide the device code from the user.
+        runtime = runtime[:-len('pythonw.exe')] + 'python.exe'
+    return [runtime, '-E', str(entry)]
+
+
 def recovery_action(state, settings, authentication):
     reason = state.get('last_error')
     auth_state = authentication.get('state')
@@ -105,7 +120,7 @@ def recovery_action(state, settings, authentication):
     keys = ('endpoint', 'discovery_url', 'client_id')
     if not all(isinstance(settings.get(key), str) and settings[key] for key in keys):
         return {'reason': reason, 'command': None, 'argv': None}
-    argv = ['csl', 'sync', '--home', str(state.root), 'sign-in']
+    argv = collector_launcher() + ['sync', '--home', str(state.root), 'sign-in']
     for key in keys + ('scope', 'audience', 'label', 'kind', 'environment'):
         value = settings.get(key)
         if value:
@@ -125,7 +140,7 @@ def recovery_action(state, settings, authentication):
     if 'manual_browser' not in settings or 'callback_port' not in settings:
         instructions = 'On a headless host, add --manual-browser --callback-port PORT and forward that loopback port to your browser.'
     return dict(reason=reason, argv=argv, instructions=instructions,
-                command=subprocess.list2cmdline(argv) if os.name == 'nt' else shlex.join(argv))
+                command=sign_in_retry_command(argv))
 
 
 def status_snapshot(state):
@@ -478,9 +493,7 @@ def command(args, csl):
         if state is not None and not workspace and args.sync_action not in ('status', 'attest-installation', 'recover-connect-enrollment', 'standalone-writer', 'bind-host-environment'): state.set('last_error', error.code)
         if args.sync_action == 'sign-in' and error.code == 'sign_in_timeout' and state is not None:
             recovery = recovery_action(state, state.get('settings', {}), {'state': 'signed_out'})
-            # Guided setup may invoke the checkout directly without installing csl on PATH.
-            retry = [sys.executable, '-E', str(Path(__file__).resolve().with_name('csl'))] + recovery['argv'][1:]
-            retry += ['--sign-in-timeout', str(getattr(args, 'sign_in_timeout', 180))]
+            retry = recovery['argv'] + ['--sign-in-timeout', str(getattr(args, 'sign_in_timeout', 180))]
             retry_command = sign_in_retry_command(retry)
             print("sign_in_timeout: the code expired or wasn't approved; run " + retry_command + ' to try again',
                   file=sys.stderr, flush=True)
