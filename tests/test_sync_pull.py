@@ -172,7 +172,7 @@ class PullRetryTests(unittest.TestCase):
         with mock.patch('csl_sync.time.sleep') as slept, mock.patch('sys.stderr', new_callable=io.StringIO) as err:
             result = pull(registry, 'sess-a', self.root / 'out')
         self.assertEqual((type(registry).calls, [c.args[0] for c in slept.call_args_list]), (3, [1, 2]))
-        self.assertEqual(err.getvalue().splitlines(), ['Waiting for Vitral... retry 1 of 6', 'Waiting for Vitral… retry 2 of 6'])
+        self.assertEqual(err.getvalue().splitlines(), ['Waiting for Vitral... retry 1 of 6', 'Waiting for Vitral... retry 2 of 6'])
         self.assertTrue(Path(result['path']).read_bytes().startswith(b'PK'))
         self.assertEqual([p.name for p in (self.root / 'out').iterdir()], ['sess-a.zip'])
 
