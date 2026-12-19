@@ -102,6 +102,23 @@ class CLITests(unittest.TestCase):
         self.assertEqual(credentials.read_bytes(), before)
         self.assertNotIn('PRIVATE_', result.stdout + result.stderr + human.stdout + human.stderr)
 
+    def test_status_shows_a_released_conversation_as_moved(self):
+        state = State(self.home)
+        self.addCleanup(state.close)
+        moved = '11111111-1111-4111-8111-111111111111'
+        state.save_session('claude', moved, {'files': {}, 'status': 'error', 'last_error': 'writer_fenced',
+                           'writer': {'state': 'released', 'moved_to': '22222222-2222-4222-8222-222222222222'}})
+        state.save_session('claude', '33333333-3333-4333-8333-333333333333', {'files': {}, 'status': 'synced'})
+        result = json.loads(self.cli('status', '--json').stdout)
+        row = next(r for r in result['sessions'] if r['native_id'].startswith('11111111'))
+        self.assertEqual((row['status'], row['last_error'], row['moved_to']),
+                         ('moved', None, '22222222-2222-4222-8222-222222222222'))
+        self.assertEqual((result['totals']['moved'], result['totals']['pending']), (1, 0))
+        human = self.cli('status', '--verbose').stdout
+        self.assertIn('1 moved to another machine', human)
+        self.assertIn('moved to another machine (device 22222222)', human)
+        self.assertNotIn('writer_fenced', human)
+
     def test_status_error_does_not_replace_collector_diagnostic(self):
         state = State(self.home)
         self.addCleanup(state.close)

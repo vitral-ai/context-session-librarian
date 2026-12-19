@@ -530,7 +530,7 @@ def execute(state, q):
                 except SyncError as error:
                     if error.status != 404: raise
                     receipt = handoff(registry, q, 'release')
-                record_writer(state, q, 'released', q['source_generation'])
+                record_writer(state, q, 'released', q['source_generation'], moved_to=q['target_device_id'])
         private_json(path, {'binding': intent, 'state': 'complete'}, durable=True)
         result = verify_completed(state, registry, q)
         if q['action'] == 'stage':
