@@ -11,7 +11,7 @@ import sys
 import time
 
 from csl_sync_fs import WINDOWS, try_lock
-from csl_sync_state import SyncError, exclusive, startup_lock
+from csl_sync_state import SyncError, exclusive, now, startup_lock
 
 LOCK_ENV = 'CSL_SYNC_PASS_LOCK_FD'
 WATCH_TERMINAL_EXIT = 78
@@ -218,7 +218,10 @@ def pass_error(stderr):
             continue
         code = value.get('error')
         if isinstance(code, str) and re.fullmatch(r'[a-z0-9_]{1,64}', code):
-            terminal = code in AUTH_ERRORS or (value.get('state') == 'stopped' and value.get('retryable') is False)
+            # A pass that found the lock briefly busy (another csl command, a
+            # writer stage) stopped only itself: retry it, never stop the watch.
+            terminal = code != 'collector_busy' and (
+                code in AUTH_ERRORS or (value.get('state') == 'stopped' and value.get('retryable') is False))
             return code, terminal
     return None, False
 
@@ -257,13 +260,18 @@ def watch_error_message(error):
 def record_watch_error(state, error):
     """Record an error that escaped a watch round and how often it repeated in
     a row, so status reports a fault that retrying does not clear."""
-    detail = 'watch_' + type(error).__name__.lower()[:58]
-    record = {'error': detail, 'message': watch_error_message(error), 'repeats': 1, 'since': None}
+    return record_watch_fault(state, 'watch_' + type(error).__name__.lower()[:58], watch_error_message(error))
+
+
+def record_watch_fault(state, detail, message):
+    """Count a fault that repeats round after round: an escaped error or a
+    failed pass (a lock that stays busy). Status shows it after a few."""
+    record = {'error': detail, 'message': message, 'repeats': 1, 'since': None}
     try:
         previous = state.get('watch_error')
         if isinstance(previous, dict) and previous.get('error') == detail and previous.get('message') == record['message']:
             record.update(repeats=int(previous.get('repeats', 0)) + 1, since=previous.get('since'))
-        record['since'] = record['since'] or time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        record['since'] = record['since'] or now()
         state.set('watch_error', record)
         state.set('last_error', detail)
     except (OSError, ValueError, sqlite3.Error):
@@ -318,7 +326,7 @@ def watch(args, state, hints):
                                  'exit_code': 128 + number if number else code,
                                  'signal_number': number, 'signal': signal.Signals(number).name if number else None,
                                  'error': detail, 'retry_in_seconds': backoff}
-                        state.set('last_error', detail or ('pass_signal_' + str(number) if number else 'pass_failed'))
+                        record_watch_fault(state, detail or ('pass_signal_' + str(number) if number else 'pass_failed'), None)
                         print(json.dumps(event), file=sys.stderr, flush=True)
                         # A failed pass must not make mutation requests wait behind
                         # the entire crash backoff. No worker overlaps a pass.
