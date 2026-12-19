@@ -107,8 +107,9 @@ class RefreshTransportTests(unittest.TestCase):
         self.tokens.config['refresh_replay_grace_seconds'] = 30
         ambiguous = SyncError('registry_unavailable', retryable=True)
         with patch.object(self.tokens, '_exchange', side_effect=[ambiguous, RequestNotSent()]):
-            with self.assertRaisesRegex(SyncError, 'refresh_outcome_unknown'):
+            with self.assertRaisesRegex(SyncError, 'refresh_pending') as raised:
                 self.tokens.access_token()
+        self.assertTrue(raised.exception.retryable)
         value = read_private_json(self.tokens.path)
         self.assertEqual(value['refresh_state'], 'inflight')
         self.assertTrue(value['replay_attempted'])
@@ -118,7 +119,7 @@ class RefreshTransportTests(unittest.TestCase):
         private_json(self.tokens.path, {**self.original, 'refresh_state': 'inflight',
             'refresh_started_at': self.tokens.clock(), 'replay_attempted': False})
         with patch.object(self.tokens, '_exchange', side_effect=RequestNotSent()):
-            with self.assertRaisesRegex(SyncError, 'refresh_outcome_unknown'):
+            with self.assertRaisesRegex(SyncError, 'refresh_pending'):
                 self.tokens.access_token()
         self.assertEqual(read_private_json(self.tokens.path)['refresh_state'], 'inflight')
 
