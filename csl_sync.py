@@ -128,10 +128,28 @@ def recovery_action(state, settings, authentication):
                 command=subprocess.list2cmdline(argv) if os.name == 'nt' else shlex.join(argv))
 
 
+def authentication_status(root, settings):
+    """Token status, telling a refresh that is running from one that was left
+    unfinished. A refresh saves refresh_state='inflight' before it contacts the
+    issuer and holds oauth.lock until it saves the result; only an inflight
+    state with that lock free has an unknown outcome and needs sign-in (T111)."""
+    tokens = Tokens(root, settings)
+    status = tokens.status()
+    if status['state'] != 'inflight':
+        return status
+    try:
+        with exclusive(root, 'oauth.lock'):
+            status = tokens.status()  # It may have finished just before the lock was free.
+    except SyncError as error:
+        if error.code != 'collector_busy': raise
+        status['state'] = 'refreshing'
+    return status
+
+
 def status_snapshot(state):
     settings = state.get('settings', {})
     result = state.status()
-    result['authentication'] = Tokens(state.root, settings).status()
+    result['authentication'] = authentication_status(state.root, settings)
     result['enabled'] = bool(settings.get('enabled'))
     result.update(schema_version=1, paired=bool(result['authentication']['signed_in'] and state.get('registered', False)),
                   policy=state.get('selection_policy', {'selection': 'legacy', 'configured_at': None, 'limit': None, 'folders': []}))
