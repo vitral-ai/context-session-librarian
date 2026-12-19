@@ -218,7 +218,10 @@ def pass_error(stderr):
             continue
         code = value.get('error')
         if isinstance(code, str) and re.fullmatch(r'[a-z0-9_]{1,64}', code):
-            terminal = code in AUTH_ERRORS or (value.get('state') == 'stopped' and value.get('retryable') is False)
+            # A pass that found the lock briefly busy (another csl command, a
+            # writer stage) stopped only itself: retry it, never stop the watch.
+            terminal = code != 'collector_busy' and (
+                code in AUTH_ERRORS or (value.get('state') == 'stopped' and value.get('retryable') is False))
             return code, terminal
     return None, False
 
