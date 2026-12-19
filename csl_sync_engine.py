@@ -10,6 +10,7 @@ from platform import system
 import stat
 import tempfile
 import urllib.parse
+import time
 import uuid
 
 from csl_sync_fs import PassYield, WorkBudget, check_work, work_budget, open_read, open_stream, protect_fd
@@ -46,6 +47,20 @@ def prefix(path, length):
 def safe_id(value):
     value = str(value)
     return value if len(value) <= 128 and not any(c in value for c in '/\\\r\n\t') else 'id-' + hashlib.sha256(value.encode()).hexdigest()[:16]
+
+
+# A stage stays unuploaded while its launch may still be verifying it: well past the
+# Host's launch budget (190 s). CSL_STAGED_SETTLE_SECONDS shortens it for scenario tests.
+STAGED_SETTLE_SECONDS = 600
+
+
+def staged_settled(staged):
+    try:
+        window = float(os.environ.get('CSL_STAGED_SETTLE_SECONDS', STAGED_SETTLE_SECONDS))
+    except ValueError:
+        window = STAGED_SETTLE_SECONDS
+    at = staged.get('at')
+    return isinstance(at, (int, float)) and time.time() - at >= max(window, 0)
 
 
 class NativeLockBusy(SyncError):
@@ -280,13 +295,21 @@ class Collector:
                             current = {f['file_key']: f['sha256'] for f in self.providers.raw_files(provider, native_id)}
                         except Exception:
                             current = None
-                        if current is not None and current == staged.get('files'):
+                        if current is not None and current == staged.get('files') and not staged_settled(staged):
+                            if not isinstance(staged.get('at'), (int, float)):
+                                # A stage recorded before stage times: start its window now.
+                                staged['at'] = time.time()
+                                self.state.save_session(provider, native_id, local)
                             from csl_sync_writer import write_headers
                             with sync_native_lock(provider, native_id):
                                 write_headers(self.state, provider, native_id, self.registry)
                             results.append({'provider': provider, 'native_id': safe_id(native_id), 'status': 'synced', 'unchanged': True})
                             continue
                         local.pop('staged', None)
+                        # Left unchanged past the launch window (closed before its first
+                        # turn): upload once anyway, so this device holds the snapshot and
+                        # the conversation can be resumed or moved again (F6).
+                        local.pop('verified_cache', None)
                         self.state.save_session(provider, native_id, local)
                     if getattr(self.providers, 'unchanged', lambda *a: False)(provider, native_id, local):
                         if provider in ('codex', 'claude'):

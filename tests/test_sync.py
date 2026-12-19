@@ -288,5 +288,56 @@ class StagedSnapshotTests(unittest.TestCase):
         self.assertEqual(self.data(), b'one\ntwo\nthree\n')
         self.assertNotIn('staged', self.state.session('codex', 'fake-session'))
 
+    def age_stage(self, seconds):
+        local = self.state.session('codex', 'fake-session')
+        local['staged']['at'] -= seconds
+        self.state.save_session('codex', 'fake-session', local)
+
+    def test_a_stage_inside_the_launch_window_still_uploads_nothing(self):
+        self.stage()
+        self.age_stage(599)
+        self.run_pass()
+        self.assertEqual(self.peer.writes, [])
+        self.assertIn('staged', self.state.session('codex', 'fake-session'))
+
+    def test_a_stage_left_unchanged_past_the_window_uploads_once(self):
+        """F6: a Move closed before its first turn: this device must come to hold the snapshot."""
+        self.stage()
+        self.run_pass()
+        self.age_stage(601)
+        self.run_pass()
+        self.assertEqual(self.data(), b'one\ntwo\n')
+        self.assertNotIn('staged', self.state.session('codex', 'fake-session'))
+        writes = len(self.peer.writes)
+        self.run_pass()
+        self.assertEqual(len(self.peer.writes), writes)
+
+    def test_a_stage_recorded_without_a_time_starts_its_window_on_the_next_pass(self):
+        self.stage()
+        local = self.state.session('codex', 'fake-session')
+        del local['staged']['at']
+        self.state.save_session('codex', 'fake-session', local)
+        self.run_pass()
+        self.assertEqual(self.peer.writes, [])
+        self.assertIsInstance(self.state.session('codex', 'fake-session')['staged'].get('at'), float)
+
+    def test_the_settle_window_can_be_shortened_for_scenario_tests(self):
+        self.stage()
+        with patch.dict(os.environ, {'CSL_STAGED_SETTLE_SECONDS': '0'}):
+            self.run_pass()
+        self.assertEqual(self.data(), b'one\ntwo\n')
+
+
+class RecordedFolderTests(unittest.TestCase):
+    def test_an_unreadable_recorded_folder_only_drops_repository_details(self):
+        """F6: a moved transcript names a folder this account cannot read; the session still syncs."""
+        import csl_sync_providers
+        with patch('pathlib.Path.is_dir', side_effect=PermissionError(13, 'Permission denied')):
+            self.assertIsNone(csl_sync_providers._repository('/home/someone-else/work'))
+
+    def test_a_missing_recorded_folder_has_no_repository(self):
+        import csl_sync_providers
+        self.assertIsNone(csl_sync_providers._repository('/nonexistent/f6/folder'))
+
 
 if __name__=='__main__':unittest.main()

@@ -112,7 +112,14 @@ def _text(value):
 
 
 def _repository(cwd):
-    if not isinstance(cwd, str) or not Path(cwd).is_dir():
+    if not isinstance(cwd, str):
+        return None
+    try:
+        # A recorded folder this account cannot read (another account's, or from
+        # another machine) only means no repository details, never a lost session.
+        if not Path(cwd).is_dir():
+            return None
+    except OSError:
         return None
     def git(*args):
         try:
