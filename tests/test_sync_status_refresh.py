@@ -52,6 +52,18 @@ class StatusDuringRefreshTests(unittest.TestCase):
         self.assertTrue(after['paired'])
         self.assertEqual(after['authentication']['state'], 'ready')
 
+    def test_a_sign_in_holding_the_lock_after_a_dead_refresh_still_needs_sign_in(self):
+        # Sign-in holds oauth.lock while the browser waits; the dead refresh's
+        # inflight state must still ask to sign in, not show paired.
+        from csl_sync_state import exclusive
+        private_json(self.state.root / 'credentials.json', dict(
+            access_token='SYNTHETIC', refresh_token='SYNTHETIC', refresh_state='inflight',
+            refresh_started_at=time.time() - 600, expires_at=time.time() - 300))
+        with exclusive(self.state.root, 'oauth.lock'):
+            result = status_snapshot(self.state)
+        self.assertFalse(result['paired'])
+        self.assertEqual(result['recovery']['reason'], 'refresh_outcome_unknown')
+
     def test_an_unfinished_refresh_still_needs_sign_in(self):
         private_json(self.state.root / 'credentials.json', dict(
             access_token='SYNTHETIC', refresh_token='SYNTHETIC', refresh_state='inflight',

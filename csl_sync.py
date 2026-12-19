@@ -20,7 +20,7 @@ from csl_sync_auth import Tokens, discover
 from csl_sync_engine import Collector, PROVIDERS, Providers
 from csl_sync_fs import WINDOWS, protect_fd, protect_path, reparse, replace
 from csl_sync_http import HTTP, Registry, checked_url
-from csl_sync_state import State, SyncError, exclusive, now, private_json
+from csl_sync_state import State, SyncError, exclusive, now, private_json, read_private_json
 from csl_sync_watch import FIRST_PASS_ENV, LOCK_ENV, WATCH_TERMINAL_EXIT, pass_lock
 
 WARNING = ('Raw sync uploads the complete transcript bytes and supported companion files, '
@@ -128,6 +128,9 @@ def recovery_action(state, settings, authentication):
                 command=subprocess.list2cmdline(argv) if os.name == 'nt' else shlex.join(argv))
 
 
+REFRESH_RUNNING_SECONDS = 60
+
+
 def authentication_status(root, settings):
     """Token status, telling a refresh that is running from one that was left
     unfinished. A refresh saves refresh_state='inflight' before it contacts the
@@ -136,6 +139,12 @@ def authentication_status(root, settings):
     tokens = Tokens(root, settings)
     status = tokens.status()
     if status['state'] != 'inflight':
+        return status
+    # The lock alone is not enough: sign-in holds it while the browser waits.
+    # A refresh exchange is at most two 15 s requests, so only one that began
+    # within REFRESH_RUNNING_SECONDS can be the lock holder.
+    started = (read_private_json(tokens.path) or {}).get('refresh_started_at')
+    if type(started) not in (int, float) or not 0 <= time.time() - started < REFRESH_RUNNING_SECONDS:
         return status
     try:
         with exclusive(root, 'oauth.lock'):
