@@ -75,9 +75,13 @@ class Tokens:
             grace = self.config.get('refresh_replay_grace_seconds', 0)
             previous = dict(value)
             if value.get('refresh_state') == 'inflight':
-                elapsed = self.clock() - value.get('refresh_started_at', 0)
-                if not grace or not 0 <= elapsed < grace or value.get('replay_attempted'):
+                if not grace:
+                    # This issuer documents no successor replay: a retry could
+                    # look like reuse, so only a person can sign in again.
                     raise SyncError('refresh_outcome_unknown')
+                # The issuer hands the same successor back for a renewal it
+                # completed, or never rotated if the outage stopped it first.
+                # Replay the pending renewal; only the issuer's answer settles it.
                 value['replay_attempted'] = True
             else:
                 value.update(refresh_state='inflight', refresh_started_at=self.clock(), replay_attempted=False)
@@ -104,7 +108,11 @@ class Tokens:
                         value['replay_attempted'] = True
                         self._save(value)
                         continue
-                    raise SyncError('refresh_outcome_unknown') from None
+                    if not grace:
+                        raise SyncError('refresh_outcome_unknown') from None
+                    # 5xx, timeout or unreachable: no answer on this credential
+                    # yet. Stay pending; the next pass replays it (R8-2).
+                    raise SyncError('refresh_pending', retryable=True) from None
 
     def sign_in(self, *, browser=webbrowser.open, timeout=180, device_id=None, device_label=None, callback_port=0, validate=None, progress=None):
         verifier = secrets.token_urlsafe(48)

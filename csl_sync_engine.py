@@ -323,8 +323,9 @@ class Collector:
                         local.update(status='error', last_error=safe_id(code))
                         self.state.save_session(provider, native_id, local)
                     results.append({'provider': provider, 'native_id': safe_id(native_id), 'status': 'error', 'error': safe_id(code)})
-                    if code in ('credential_revoked', 'session_revoked', 'sign_in_required', 'refresh_outcome_unknown'):
-                        raise SyncError(code) from None
+                    if code in ('credential_revoked', 'session_revoked', 'sign_in_required', 'refresh_outcome_unknown',
+                                'refresh_pending'):
+                        raise SyncError(code, retryable=code == 'refresh_pending') from None
         self.registry.call('POST', '/devices/' + segment(self.state.get('device_id')) + '/heartbeat',
                            body={'active_sessions': active}, key=str(uuid.uuid4()))
         self.state.set('budget_deferrals', deferrals)
