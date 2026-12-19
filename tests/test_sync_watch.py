@@ -128,6 +128,14 @@ class WatchTests(unittest.TestCase):
         })
         self.assertEqual(self.state.get('last_error'), 'refresh_outcome_unknown')
 
+    def test_a_pending_renewal_is_retried_with_backoff_never_terminal(self):
+        # R8-2: an outage during renewal keeps the watch alive; it never exits 78.
+        from csl_sync_watch import pass_error
+        pending = '{"state":"stopped","error":"refresh_pending","retryable":true}'
+        self.assertEqual(pass_error(pending), ('refresh_pending', False))
+        unknown = '{"state":"stopped","error":"refresh_outcome_unknown","retryable":false}'
+        self.assertEqual(pass_error(unknown), ('refresh_outcome_unknown', True))
+
     def test_watch_terminal_notice_uses_one_approved_local_send(self):
         from codex_sessions import main
         from csl_sync_watch import WATCH_TERMINAL_EXIT

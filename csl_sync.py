@@ -98,7 +98,8 @@ def reuse_sign_in(state, args):
 def recovery_action(state, settings, authentication):
     reason = state.get('last_error')
     auth_state = authentication.get('state')
-    if auth_state == 'inflight': reason = 'refresh_outcome_unknown'
+    if auth_state == 'inflight' and not settings.get('refresh_replay_grace_seconds'):
+        reason = 'refresh_outcome_unknown'  # retried renewals are not a sign-in
     elif auth_state in ('revoked', 'signed_out'): reason = 'sign_in_required'
     if reason not in ('refresh_outcome_unknown', 'sign_in_required', 'credential_revoked'):
         return None
