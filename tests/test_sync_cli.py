@@ -105,6 +105,33 @@ class CLITests(unittest.TestCase):
         self.assertEqual(credentials.read_bytes(), before)
         self.assertNotIn('PRIVATE_', result.stdout + result.stderr + human.stdout + human.stderr)
 
+    def test_sign_in_state_is_lock_free_and_read_only(self):
+        missing = self.cli('sign-in-state')
+        self.assertEqual(missing.returncode, 0, missing.stderr)
+        self.assertEqual(json.loads(missing.stdout), {'schema_version': 1, 'device_id': None, 'paired': False, 'recovery': None})
+        self.assertFalse((self.home / 'state.sqlite').exists())
+        state = State(self.home)
+        self.addCleanup(state.close)
+        state.set('settings', dict(enabled=True, endpoint='https://registry.example.test/v1',
+                  discovery_url='https://identity.example.test/discovery', client_id='collector'))
+        state.set('registered', True)
+        private_json(self.home / 'credentials.json', dict(refresh_state='revoked'))
+        before = (self.home / 'state.sqlite').read_bytes()
+        # A running collector holds its lock; this check must neither wait nor report it busy.
+        with exclusive(self.home), exclusive(self.home, 'oauth.lock'):
+            result = self.cli('sign-in-state')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        value = json.loads(result.stdout)
+        self.assertEqual((value['device_id'], value['paired']), (state.get('device_id'), False))
+        self.assertEqual(value['recovery']['reason'], 'sign_in_required')
+        self.assertIn('sign-in', value['recovery']['argv'])
+        self.assertEqual((self.home / 'state.sqlite').read_bytes(), before)
+        private_json(self.home / 'credentials.json', dict(access_token='PRIVATE_ACCESS', refresh_token='PRIVATE_REFRESH',
+                     refresh_state='ready', expires_at=time.time() + 600))
+        signed_in = json.loads(self.cli('sign-in-state').stdout)
+        self.assertEqual((signed_in['paired'], signed_in['recovery']), (True, None))
+        self.assertNotIn('PRIVATE_', result.stdout + result.stderr)
+
     def test_launcher_names_runtime_unless_this_csl_is_on_path(self):
         entry = Path(csl_sync.__file__).resolve().with_name('csl')
         with patch('csl_sync.shutil.which', return_value=None):

@@ -143,6 +143,39 @@ def recovery_action(state, settings, authentication):
                 command=sign_in_retry_command(argv))
 
 
+class _ReadOnlyState:
+    """Saved collector settings, read without the collector or OAuth lock."""
+    def __init__(self, root):
+        self.root = root
+        self.db = sqlite3.connect((root / 'state.sqlite').resolve().as_uri() + '?mode=ro', uri=True)
+
+    def get(self, key, default=None):
+        row = self.db.execute('SELECT value FROM config WHERE key=?', (key,)).fetchone()
+        return json.loads(row[0]) if row else default
+
+
+def sign_in_state(home):
+    """The sign-in way out only, for a Host that checks it often. Takes no
+    lock, writes nothing and never makes this collector look busy."""
+    root = Path(home).expanduser().absolute()
+    result = {'schema_version': 1, 'device_id': None, 'paired': False, 'recovery': None}
+    path = root / 'state.sqlite'
+    if not path.is_file() or reparse(path):
+        return result
+    state = _ReadOnlyState(root)
+    try:
+        settings = state.get('settings', {})
+        authentication = Tokens(root, settings).status()
+        result.update(device_id=state.get('device_id'),
+                      paired=bool(authentication['signed_in'] and state.get('registered', False)))
+        recovery = recovery_action(state, settings, authentication)
+        if recovery:
+            result.update(recovery=recovery, paired=False)
+    finally:
+        state.db.close()
+    return result
+
+
 def status_snapshot(state):
     settings = state.get('settings', {})
     result = state.status()
@@ -262,6 +295,9 @@ def command(args, csl):
             workspace_request = (validate_fetch if args.sync_action == 'workspace-fetch' else validate_push)(read_wire(sys.stdin.buffer))
         if (workspace or args.sync_action in ('attest-installation', 'recover-connect-enrollment', 'standalone-writer', 'bind-host-environment')) and not (Path(args.sync_home).expanduser() / 'state.sqlite').is_file():
             raise SyncError('sign_in_required')
+        if args.sync_action == 'sign-in-state':
+            print(json.dumps(sign_in_state(args.sync_home), separators=(',', ':')), flush=True)
+            return
         state = State(args.sync_home)
         action = args.sync_action
         if action == 'sign-in' and getattr(args, 'reuse_existing', False) and reuse_sign_in(state, args):
@@ -664,6 +700,7 @@ def add_commands(subparsers, csl):
     status.add_argument('--interval', type=positive, default=2, help='Seconds between local progress snapshots.')
     status.add_argument('--json', action='store_true', help='Versioned machine-readable status.')
     status.add_argument('--verbose', action='store_true', help='Include the per-session table.')
+    actions.add_parser('sign-in-state', help='JSON: whether this machine needs a new sign-in, and the command. Lock-free, read-only.')
     config = actions.add_parser('configure', help='Choose local upload selection; never deletes remote sessions. Stop watch first.')
     config.add_argument('--selection', choices=['new', 'last', 'all', 'folders'])
     config.add_argument('--limit', type=positive)
