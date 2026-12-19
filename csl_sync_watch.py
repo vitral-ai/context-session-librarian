@@ -238,6 +238,39 @@ def send_stop_notice(args, code):
         print(json.dumps({'state': 'notice_unconfirmed'}), file=sys.stderr, flush=True)
 
 
+WATCH_ERROR_REPEATS = 3
+SAFE_MESSAGE = re.compile(r"[A-Za-z0-9 _,.'()=-]{1,120}")
+
+
+def watch_error_message(error):
+    """The error text without file names: OSError keeps only its system text
+    and codes; other text is kept only when it cannot hold a path."""
+    if isinstance(error, OSError):
+        parts = [error.strerror or '', 'errno=' + str(error.errno) if error.errno is not None else '',
+                 'winerror=' + str(getattr(error, 'winerror', None)) if getattr(error, 'winerror', None) else '']
+        text = ' '.join(part for part in parts if part)
+    else:
+        text = str(error)
+    return text if SAFE_MESSAGE.fullmatch(text or '') else None
+
+
+def record_watch_error(state, error):
+    """Record an error that escaped a watch round and how often it repeated in
+    a row, so status reports a fault that retrying does not clear."""
+    detail = 'watch_' + type(error).__name__.lower()[:58]
+    record = {'error': detail, 'message': watch_error_message(error), 'repeats': 1, 'since': None}
+    try:
+        previous = state.get('watch_error')
+        if isinstance(previous, dict) and previous.get('error') == detail and previous.get('message') == record['message']:
+            record.update(repeats=int(previous.get('repeats', 0)) + 1, since=previous.get('since'))
+        record['since'] = record['since'] or time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        state.set('watch_error', record)
+        state.set('last_error', detail)
+    except (OSError, ValueError, sqlite3.Error):
+        pass
+    return record
+
+
 def watch(args, state, hints):
     """Keep one installation lock while each independent interpreter runs a pass."""
     backoff = 1
@@ -299,6 +332,8 @@ def watch(args, state, hints):
                         continue
                     backoff = 1
                     hints.load_hints(args.providers or ('codex', 'claude'))
+                    # A whole round finished: a fault that kept escaping has cleared.
+                    if state.get('watch_error') is not None: state.set('watch_error', None)
                     deadline = started + args.interval
                     while True:
                         if serve(state, fd):
@@ -317,10 +352,8 @@ def watch(args, state, hints):
                     # A transient file or database error between passes (a file
                     # renamed mid-listing, a busy state database) must not stop
                     # the service: record its type and retry after the backoff.
-                    detail = 'watch_' + type(error).__name__.lower()[:58]
-                    try: state.set('last_error', detail)
-                    except (OSError, sqlite3.Error): pass
-                    print(json.dumps({'state': 'watch_error', 'error': detail, 'retry_in_seconds': backoff}),
+                    record = record_watch_error(state, error)
+                    print(json.dumps({'state': 'watch_error', **record, 'retry_in_seconds': backoff}),
                           file=sys.stderr, flush=True)
                     time.sleep(backoff)
                     backoff = min(backoff * 2, 60)
