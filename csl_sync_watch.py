@@ -355,7 +355,15 @@ def watch(args, state, hints):
                     record = record_watch_error(state, error)
                     print(json.dumps({'state': 'watch_error', **record, 'retry_in_seconds': backoff}),
                           file=sys.stderr, flush=True)
-                    time.sleep(backoff)
+                    # Like a failed pass, keep serving mutation requests (a move's
+                    # stage) during the backoff instead of making them wait.
+                    remaining = backoff
+                    while remaining > 0:
+                        try: serve(state, fd)
+                        except (OSError, ValueError, KeyError, sqlite3.Error): pass
+                        delay = min(1, remaining)
+                        time.sleep(delay)
+                        remaining -= delay
                     backoff = min(backoff * 2, 60)
     finally:
         signal.signal(signal.SIGTERM, previous)
