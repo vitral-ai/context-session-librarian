@@ -5,6 +5,7 @@ import os
 from pathlib import Path, PureWindowsPath
 import re
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
@@ -259,57 +260,69 @@ def watch(args, state, hints):
             state.set('lock_action', 'watch')
             first = True
             while True:
-                serve(state, fd)
-                started = time.monotonic()
                 try:
-                    code, stdout, stderr, pid = run_pass(args, fd, first)
-                except OSError:
-                    code, stdout, stderr, pid = 127, '', '', None
-                first = False
-                detail, terminal = pass_error(stderr)
-                # Child diagnostics are intentionally not echoed: native crashes
-                # may emit paths. Only validated CLI summaries and safe codes pass.
-                for line in stdout.splitlines():
+                    serve(state, fd)
+                    started = time.monotonic()
                     try:
-                        value = json.loads(line)
-                        if isinstance(value, dict) and 'synced' in value and 'pending' in value:
-                            print(json.dumps(value, separators=(',', ':')), flush=True)
-                    except ValueError: pass
-                if code:
-                    number = -code if code < 0 else None
-                    if terminal and number is None:
-                        raise SyncError(detail)
-                    event = {'state': 'pass_crashed' if number else 'pass_failed', 'pid': pid,
-                             'exit_code': 128 + number if number else code,
-                             'signal_number': number, 'signal': signal.Signals(number).name if number else None,
-                             'error': detail, 'retry_in_seconds': backoff}
-                    state.set('last_error', detail or ('pass_signal_' + str(number) if number else 'pass_failed'))
-                    print(json.dumps(event), file=sys.stderr, flush=True)
-                    # A failed pass must not make mutation requests wait behind
-                    # the entire crash backoff. No worker overlaps a pass.
-                    remaining = backoff
-                    while remaining > 0:
-                        serve(state, fd)
-                        delay = min(1, remaining)
-                        time.sleep(delay)
-                        remaining -= delay
-                    backoff = min(backoff * 2, 60)
-                    continue
-                backoff = 1
-                hints.load_hints(args.providers or ('codex', 'claude'))
-                deadline = started + args.interval
-                while True:
-                    if serve(state, fd):
-                        # Refresh discovery after a staged import, then resume
-                        # the ordinary pass loop with the same watcher identity.
-                        break
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0: break
-                    if changes is not None:
-                        if changes.wait(min(1, remaining)):
+                        code, stdout, stderr, pid = run_pass(args, fd, first)
+                    except OSError:
+                        code, stdout, stderr, pid = 127, '', '', None
+                    first = False
+                    detail, terminal = pass_error(stderr)
+                    # Child diagnostics are intentionally not echoed: native crashes
+                    # may emit paths. Only validated CLI summaries and safe codes pass.
+                    for line in stdout.splitlines():
+                        try:
+                            value = json.loads(line)
+                            if isinstance(value, dict) and 'synced' in value and 'pending' in value:
+                                print(json.dumps(value, separators=(',', ':')), flush=True)
+                        except ValueError: pass
+                    if code:
+                        number = -code if code < 0 else None
+                        if terminal and number is None:
+                            raise SyncError(detail)
+                        event = {'state': 'pass_crashed' if number else 'pass_failed', 'pid': pid,
+                                 'exit_code': 128 + number if number else code,
+                                 'signal_number': number, 'signal': signal.Signals(number).name if number else None,
+                                 'error': detail, 'retry_in_seconds': backoff}
+                        state.set('last_error', detail or ('pass_signal_' + str(number) if number else 'pass_failed'))
+                        print(json.dumps(event), file=sys.stderr, flush=True)
+                        # A failed pass must not make mutation requests wait behind
+                        # the entire crash backoff. No worker overlaps a pass.
+                        remaining = backoff
+                        while remaining > 0:
+                            serve(state, fd)
+                            delay = min(1, remaining)
+                            time.sleep(delay)
+                            remaining -= delay
+                        backoff = min(backoff * 2, 60)
+                        continue
+                    backoff = 1
+                    hints.load_hints(args.providers or ('codex', 'claude'))
+                    deadline = started + args.interval
+                    while True:
+                        if serve(state, fd):
+                            # Refresh discovery after a staged import, then resume
+                            # the ordinary pass loop with the same watcher identity.
                             break
-                    else:
-                        time.sleep(min(1, remaining))
-                    if hints.changed() is True: break
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0: break
+                        if changes is not None:
+                            if changes.wait(min(1, remaining)):
+                                break
+                        else:
+                            time.sleep(min(1, remaining))
+                        if hints.changed() is True: break
+                except (OSError, ValueError, KeyError, sqlite3.Error) as error:
+                    # A transient file or database error between passes (a file
+                    # renamed mid-listing, a busy state database) must not stop
+                    # the service: record its type and retry after the backoff.
+                    detail = 'watch_' + type(error).__name__.lower()[:58]
+                    try: state.set('last_error', detail)
+                    except (OSError, sqlite3.Error): pass
+                    print(json.dumps({'state': 'watch_error', 'error': detail, 'retry_in_seconds': backoff}),
+                          file=sys.stderr, flush=True)
+                    time.sleep(backoff)
+                    backoff = min(backoff * 2, 60)
     finally:
         signal.signal(signal.SIGTERM, previous)

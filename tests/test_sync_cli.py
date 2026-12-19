@@ -183,6 +183,24 @@ class CLITests(unittest.TestCase):
             self.assertEqual(stopped.exception.code,130);self.assertEqual(worker.call_count,2)
         self.assertIn('pass_failed',err.getvalue());self.assertNotIn('fixture-access',out.getvalue()+err.getvalue())
 
+    def test_watch_survives_a_file_error_between_passes(self):
+        # A file renamed while the watch re-lists provider files after a pass
+        # must not stop the service (T99): it records the error and retries.
+        s=State(self.home);s.set('settings',{'enabled':True,'endpoint':'http://127.0.0.1:1','token_endpoint':'http://127.0.0.1:1/token','client_id':'fake'});s.close()
+        private_json(self.home/'credentials.json',{'access_token':'fixture-access','refresh_token':'fixture-refresh','refresh_state':'ready','expires_at':time.time()+600})
+        args=argparse.Namespace(sync_home=self.home,sync_action='watch',all=False,days=30,providers=None,interval=2)
+        out,err=io.StringIO(),io.StringIO()
+        with patch('csl_sync_cache.CachedProviders') as cached,patch('csl_sync_watch.run_pass') as worker,patch('csl_sync_watch.time.sleep',side_effect=[None,KeyboardInterrupt]):
+            cached.return_value.load_hints.side_effect=[FileNotFoundError(2,'gone'),None]
+            worker.side_effect=[(0,'{"pending":0,"synced":0,"sessions":[]}','',123),
+                                (0,'{"pending":0,"synced":0,"sessions":[]}','',124)]
+            with redirect_stdout(out),redirect_stderr(err),self.assertRaises(SystemExit) as stopped:command(args,None)
+            self.assertEqual(stopped.exception.code,130);self.assertEqual(worker.call_count,2)
+        self.assertIn('"watch_filenotfounderror"',err.getvalue());self.assertNotIn('gone',err.getvalue())
+        s=State(self.home)
+        try: self.assertEqual(s.get('last_error'),'watch_filenotfounderror')
+        finally: s.close()
+
     def test_sign_in_discloses_raw_privacy_before_enabling_without_starting_sync(self):
         args=argparse.Namespace(sync_home=self.home,sync_action='sign-in',endpoint='http://127.0.0.1:1/v1',
             client_id='public-client',discovery_url='http://127.0.0.1:1/discovery',scope='session_sync offline_access',
