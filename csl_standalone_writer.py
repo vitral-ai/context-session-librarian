@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
+import time
 from pathlib import Path
 import re
 import stat
@@ -667,5 +668,5 @@ def record_staged(state, provider, native_id, snapshot_id):
     except (ProviderError, OSError):
         return
     current = state.session(provider, native_id)
-    current['staged'] = {'snapshot_id': snapshot_id, 'files': files}
+    current['staged'] = {'snapshot_id': snapshot_id, 'files': files, 'at': time.time()}
     state.save_session(provider, native_id, current)
