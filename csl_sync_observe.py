@@ -4,11 +4,17 @@ from pathlib import Path
 import sqlite3
 import stat
 import struct
+import time
 
 from csl_sync_fs import extended_path, open_read, private_file, reparse, observational_reads
 from csl_sync_state import State, SyncError
 
 LIMIT = 64 * 1024 * 1024
+# R8-6: the live watcher writes its database during passes. A read that sees a
+# write in progress is retried briefly instead of answering 'unverified'.
+# Worst case: 0.1 + 0.2 + 0.4 + 0.8 + 1.6 = 3.1 s of waiting.
+OPEN_ATTEMPTS = 6
+OPEN_BACKOFF_SECONDS = 0.1
 
 
 @observational_reads()
@@ -91,6 +97,32 @@ def committed_image(database, wal):
     return bytes(image)
 
 
+def consistent_image(path):
+    """The last committed database image, read while nothing changed it.
+
+    A checkpoint/reset/append concurrent with copying invalidates that read: it
+    is retried a bounded number of times, never replaced by a stale view.
+    """
+    wal_path = Path(str(path) + '-wal')
+    delay = OPEN_BACKOFF_SECONDS
+    for attempt in range(OPEN_ATTEMPTS):
+        try:
+            database, stamp = _read(path)
+            wal, wal_stamp = _read(wal_path, optional=True)
+            image = committed_image(database, wal)
+            if _read(path)[1] == stamp and _read(wal_path, optional=True)[1] == wal_stamp:
+                return image
+        except (ValueError, SyncError):
+            # A torn frame or a file changing under the read looks the same as
+            # damage until the writer finishes; the last attempt reports it.
+            if attempt == OPEN_ATTEMPTS - 1:
+                raise
+        if attempt < OPEN_ATTEMPTS - 1:
+            time.sleep(delay)
+            delay *= 2
+    raise ValueError()
+
+
 class ObservedState(State):
     """Same read methods as State; no schema, permission, file or checkpoint writes."""
     def __init__(self, root):
@@ -106,14 +138,7 @@ class ObservedState(State):
                 if not is_private(self.root): raise ValueError()
             elif info.st_uid != os.getuid() or info.st_mode & 0o077:
                 raise ValueError()
-            path = self.root / 'state.sqlite'
-            database, stamp = _read(path)
-            wal, wal_stamp = _read(Path(str(path) + '-wal'), optional=True)
-            image = committed_image(database, wal)
-            # A checkpoint/reset/append concurrent with copying invalidates the
-            # observation. Never silently substitute a stale immutable DB view.
-            if _read(path)[1] != stamp or _read(Path(str(path) + '-wal'), optional=True)[1] != wal_stamp:
-                raise ValueError()
+            image = consistent_image(self.root / 'state.sqlite')
             self.db = sqlite3.connect(':memory:')
             image = bytearray(image)
             image[18:20] = b'\x01\x01'

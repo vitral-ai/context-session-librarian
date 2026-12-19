@@ -104,6 +104,40 @@ else:
                 self.assertEqual(observed.get('settings'), settings)
             self.assertEqual(files(), before)
 
+    def test_a_write_during_the_read_is_retried_not_unverified(self):
+        # R8-6: the live watcher commits while a target probe copies its database.
+        import csl_sync_observe as observe
+        with tempfile.TemporaryDirectory() as directory, closing(State(Path(directory)/'profile')) as state:
+            state.set('cycle', 'before')
+            real, calls = observe._read, []
+            def racing(path, **kw):
+                calls.append(path.name)
+                if len(calls) == 3:  # after the first copy, before its recheck
+                    state.set('cycle', 'during')
+                return real(path, **kw)
+            with patch.object(observe, '_read', racing), patch.object(observe.time, 'sleep') as sleep:
+                with closing(ObservedState(state.root)) as observed:
+                    self.assertEqual(observed.get('cycle'), 'during')
+            self.assertEqual([c.args[0] for c in sleep.call_args_list], [observe.OPEN_BACKOFF_SECONDS])
+
+    def test_a_database_that_keeps_changing_gives_up_within_its_bound(self):
+        import csl_sync_observe as observe
+        with tempfile.TemporaryDirectory() as directory, closing(State(Path(directory)/'profile')) as state:
+            state.set('cycle', 0)
+            real, calls = observe._read, []
+            def busy(path, **kw):
+                calls.append(path.name)
+                if len(calls) % 4 == 3:
+                    state.set('cycle', len(calls))
+                return real(path, **kw)
+            with patch.object(observe, '_read', busy), patch.object(observe.time, 'sleep') as sleep:
+                with self.assertRaises(SyncError) as error:
+                    ObservedState(state.root)
+            self.assertEqual(error.exception.code, 'observation_unverified')
+            waits = [c.args[0] for c in sleep.call_args_list]
+            self.assertEqual(len(waits), observe.OPEN_ATTEMPTS - 1)
+            self.assertLessEqual(sum(waits), 3.2)
+
     def test_missing_profile_and_corrupt_wal_stay_unverified_without_creation(self):
         with tempfile.TemporaryDirectory() as directory:
             absent = Path(directory) / 'absent'
@@ -298,7 +332,10 @@ else:
                 nonlocal calls
                 value, stamp = _read(path, **kwargs)
                 calls += 1
-                if calls == 3: stamp = ('changed',)
+                # Every recheck sees a change: no copy is ever accepted (R8-6 retries
+                # a changed copy; it never substitutes it).
+                if calls % 4 == 3: stamp = ('changed',)
                 return value, stamp
-            with patch('csl_sync_observe._read', side_effect=moving), self.assertRaises(SyncError):
+            with patch('csl_sync_observe._read', side_effect=moving), patch('csl_sync_observe.time.sleep'), \
+                    self.assertRaises(SyncError):
                 ObservedState(state.root)
