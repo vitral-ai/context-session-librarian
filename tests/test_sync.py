@@ -328,4 +328,16 @@ class StagedSnapshotTests(unittest.TestCase):
         self.assertEqual(self.data(), b'one\ntwo\n')
 
 
+class RecordedFolderTests(unittest.TestCase):
+    def test_an_unreadable_recorded_folder_only_drops_repository_details(self):
+        """F6: a moved transcript names a folder this account cannot read; the session still syncs."""
+        import csl_sync_providers
+        with patch('pathlib.Path.is_dir', side_effect=PermissionError(13, 'Permission denied')):
+            self.assertIsNone(csl_sync_providers._repository('/home/someone-else/work'))
+
+    def test_a_missing_recorded_folder_has_no_repository(self):
+        import csl_sync_providers
+        self.assertIsNone(csl_sync_providers._repository('/nonexistent/f6/folder'))
+
+
 if __name__=='__main__':unittest.main()
