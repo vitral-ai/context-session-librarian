@@ -593,7 +593,9 @@ class OperationTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(),raw)
             self.assertEqual(path.stem[-36:],self.q['native_id'])
             # The staged bytes are recorded so the next sync pass does not re-upload them.
-            self.assertEqual(self.state.session(provider, self.q['native_id'])['staged'],
+            staged = dict(self.state.session(provider, self.q['native_id'])['staged'])
+            self.assertIsInstance(staged.pop('at'), float)
+            self.assertEqual(staged,
                              {'snapshot_id': self.q['snapshot_id'], 'files': {'main': hashlib.sha256(raw).hexdigest()}})
             before = list(self.calls)
             self.assertEqual(writer.execute(self.state,self.q)['state'],'staged')
