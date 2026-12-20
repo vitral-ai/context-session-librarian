@@ -643,6 +643,9 @@ def stage(state, registry, q, journal, intent, previous):
                 if error.code == 'native_destination_conflict':
                     returns.conflict(state, q, returning)
                 raise
+            if q['provider'] == 'claude':
+                digest = next(d for primary, _, _, d in plans if primary)
+                refile_returning_claude(target, cwd, q['native_id'], digest)
         else:
             for _, local, destination, digest in sorted(plans):
                 safe_destination(destination, provider_home(q['provider']))
@@ -652,6 +655,44 @@ def stage(state, registry, q, journal, intent, previous):
         Writer(state, registry).published(q['provider'], q['native_id'])
         state.select(q['provider'], q['native_id'], True)
         record_staged(state, q['provider'], q['native_id'], q['snapshot_id'])
+
+
+def refile_returning_claude(target, cwd, native_id, digest):
+    """F14: a returning Claude conversation is updated where this machine already
+    held it, but the Host may start it in another folder (the moved workspace).
+    Claude finds a transcript only under its start folder's project key, so the
+    updated transcript (and its companion directory) is published there and the
+    old one is kept, renamed out of Claude's lookup. Never deletes a turn;
+    a rerun after a crash finishes the same steps."""
+    import shutil
+    import csl_claude
+    from csl_resume import safe_destination, same_bytes
+    from csl_sync_fs import flush_directory
+    from csl_sync_providers import provider_home
+    from csl_transfer import publish_session_file
+    target, wanted = Path(target), csl_claude.target_path(native_id, cwd)
+    if os.path.normcase(str(wanted)) == os.path.normcase(str(target)):
+        return
+    root = provider_home('claude')
+    safe_destination(wanted, root)
+    old_companion, new_companion = target.with_suffix(''), wanted.with_suffix('')
+    if wanted.exists():
+        if not same_bytes(wanted, digest): raise SyncError('native_destination_conflict')
+    else:
+        if target.is_symlink() or not target.is_file() or not same_bytes(target, digest):
+            raise SyncError('native_destination_conflict')
+        if old_companion.is_dir() and not new_companion.exists():
+            safe_destination(new_companion, root)
+            shutil.copytree(old_companion, new_companion, symlinks=True)
+        publish_session_file(target, wanted)
+        if not same_bytes(wanted, digest): raise SyncError('native_destination_conflict')
+    flush_directory(wanted.parent)
+    stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+    if target.exists():
+        os.replace(target, target.with_name(target.name + '.returned-' + stamp))
+    if old_companion.is_dir():
+        os.replace(old_companion, old_companion.with_name(old_companion.name + '.returned-' + stamp))
+    flush_directory(target.parent)
 
 
 def record_staged(state, provider, native_id, snapshot_id):
