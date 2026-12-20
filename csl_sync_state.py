@@ -231,10 +231,16 @@ class State:
         selected = self.get('selected_sessions')
         for provider, native_id, raw in self.db.execute('SELECT provider,native_id,data FROM sessions ORDER BY provider,native_id'):
             item = json.loads(raw)
-            rows.append({'provider': provider, 'native_id': display_id(native_id), 'status': item.get('status'),
+            writer = item.get('writer') if isinstance(item.get('writer'), dict) else {}
+            # R8-5: a conversation this device released in a move is not an
+            # error here; it continues on the other machine.
+            moved = writer.get('state') == 'released'
+            rows.append({'provider': provider, 'native_id': display_id(native_id),
+                         'status': 'moved' if moved else item.get('status'),
+                         **({'moved_to': writer.get('moved_to')} if moved else {}),
                          'synced_bytes': sum(f.get('offset', 0) for f in item.get('files', {}).values()),
                          'planned_bytes': sum(f.get('length', 0) for f in item.get('files', {}).values()),
-                         'last_synced_at': item.get('last_synced_at'), 'last_error': item.get('last_error'),
+                         'last_synced_at': item.get('last_synced_at'), 'last_error': None if moved else item.get('last_error'),
                          'included': self.selection(provider, native_id),
                          'selected': (self.selection(provider, native_id) if self.selection(provider, native_id) is not None else
                                       selected is None or [provider, native_id] in selected)})
