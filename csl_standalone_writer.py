@@ -551,6 +551,12 @@ def stage(state, registry, q, journal, intent, previous):
     import csl_standalone_return as returns
     cwd = Path(q['cwd'])
     if not cwd.is_dir(): raise SyncError('native_cwd_missing')
+    refile = read_private_json(refile_path(state, q))
+    if refile:
+        # A retry after a crash mid-refile: the return publish was verified and
+        # done before the intent was written. Finish the refile and the stage.
+        finish_refile(refile)
+        return finish_stage(state, registry, q)
     returning = returns.load(state, q)
     if returning and returning['conflict']:
         returns.held(state, q, returning)
@@ -644,15 +650,86 @@ def stage(state, registry, q, journal, intent, previous):
                 if error.code == 'native_destination_conflict':
                     returns.conflict(state, q, returning)
                 raise
+            if q['provider'] == 'claude':
+                digest = next(d for primary, _, _, d in plans if primary)
+                refile_returning_claude(state, q, target, cwd, digest)
         else:
             for _, local, destination, digest in sorted(plans):
                 safe_destination(destination, provider_home(q['provider']))
                 if not destination.exists(): publish_session_file(local, destination)
                 if not same_bytes(destination, digest): raise SyncError('native_destination_conflict')
                 flush_directory(destination.parent)
-        Writer(state, registry).published(q['provider'], q['native_id'])
-        state.select(q['provider'], q['native_id'], True)
-        record_staged(state, q['provider'], q['native_id'], q['snapshot_id'])
+        finish_stage(state, registry, q)
+
+
+def finish_stage(state, registry, q):
+    from csl_sync_writer import Writer
+    Writer(state, registry).published(q['provider'], q['native_id'])
+    state.select(q['provider'], q['native_id'], True)
+    record_staged(state, q['provider'], q['native_id'], q['snapshot_id'])
+    try: refile_path(state, q).unlink()
+    except FileNotFoundError: pass
+
+
+def refile_path(state, q):
+    return state.root / 'standalone-writer' / (q['request_id'] + '-refile.json')
+
+
+def refile_returning_claude(state, q, target, cwd, digest):
+    """F14: a returning Claude conversation is updated where this machine already
+    held it, but the Host may start it in another folder (the moved workspace).
+    Claude finds a transcript only under its start folder's project key, so the
+    updated transcript (and its companion directory) is published there and the
+    old one is kept, renamed out of Claude's lookup. Never deletes a turn.
+
+    A durable intent is written before the first step; a stage retry that finds
+    it finishes these steps instead of re-verifying the return publish, which
+    the refile itself changes (cl-verify, #432)."""
+    import csl_claude
+    target, wanted = Path(target), csl_claude.target_path(q['native_id'], cwd)
+    if os.path.normcase(str(wanted)) == os.path.normcase(str(target)):
+        return
+    intent = {'target': str(target), 'wanted': str(wanted), 'digest': digest,
+              'stamp': datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}
+    private_json(refile_path(state, q), intent, durable=True)
+    finish_refile(intent)
+
+
+def finish_refile(intent):
+    import shutil
+    from csl_resume import safe_destination, same_bytes
+    from csl_sync_fs import flush_directory
+    from csl_sync_providers import provider_home
+    from csl_transfer import publish_session_file
+    root = provider_home('claude')
+    target, wanted, digest = Path(intent['target']), Path(intent['wanted']), intent['digest']
+    retired = target.with_name(target.name + '.returned-' + intent['stamp'])
+    old_companion, new_companion = target.with_suffix(''), wanted.with_suffix('')
+    retired_companion = old_companion.with_name(old_companion.name + '.returned-' + intent['stamp'])
+    safe_destination(wanted, root)
+    safe_destination(new_companion, root)
+    # Companion first, atomically: a partial copy is never left under the new key.
+    source_companion = old_companion if old_companion.is_dir() else retired_companion
+    if source_companion.is_dir() and not new_companion.exists():
+        new_companion.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with tempfile.TemporaryDirectory(prefix='.csl-refile-', dir=new_companion.parent) as directory:
+            copy = Path(directory) / 'companion'
+            shutil.copytree(source_companion, copy, symlinks=True)
+            os.rename(copy, new_companion)
+    source = target if target.exists() else retired
+    if wanted.exists():
+        if not same_bytes(wanted, digest): raise SyncError('native_destination_conflict')
+    else:
+        if source.is_symlink() or not source.is_file() or not same_bytes(source, digest):
+            raise SyncError('native_destination_conflict')
+        publish_session_file(source, wanted)
+        if not same_bytes(wanted, digest): raise SyncError('native_destination_conflict')
+    flush_directory(wanted.parent)
+    if target.exists():
+        os.replace(target, retired)
+    if old_companion.is_dir():
+        os.replace(old_companion, retired_companion)
+    flush_directory(target.parent)
 
 
 def record_staged(state, provider, native_id, snapshot_id):
