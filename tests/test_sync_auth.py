@@ -173,14 +173,26 @@ class AuthTests(unittest.TestCase):
                     discover(self.origin+'/discovery',http=DiscoveryHTTP())
                 self.assertEqual(error.exception.code,'invalid_discovery')
 
-    def test_restart_after_rotating_refresh_recovers_within_grace_but_not_after(self):
+    def test_restart_after_rotating_refresh_replays_until_the_issuer_answers(self):
+        # R8-2: a pending renewal is replayed at any age; only the issuer's answer settles it.
         tokens,http=self.rotating(30)
         value=read_private_json(tokens.path);value.update(refresh_state='inflight',refresh_started_at=time.time(),replay_attempted=False)
         private_json(tokens.path,value);http.calls=1
         self.assertEqual(tokens.access_token(),'new-access');self.assertEqual(http.calls,2)
-        value.update(refresh_started_at=time.time()-31);private_json(tokens.path,value)
+        value.update(refresh_started_at=time.time()-3600,replay_attempted=True);private_json(tokens.path,value)
+        self.assertEqual(tokens.access_token(force_refresh=True),'new-access');self.assertEqual(http.calls,3)
+        private_json(tokens.path,value)
+        def reused(*args,**kwargs):raise SyncError('invalid_grant',status=400)
+        http.request=reused
         with self.assertRaises(SyncError) as error:tokens.access_token()
-        self.assertEqual(error.exception.code,'refresh_outcome_unknown');self.assertEqual(http.calls,2)
+        self.assertEqual(error.exception.code,'credential_revoked');self.assertFalse(tokens.status()['signed_in'])
+
+    def test_pending_renewal_without_issuer_replay_still_needs_sign_in(self):
+        tokens,http=self.rotating(0)
+        value=read_private_json(tokens.path);value.update(refresh_state='inflight',refresh_started_at=time.time(),replay_attempted=False)
+        private_json(tokens.path,value);http.calls=0
+        with self.assertRaises(SyncError) as error:tokens.access_token()
+        self.assertEqual(error.exception.code,'refresh_outcome_unknown');self.assertEqual(http.calls,0)
 
     def test_refresh_revocation_erases_credentials_and_does_not_loop(self):
         tokens,http=self.rotating(30)
