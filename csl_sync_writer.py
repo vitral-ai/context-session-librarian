@@ -68,29 +68,52 @@ def released_here(state, provider, identifier):
                 and (state.session(provider, identifier).get('writer') or {}).get('state') == 'released')
 
 
-def adopt_previous_installation(state, previous):
+def adopt_previous_installation(state):
     """R9-8: this profile was re-enrolled under a new installation ID after
     the old one was removed in Devices. Carry its local writer state over:
     the Host environment link is re-made for the new ID; a conversation this
     profile held as active writer is uploaded again by the new ID (the
     Registry ends a removed device's hold); one it released in a move stays
-    released. A fence caught mid-move is left as it is and stays fenced."""
-    state.set('host_binding', None)
+    released. A fence caught mid-move is left as it is and stays fenced.
+
+    A profile's installation ID changes only by such a re-enrollment, so
+    state of the same profile and endpoint under another ID is the previous
+    installation's. Runs at sign-in and at each watch start, so a machine
+    re-enrolled by an older CSL heals after the update."""
     current = profile_binding(state)
+    record = state.get('host_binding')
+    if isinstance(record, dict) and record.get('device_id') != current['device_id']:
+        state.set('host_binding', None)
+    def previous(binding):
+        return (isinstance(binding, dict) and binding.get('device_id') != current['device_id']
+                and {k: v for k, v in binding.items() if k != 'device_id'} ==
+                {k: v for k, v in current.items() if k != 'device_id'})
     for provider, identifier in sorted(state.tracked()):
         if provider not in ('codex', 'claude'):
             continue
+        def pending():
+            writer = state.session(provider, identifier).get('writer')
+            stale_writer = (isinstance(writer, dict) and writer.get('device_id') != current['device_id']
+                            and writer.get('endpoint') == current['endpoint'])
+            try:
+                fence = read_fence(provider, identifier)
+            except SyncError:
+                return stale_writer
+            return stale_writer or (fence is not None and previous(fence.get('binding')))
+        if not pending():
+            continue  # The usual case: nothing of a previous installation, no lock taken.
         try:
             with native_lock(provider, identifier, wait=NATIVE_LOCK_WAIT):
                 fence = read_fence(provider, identifier)
-                if fence is not None and fence.get('binding') == previous:
+                if fence is not None and previous(fence.get('binding')):
                     if fence['state'] == 'active':
                         fence_path(provider, identifier).unlink(missing_ok=True)
                     elif fence['state'] == 'released':
                         save_fence(provider, identifier, 'released', current, writer=fence.get('writer'))
                 local = state.session(provider, identifier)
                 writer = local.get('writer')
-                if isinstance(writer, dict) and writer.get('device_id') == previous['device_id']:
+                if (isinstance(writer, dict) and writer.get('device_id') != current['device_id']
+                        and writer.get('endpoint') == current['endpoint']):
                     if writer.get('state') == 'active':
                         local.pop('writer')
                     elif writer.get('state') == 'released':
