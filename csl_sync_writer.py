@@ -68,6 +68,38 @@ def released_here(state, provider, identifier):
                 and (state.session(provider, identifier).get('writer') or {}).get('state') == 'released')
 
 
+def adopt_previous_installation(state, previous):
+    """R9-8: this profile was re-enrolled under a new installation ID after
+    the old one was removed in Devices. Carry its local writer state over:
+    the Host environment link is re-made for the new ID; a conversation this
+    profile held as active writer is uploaded again by the new ID (the
+    Registry ends a removed device's hold); one it released in a move stays
+    released. A fence caught mid-move is left as it is and stays fenced."""
+    state.set('host_binding', None)
+    current = profile_binding(state)
+    for provider, identifier in sorted(state.tracked()):
+        if provider not in ('codex', 'claude'):
+            continue
+        try:
+            with native_lock(provider, identifier, wait=NATIVE_LOCK_WAIT):
+                fence = read_fence(provider, identifier)
+                if fence is not None and fence.get('binding') == previous:
+                    if fence['state'] == 'active':
+                        fence_path(provider, identifier).unlink(missing_ok=True)
+                    elif fence['state'] == 'released':
+                        save_fence(provider, identifier, 'released', current, writer=fence.get('writer'))
+                local = state.session(provider, identifier)
+                writer = local.get('writer')
+                if isinstance(writer, dict) and writer.get('device_id') == previous['device_id']:
+                    if writer.get('state') == 'active':
+                        local.pop('writer')
+                    elif writer.get('state') == 'released':
+                        writer['device_id'] = current['device_id']
+                    state.save_session(provider, identifier, local)
+        except (SyncError, OSError):
+            continue  # Left fenced; never blocks the sign-in.
+
+
 def native_id(value):
     if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', value):
         raise SyncError('invalid_native_id')

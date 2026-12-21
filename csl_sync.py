@@ -588,8 +588,11 @@ def _command(args, csl):
                 finally:
                     if getattr(args, 'manual_browser', False): authorization_file.unlink(missing_ok=True)
                 if new_installation:
+                    from csl_sync_writer import adopt_previous_installation, profile_binding
+                    previous = profile_binding(state)
                     state.set('device_id', options['device_id'])
                     state.set('removed_device_id', None)
+                    adopt_previous_installation(state, previous)
                 state.reset_checkpoints()
                 settings.update(enabled=True, enabled_at=now())
                 state.set('settings', settings)
