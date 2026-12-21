@@ -12,6 +12,7 @@ import stat
 import sys
 import tempfile
 import time
+import uuid
 import threading
 import urllib.parse
 import webbrowser
@@ -58,7 +59,7 @@ def headless_sign_in():
         os.environ.get(key) for key in ('DISPLAY', 'WAYLAND_DISPLAY', 'BROWSER')))
 
 
-def sign_in_identity(state, settings, value, expected_account=None, *, tokens=None):
+def sign_in_identity(state, settings, value, expected_account=None, *, tokens=None, device_id=None):
     """Validate fresh approval before saving tokens; no registration or uploads."""
     url = urllib.parse.urlsplit(settings['token_endpoint'])
     origin = urllib.parse.urlunsplit((url.scheme, url.netloc, '', '', ''))
@@ -69,7 +70,7 @@ def sign_in_identity(state, settings, value, expected_account=None, *, tokens=No
         identity = HTTP().request(origin + '/session-registry/authorize', 'POST', data=b'{"action":"write"}',
             headers={'Authorization': 'Bearer ' + value['access_token'], 'Content-Type': 'application/json'}, retry=False)
     account = identity.get('account_id')
-    if (identity.get('kind') != 'collector' or identity.get('device_id') != state.get('device_id') or
+    if (identity.get('kind') != 'collector' or identity.get('device_id') != (device_id or state.get('device_id')) or
             not isinstance(account, str) or re.fullmatch(r'[0-9a-f]{24}', account) is None or
             (expected_account is not None and account != expected_account)):
         raise SyncError('sign_in_owner_mismatch')
@@ -110,13 +111,22 @@ def collector_launcher():
     return [runtime, '-E', str(entry)]
 
 
+def device_removed(state):
+    """This installation was removed from the account (Devices -> Remove).
+    Only a sign-in with a new installation ID can bring the machine back."""
+    removed = state.get('removed_device_id')
+    return removed is not None and removed == state.get('device_id')
+
+
 def recovery_action(state, settings, authentication):
     reason = state.get('last_error')
     auth_state = authentication.get('state')
-    if auth_state == 'inflight' and not settings.get('refresh_replay_grace_seconds'):
+    if device_removed(state):
+        reason = 'device_removed'
+    elif auth_state == 'inflight' and not settings.get('refresh_replay_grace_seconds'):
         reason = 'refresh_outcome_unknown'  # retried renewals are not a sign-in
     elif auth_state in ('revoked', 'signed_out'): reason = 'sign_in_required'
-    if reason not in ('refresh_outcome_unknown', 'sign_in_required', 'credential_revoked'):
+    if reason not in ('refresh_outcome_unknown', 'sign_in_required', 'credential_revoked', 'device_removed'):
         return None
     keys = ('endpoint', 'discovery_url', 'client_id')
     if not all(isinstance(settings.get(key), str) and settings[key] for key in keys):
@@ -137,6 +147,8 @@ def recovery_action(state, settings, authentication):
         argv.extend(['--callback-port', str(settings['callback_port'])])
     if type(settings.get('refresh_replay_grace_seconds')) is int:
         argv.extend(['--refresh-replay-grace-seconds', str(settings['refresh_replay_grace_seconds'])])
+    if reason == 'device_removed':
+        argv.append('--new-installation')
     instructions = None
     if 'manual_browser' not in settings or 'callback_port' not in settings:
         instructions = 'On a headless host, add --manual-browser --callback-port PORT and forward that loopback port to your browser.'
@@ -341,7 +353,8 @@ def command(args, csl):
             return
         state = State(args.sync_home)
         action = args.sync_action
-        if action == 'sign-in' and getattr(args, 'reuse_existing', False) and reuse_sign_in(state, args):
+        if (action == 'sign-in' and getattr(args, 'reuse_existing', False) and not getattr(args, 'new_installation', False)
+                and not device_removed(state) and reuse_sign_in(state, args)):
             return
         if action == 'bind-host-environment':
             from csl_sync_mutation import read_wire
@@ -397,10 +410,22 @@ def command(args, csl):
             if not settings.get('enabled') or not Tokens(state.root, settings).status()['signed_in']:
                 raise SyncError('sign_in_required')
             from csl_sync_cache import CachedProviders
-            from csl_sync_watch import watch
+            from csl_sync_watch import watch, wait_while_removed
             import csl_sync_providers
-            watch(args, state, CachedProviders(csl_sync_providers, state.root))
-            return
+            while True:
+                # A removed installation idles here, without the collector lock,
+                # so its new-installation sign-in can run; it never crash-loops.
+                wait_while_removed(state, device_removed)
+                settings = state.get('settings', {})
+                if not settings.get('enabled') or not Tokens(state.root, settings).status()['signed_in']:
+                    raise SyncError('sign_in_required')
+                try:
+                    watch(args, state, CachedProviders(csl_sync_providers, state.root))
+                    return
+                except SyncError as error:
+                    if error.code != 'device_removed':
+                        raise
+                    state.set('removed_device_id', state.get('device_id'))
         if action == 'pull':
             # Read-only download with this device's own sign-in. It must not take the
             # collector lock, or it would fail on every host where sync watch runs;
@@ -452,7 +477,11 @@ def command(args, csl):
                     min(requested_grace, advertised_grace) if requested_grace is not None and advertised_grace is not None
                     else requested_grace if requested_grace is not None else advertised_grace or 0)
                 state.set('settings', settings)
-                options = {'device_id': state.get('device_id'), 'device_label': args.label,
+                # A removed installation can never sync again under its old ID:
+                # approve a new one, and keep the old ID until approval succeeds.
+                new_installation = getattr(args, 'new_installation', False) or device_removed(state)
+                options = {'device_id': str(uuid.uuid4()) if new_installation else state.get('device_id'),
+                           'device_label': args.label,
                            'callback_port': getattr(args, 'callback_port', 0),
                            'timeout': getattr(args, 'sign_in_timeout', 180)}
                 print('COLLECTOR approval: allow this collector to sync sessions. Machine approval is a separate setup step.', file=sys.stderr, flush=True)
@@ -479,7 +508,8 @@ def command(args, csl):
                     tokens = Tokens(state.root, settings)
                     identity = {}
                     def validate_identity(value):
-                        identity.update(sign_in_identity(state, settings, value, settings['expected_account_id']))
+                        identity.update(sign_in_identity(state, settings, value, settings['expected_account_id'],
+                                                         device_id=options['device_id']))
                     if device_code:
                         print('Use a browser on any device to approve this COLLECTOR.', file=sys.stderr, flush=True)
                         def display_device_code(url, code):
@@ -500,11 +530,14 @@ def command(args, csl):
                             print('Device approval is unavailable for this client; using COLLECTOR browser sign-in.',
                                   file=sys.stderr, flush=True)
                     if not device_code:
-                        if settings['expected_account_id']:
+                        if settings['expected_account_id'] or new_installation:
                             options['validate'] = validate_identity
                         result = tokens.sign_in(**options)
                 finally:
                     if getattr(args, 'manual_browser', False): authorization_file.unlink(missing_ok=True)
+                if new_installation:
+                    state.set('device_id', options['device_id'])
+                    state.set('removed_device_id', None)
                 state.reset_checkpoints()
                 settings.update(enabled=True, enabled_at=now())
                 state.set('settings', settings)
@@ -568,6 +601,8 @@ def command(args, csl):
             raise SystemExit(75 if receipt['retryable'] else 1) from None
         attesting = workspace or args.sync_action in ('attest-installation', 'recover-connect-enrollment', 'standalone-writer', 'bind-host-environment')
         if state is not None and not workspace and args.sync_action not in ('status', 'attest-installation', 'recover-connect-enrollment', 'standalone-writer', 'bind-host-environment'): state.set('last_error', error.code)
+        if state is not None and error.code == 'device_removed':
+            state.set('removed_device_id', state.get('device_id'))
         if args.sync_action == 'sign-in' and error.code == 'sign_in_timeout' and state is not None:
             recovery = recovery_action(state, state.get('settings', {}), {'state': 'signed_out'})
             retry = recovery['argv'] + ['--sign-in-timeout', str(getattr(args, 'sign_in_timeout', 180))]
@@ -756,6 +791,7 @@ def add_commands(subparsers, csl):
     mode.add_argument('--manual-browser', action='store_true', help='Write the authorization URL to a private state file, never logs; open it in your own system browser.')
     mode.add_argument('--device-code', action='store_true', help='Approve with a verification URL and user code on another device; no local browser or callback needed.')
     signin.add_argument('--expected-account-id', type=account_id, help='Refuse approval by a different account (24 lowercase hex characters).')
+    signin.add_argument('--new-installation', action='store_true', help='Enroll this collector under a new installation ID (after it was removed from Devices).')
     signin.add_argument('--reuse-existing', action='store_true', help='Verify and reuse an enabled sign-in with matching profile settings and owner, without new consent or checkpoint reset.')
     status = actions.add_parser('status', help='Short local collector status; no network calls or credentials.')
     status.add_argument('--follow', action='store_true', help='Read-only progress view; Ctrl-C closes this view, not the collector.')

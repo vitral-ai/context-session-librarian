@@ -22,7 +22,7 @@ ERROR_CODES = {'writer_cancel_unauthorized', 'writer_handoff_acquired', 'writer_
                'unauthenticated', 'session_revoked', 'forbidden', 'not_found', 'invalid_input',
                'prefix_mismatch', 'revision_conflict', 'idempotency_conflict', 'limit_exceeded',
                'writer_device_required', 'writer_fenced', 'writer_in_use', 'writer_snapshot_changed',
-               'writer_request_conflict', 'writer_unsupported_source', 'writer_snapshot_incomplete', 'tombstoned', 'package_unavailable', 'unavailable', 'quota_exceeded', 'invalid_grant'}
+               'writer_request_conflict', 'writer_unsupported_source', 'writer_snapshot_incomplete', 'tombstoned', 'package_unavailable', 'unavailable', 'quota_exceeded', 'invalid_grant', 'device_removed'}
 
 
 def checked_url(value):

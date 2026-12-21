@@ -16,7 +16,8 @@ from csl_sync_state import SyncError, exclusive, now, startup_lock
 LOCK_ENV = 'CSL_SYNC_PASS_LOCK_FD'
 WATCH_TERMINAL_EXIT = 78
 FIRST_PASS_ENV = 'CSL_SYNC_WATCH_FIRST_PASS'
-AUTH_ERRORS = {'sign_in_required', 'credential_revoked', 'session_revoked', 'refresh_outcome_unknown'}
+AUTH_ERRORS = {'sign_in_required', 'credential_revoked', 'session_revoked', 'refresh_outcome_unknown', 'device_removed'}
+REMOVED_POLL_SECONDS = 30
 
 
 def darwin_process_birth(pid):
@@ -224,6 +225,18 @@ def pass_error(stderr):
                 code in AUTH_ERRORS or (value.get('state') == 'stopped' and value.get('retryable') is False))
             return code, terminal
     return None, False
+
+
+def wait_while_removed(state, removed, sleep=time.sleep):
+    """Idle, holding no lock, while this installation stays removed from the
+    account. A new-installation sign-in changes the ID and ends the wait."""
+    announced = False
+    while removed(state):
+        if not announced:
+            print(json.dumps({'state': 'device_removed', 'retry_in_seconds': REMOVED_POLL_SECONDS}),
+                  file=sys.stderr, flush=True)
+            announced = True
+        sleep(REMOVED_POLL_SECONDS)
 
 
 def send_stop_notice(args, code):
