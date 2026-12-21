@@ -137,13 +137,17 @@ def recovery_action(state, settings, authentication):
         if value:
             option = 'environment-name' if key == 'environment' else key.replace('_', '-')
             argv.extend(['--' + option, str(value)])
-    if settings.get('manual_browser'):
+    # R9-8: a removed installation is often re-enrolled from another screen
+    # (a Vitral terminal or SSH), where no local browser can complete a
+    # loopback callback: its recovery always uses the device code, on every OS.
+    device_code = bool(settings.get('device_code')) or reason == 'device_removed'
+    if settings.get('manual_browser') and not device_code:
         argv.append('--manual-browser')
-    if settings.get('device_code'):
+    if device_code:
         argv.append('--device-code')
     if settings.get('expected_account_id'):
         argv.extend(['--expected-account-id', settings['expected_account_id']])
-    if type(settings.get('callback_port')) is int:
+    if type(settings.get('callback_port')) is int and not device_code:
         argv.extend(['--callback-port', str(settings['callback_port'])])
     if type(settings.get('refresh_replay_grace_seconds')) is int:
         argv.extend(['--refresh-replay-grace-seconds', str(settings['refresh_replay_grace_seconds'])])
@@ -154,7 +158,7 @@ def recovery_action(state, settings, authentication):
     if reason == 'device_removed':
         argv.append('--new-installation')
     instructions = None
-    if 'manual_browser' not in settings or 'callback_port' not in settings:
+    if not device_code and ('manual_browser' not in settings or 'callback_port' not in settings):
         instructions = 'On a headless host, add --manual-browser --callback-port PORT and forward that loopback port to your browser.'
     return dict(reason=reason, argv=argv, instructions=instructions,
                 command=sign_in_retry_command(argv))

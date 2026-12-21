@@ -164,6 +164,33 @@ class DeviceRemovedTests(unittest.TestCase):
             adopt_previous_installation(self.state)
             self.assertIsNotNone(self.state.get('host_binding'))
 
+    def test_removed_recovery_uses_the_device_code_on_a_browser_installation(self):
+        # R9-8 (macOS): a browser-flow installation's recovery is run from a
+        # terminal that cannot open a local browser; it uses the device code.
+        from codex_sessions import build_parser
+        from csl_sync import recovery_action
+        settings = dict(self.state.get('settings'), device_code=False, manual_browser=True, callback_port=0)
+        self.state.set('settings', settings)
+        self.state.set('removed_device_id', self.old)
+        action = recovery_action(self.state, settings, {'state': 'ok'})
+        argv = action['argv']
+        self.assertEqual(action['reason'], 'device_removed')
+        self.assertIn('--device-code', argv)
+        self.assertIn('--new-installation', argv)
+        self.assertNotIn('--manual-browser', argv)
+        self.assertNotIn('--callback-port', argv)
+        self.assertIsNone(action['instructions'])
+        start = argv.index('sync')
+        parsed = build_parser().parse_args(argv[start:])
+        self.assertTrue(parsed.device_code)
+        # An ordinary sign-in keeps the installation's own flow.
+        self.state.set('removed_device_id', None)
+        self.state.set('last_error', 'sign_in_required')
+        ordinary = recovery_action(self.state, settings, {'state': 'signed_out'})['argv']
+        self.assertNotIn('--device-code', ordinary)
+        self.assertIn('--manual-browser', ordinary)
+        self.assertIn('--callback-port', ordinary)
+
     def test_explicit_flag_and_ordinary_sign_in(self):
         self.assertEqual(self.sign_in()['installation_id'], self.old)
         self.assertNotEqual(self.sign_in('--new-installation')['installation_id'], self.old)
