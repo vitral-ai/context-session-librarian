@@ -276,6 +276,15 @@ class Collector:
                 try:
                     local = self.state.session(provider, native_id)
                     writer = local.get('writer') or {}
+                    if (provider in ('codex', 'claude') and writer.get('state') == 'released' and
+                            local.get('writer_adopt_probe') != self.state.get('device_id')):
+                        # R9-11b: a removed device may have left this conversation's
+                        # writer empty; the registry hands it back here (once).
+                        from csl_sync_writer import adopt_removed_writer
+                        with sync_native_lock(provider, native_id):
+                            if adopt_removed_writer(self.state, self.registry, provider, native_id):
+                                local = self.state.session(provider, native_id)
+                                writer = local.get('writer') or {}
                     # Handed off from this device (moved away) and unchanged since its last
                     # verified sync: nothing to upload and nothing this device may write.
                     if (provider in ('codex', 'claude') and writer.get('state') == 'released' and

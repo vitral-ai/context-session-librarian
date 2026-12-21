@@ -120,6 +120,35 @@ class CacheTests(unittest.TestCase):
             self.assertTrue(result['sessions'][0]['unchanged'])
             self.assertEqual((self.local()['status'], self.local()['last_error']), ('synced', None))
 
+    def test_handed_off_session_a_removed_device_left_is_adopted_once(self):
+        # R9-11b: the registry hands this installation back the writer of an
+        # unchanged conversation a removed device left; the pass records it.
+        from csl_sync_writer import profile_binding, read_fence, save_fence
+        self.assertEqual(self.run_pass()['synced'], 1)
+        local = self.local()
+        local['writer'] = dict(state='released', device_id=self.state.get('device_id'), generation=2,
+                               endpoint=self.state.get('settings', {}).get('endpoint'), registry_id='ss_fixture',
+                               snapshot_id='old', account_id='a' * 24)
+        self.state.save_session('codex', self.sid, local)
+        save_fence('codex', self.sid, 'released', profile_binding(self.state))
+        registry = self.collector.registry
+        call = registry.call
+        adopts = []
+        def answer(method, target, **kwargs):
+            if target.endswith('/writer/adopt'):
+                adopts.append(kwargs)
+                return dict(device_id=self.state.get('device_id'), generation=3, state='active', snapshot_id='snap')
+            return call(method, target, **kwargs)
+        with patch.object(registry, 'call', side_effect=answer), \
+             patch('csl_sync_writer.Writer.attest', return_value='a' * 24):
+            result = self.run_pass()
+            self.assertEqual(result['errors'], 0, result)  # still unchanged: nothing to upload
+            self.assertEqual((self.local()['writer']['state'], self.local()['writer']['generation']), ('active', 3))
+            self.assertEqual(read_fence('codex', self.sid)['state'], 'active')
+            self.run_pass()
+        self.assertEqual(len(adopts), 1)
+        self.assertEqual(adopts[0]['headers'], {'X-Vitral-Writer-Adopt': '1'})
+
     def test_handed_off_session_changed_here_still_reports_the_fence(self):
         self.assertEqual(self.run_pass()['synced'], 1)
         self.hand_off()

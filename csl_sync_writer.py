@@ -180,6 +180,57 @@ def adopt_registry_writer(state, registry, provider, identifier, local, response
     return {'X-Vitral-Session-Writer': str(record['generation'])}
 
 
+def adopt_removed_writer(state, registry, provider, identifier):
+    """R9-11b: ask the registry once for the writer of a conversation this
+    installation released, which a removed device then left empty (or still
+    holds). Nothing is uploaded, so an unchanged conversation heals too.
+
+    Only for a released local record of this exact device and endpoint, with
+    this profile's released fence, and only once per device (any refusal is
+    final). The writer is recorded only if it names this device at a higher
+    generation and the registry attests the device again. Caller holds
+    native_lock. Returns True when the writer was adopted."""
+    if provider not in ('codex', 'claude'):
+        return False
+    local = state.session(provider, identifier)
+    previous = local.get('writer')
+    device = state.get('device_id')
+    endpoint = state.get('settings', {}).get('endpoint')
+    if (not isinstance(previous, dict) or previous.get('state') != 'released' or not device or
+            previous.get('device_id') != device or previous.get('endpoint') != endpoint or
+            not isinstance(previous.get('registry_id'), str) or type(previous.get('generation')) is not int or
+            local.get('writer_adopt_probe') == device):
+        return False
+    fence = read_fence(provider, identifier)
+    if not fence or fence['state'] != 'released' or fence.get('binding') != profile_binding(state):
+        return False
+    try:
+        native_id(previous['registry_id'])
+        writer = registry.call('POST', '/sessions/' + previous['registry_id'] + '/writer/adopt', body={},
+                               headers={'X-Vitral-Writer-Adopt': '1'})
+    except SyncError as error:
+        if error.status is not None and 400 <= error.status < 500:
+            local['writer_adopt_probe'] = device  # refused: not a removed device's session
+            state.save_session(provider, identifier, local)
+        return False
+    if (not isinstance(writer, dict) or writer.get('device_id') != device or writer.get('state') != 'active' or
+            type(writer.get('generation')) is not int or
+            not previous['generation'] < writer['generation'] < (1 << 53) or
+            not isinstance(writer.get('snapshot_id'), str) or not writer['snapshot_id']):
+        return False
+    try:
+        account = Writer(state, registry).attest(device)
+    except SyncError:
+        return False
+    record = dict(endpoint=endpoint, registry_id=previous['registry_id'], snapshot_id=writer['snapshot_id'],
+                  device_id=device, account_id=account, generation=writer['generation'], state='active')
+    local['writer'] = record
+    local['writer_adopt_probe'] = device
+    state.save_session(provider, identifier, local)
+    save_fence(provider, identifier, 'active', profile_binding(state), writer=writer_incarnation(record))
+    return True
+
+
 def write_headers(state, provider, identifier, registry=None):
     fence = check_fence(state, provider, identifier, uploading=True)
     record = state.session(provider, identifier).get('writer')
