@@ -147,6 +147,10 @@ def recovery_action(state, settings, authentication):
         argv.extend(['--callback-port', str(settings['callback_port'])])
     if type(settings.get('refresh_replay_grace_seconds')) is int:
         argv.extend(['--refresh-replay-grace-seconds', str(settings['refresh_replay_grace_seconds'])])
+    if WINDOWS:
+        # A Windows collector task ends while signed out and only starts at
+        # logon; the person who runs this command expects syncing to resume.
+        argv.append('--start-service')
     if reason == 'device_removed':
         argv.append('--new-installation')
     instructions = None
@@ -322,6 +326,54 @@ def configure_choice(state, selection=None, *, limit=None, folders=()):
 
 
 def command(args, csl):
+    _command(args, csl)
+    if args.sync_action == 'sign-in' and getattr(args, 'start_service', False) and WINDOWS:
+        start_windows_collector(args.sync_home)
+
+
+# Start this user's own collector task for this state directory, if it is not
+# running. Runs after sign-in has released the collector lock. Best effort: a
+# failure only tells the person how to start it.
+START_WINDOWS_COLLECTOR = r'''
+$ErrorActionPreference = 'Stop'
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$want = [IO.Path]::GetFullPath($env:CSL_SYNC_HOME).TrimEnd('\')
+foreach ($task in @(Get-ScheduledTask -TaskPath '\')) {
+    $sid = [string]$task.Principal.UserId
+    if ($sid -notmatch '^S-1-') {
+        try { $sid = ([Security.Principal.NTAccount]::new($sid)).Translate([Security.Principal.SecurityIdentifier]).Value } catch { continue }
+    }
+    if ($sid -ine $me -or @($task.Actions).Count -ne 1) { continue }
+    $match = [regex]::Match([string]$task.Actions[0].Arguments, '^"([^"]+)" "([^"]+)" ([A-Za-z0-9+/]+=*)$')
+    if (-not $match.Success -or [IO.Path]::GetFileName($match.Groups[1].Value) -ine 'run-sync-task.py') { continue }
+    if ([IO.Path]::GetFullPath($match.Groups[2].Value).TrimEnd('\') -ine $want) { continue }
+    if ($task.State -ne 'Running') { Start-ScheduledTask -TaskName $task.TaskName -TaskPath '\' }
+    'started'; exit 0
+}
+'missing'
+'''
+
+
+def start_windows_collector(home):
+    import base64
+    import subprocess
+    env = dict(os.environ, CSL_SYNC_HOME=str(home))
+    # Encoded, so no command-line quoting can change the script.
+    script = base64.b64encode(START_WINDOWS_COLLECTOR.encode('utf-16-le')).decode('ascii')
+    try:
+        result = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                                 '-EncodedCommand', script], env=env, capture_output=True, text=True, timeout=60)
+        outcome = result.stdout.strip().splitlines()[-1:] if result.returncode == 0 else []
+    except (OSError, subprocess.SubprocessError):
+        outcome = []
+    if outcome == ['started']:
+        print('Collector service started; syncing resumes.', file=sys.stderr, flush=True)
+    else:
+        print('Signed in. Start your collector service (or sign out of Windows and back in) to resume syncing.',
+              file=sys.stderr, flush=True)
+
+
+def _command(args, csl):
     state = None
     workspace = args.sync_action in ('workspace-push', 'workspace-fetch')
     workspace_request = None
@@ -793,6 +845,7 @@ def add_commands(subparsers, csl):
     signin.add_argument('--expected-account-id', type=account_id, help='Refuse approval by a different account (24 lowercase hex characters).')
     signin.add_argument('--new-installation', action='store_true', help='Enroll this collector under a new installation ID (after it was removed from Devices).')
     signin.add_argument('--reuse-existing', action='store_true', help='Verify and reuse an enabled sign-in with matching profile settings and owner, without new consent or checkpoint reset.')
+    signin.add_argument('--start-service', action='store_true', help='Windows: after sign-in, start this user\'s collector task for this state directory.')
     status = actions.add_parser('status', help='Short local collector status; no network calls or credentials.')
     status.add_argument('--follow', action='store_true', help='Read-only progress view; Ctrl-C closes this view, not the collector.')
     status.add_argument('--interval', type=positive, default=2, help='Seconds between local progress snapshots.')
