@@ -133,7 +133,8 @@ else:
             with patch.object(observe, '_read', busy), patch.object(observe.time, 'sleep') as sleep:
                 with self.assertRaises(SyncError) as error:
                     ObservedState(state.root)
-            self.assertEqual(error.exception.code, 'observation_unverified')
+            # R8-6 long pass: a watcher mid-pass is busy (asked again), not unverified.
+            self.assertEqual((error.exception.code, error.exception.retryable), ('collector_busy', True))
             waits = [c.args[0] for c in sleep.call_args_list]
             self.assertEqual(len(waits), observe.OPEN_ATTEMPTS - 1)
             self.assertLessEqual(sum(waits), 3.2)

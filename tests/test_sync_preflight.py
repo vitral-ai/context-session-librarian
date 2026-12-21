@@ -212,7 +212,8 @@ class PreflightTests(unittest.TestCase):
                 for race in (dict(fresh=dict(side_effect=FileNotFoundError())),
                              dict(attest=dict(side_effect=SyncError('registry_unavailable', retryable=True))),
                              dict(attest=dict(side_effect=SyncError('server_error', status=503, retryable=True))),
-                             dict(fresh=dict(side_effect=[True, False]))):
+                             dict(fresh=dict(side_effect=[True, False])),
+                             dict(fresh=dict(side_effect=SyncError('collector_busy', retryable=True)))):
                     with self.assertRaises(SyncError) as busy:
                         probe(**race)
                     self.assertEqual((busy.exception.code, busy.exception.retryable), ('collector_busy', True))
