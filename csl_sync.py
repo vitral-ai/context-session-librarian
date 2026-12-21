@@ -118,6 +118,27 @@ def device_removed(state):
     return removed is not None and removed == state.get('device_id')
 
 
+MAX_REMOVED_INSTALLATIONS = 8
+
+
+def record_removed_installation(state):
+    """R9-11c: before a new installation ID replaces this profile's, keep the
+    old one when the Registry reported it removed (device_removed), so this
+    machine's Host can still accept what that installation recorded here. A
+    re-enrollment without that report records nothing."""
+    previous = state.get('device_id')
+    if not isinstance(previous, str) or state.get('removed_device_id') != previous:
+        return
+    history = [d for d in (state.get('removed_installations') or []) if isinstance(d, str) and d != previous]
+    state.set('removed_installations', (history + [previous])[-MAX_REMOVED_INSTALLATIONS:])
+
+
+def removed_installations(state):
+    """Local only: this profile's earlier installation IDs the Registry removed."""
+    current = state.get('device_id')
+    return [d for d in (state.get('removed_installations') or []) if isinstance(d, str) and d != current]
+
+
 def recovery_action(state, settings, authentication):
     reason = state.get('last_error')
     auth_state = authentication.get('state')
@@ -402,7 +423,7 @@ def _command(args, csl):
             from csl_sync_mutation import read_wire
             from csl_workspace import validate_push, validate_fetch
             workspace_request = (validate_fetch if args.sync_action == 'workspace-fetch' else validate_push)(read_wire(sys.stdin.buffer))
-        if (workspace or args.sync_action in ('attest-installation', 'recover-connect-enrollment', 'standalone-writer', 'bind-host-environment')) and not (Path(args.sync_home).expanduser() / 'state.sqlite').is_file():
+        if (workspace or args.sync_action in ('attest-installation', 'removed-installations', 'recover-connect-enrollment', 'standalone-writer', 'bind-host-environment')) and not (Path(args.sync_home).expanduser() / 'state.sqlite').is_file():
             raise SyncError('sign_in_required')
         if args.sync_action == 'sign-in-state':
             print(json.dumps(sign_in_state(args.sync_home), separators=(',', ':')), flush=True)
@@ -444,6 +465,9 @@ def _command(args, csl):
             return
         if action == 'attest-installation':
             print(json.dumps(attest_installation(state), separators=(',', ':')))
+            return
+        if action == 'removed-installations':
+            print(json.dumps({'removed_installations': removed_installations(state)}, separators=(',', ':')))
             return
         if action == 'status':
             while True:
@@ -595,6 +619,7 @@ def _command(args, csl):
                     if getattr(args, 'manual_browser', False): authorization_file.unlink(missing_ok=True)
                 if new_installation:
                     from csl_sync_writer import adopt_previous_installation
+                    record_removed_installation(state)
                     state.set('device_id', options['device_id'])
                     state.set('removed_device_id', None)
                     adopt_previous_installation(state)
@@ -659,8 +684,8 @@ def _command(args, csl):
             receipt = failure(workspace_request, error)
             print(json.dumps(receipt, separators=(',', ':')), flush=True)
             raise SystemExit(75 if receipt['retryable'] else 1) from None
-        attesting = workspace or args.sync_action in ('attest-installation', 'recover-connect-enrollment', 'standalone-writer', 'bind-host-environment')
-        if state is not None and not workspace and args.sync_action not in ('status', 'attest-installation', 'recover-connect-enrollment', 'standalone-writer', 'bind-host-environment'): state.set('last_error', error.code)
+        attesting = workspace or args.sync_action in ('attest-installation', 'removed-installations', 'recover-connect-enrollment', 'standalone-writer', 'bind-host-environment')
+        if state is not None and not workspace and args.sync_action not in ('status', 'attest-installation', 'removed-installations', 'recover-connect-enrollment', 'standalone-writer', 'bind-host-environment'): state.set('last_error', error.code)
         if state is not None and error.code == 'device_removed':
             state.set('removed_device_id', state.get('device_id'))
         if args.sync_action == 'sign-in' and error.code == 'sign_in_timeout' and state is not None:
@@ -684,7 +709,7 @@ def _command(args, csl):
             print(json.dumps(failure(workspace_request, SyncError('workspace_outcome_unknown', retryable=True)), separators=(',', ':')), flush=True)
             raise SystemExit(75) from None
         print(json.dumps({'state': 'stopped', 'error': 'sync_failed'}), file=sys.stderr)
-        raise SystemExit(1 if args.sync_action in ('attest-installation', 'recover-connect-enrollment', 'standalone-writer', 'bind-host-environment') else 2) from None
+        raise SystemExit(1 if args.sync_action in ('attest-installation', 'removed-installations', 'recover-connect-enrollment', 'standalone-writer', 'bind-host-environment') else 2) from None
     finally:
         if state is not None: state.close()
 
@@ -867,6 +892,8 @@ def add_commands(subparsers, csl):
     actions.add_parser('register-device', help='Register this signed-in installation without uploading sessions.')
     attest = actions.add_parser('attest-installation', help='Read server-attested account/device identity; may refresh this installation sign-in. No transcript upload.')
     attest.add_argument('--json', required=True, action='store_true', help='Only account_id and device_id on success; no stdout on failure.')
+    removed = actions.add_parser('removed-installations', help="List this profile's earlier installation IDs the Registry removed (local; read-only).")
+    removed.add_argument('--json', required=True, action='store_true')
     mutation = actions.add_parser('standalone-writer', help='Serialize a fixed standalone writer operation through the verified running watcher.')
     mutation.add_argument('--json-stdin', required=True, action='store_true', help='Read a closed writer request, at most 16 KiB; no stdout on failure.')
     binding = actions.add_parser('bind-host-environment', help='Compare-and-set an owner-attested local Host display association, preserving collector identity and checkpoints.')
