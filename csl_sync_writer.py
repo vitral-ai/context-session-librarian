@@ -145,6 +145,41 @@ def native_lock(provider, identifier, wait=0):
         yield
 
 
+def adopt_registry_writer(state, registry, provider, identifier, local, response):
+    """R9-11: record the writer the registry handed this installation.
+
+    The registry names this device the active writer of a session it took over
+    from a removed device (or healed after an earlier takeover). Only a session
+    with no local writer record is adopted, only for this exact profile, device
+    and endpoint, and only after the registry attests the device again.
+    Caller holds native_lock and passes the pass's own session record, so a
+    later save of that record keeps the writer. Returns the writer headers, or
+    None when nothing was adopted."""
+    if provider not in ('codex', 'claude') or local.get('writer') is not None:
+        return None
+    writer = response.get('writer') if isinstance(response, dict) else None
+    device = state.get('device_id')
+    if (not isinstance(writer, dict) or not device or writer.get('device_id') != device or
+            writer.get('state') != 'active' or type(writer.get('generation')) is not int or
+            not 0 < writer['generation'] < (1 << 53) or not isinstance(response.get('id'), str) or
+            response.get('provider') != provider or response.get('native_id') != identifier):
+        return None
+    fence = read_fence(provider, identifier)
+    if fence is not None and (fence.get('binding') != profile_binding(state) or fence['state'] != 'active'):
+        return None
+    try:
+        account = Writer(state, registry).attest(device)
+    except SyncError:
+        return None
+    record = dict(endpoint=state.get('settings', {}).get('endpoint'), registry_id=response['id'],
+                  snapshot_id=response.get('snapshot_id'), device_id=device, account_id=account,
+                  generation=writer['generation'], state='active')
+    local['writer'] = record
+    state.save_session(provider, identifier, local)
+    save_fence(provider, identifier, 'active', profile_binding(state), writer=writer_incarnation(record))
+    return {'X-Vitral-Session-Writer': str(record['generation'])}
+
+
 def write_headers(state, provider, identifier, registry=None):
     fence = check_fence(state, provider, identifier, uploading=True)
     record = state.session(provider, identifier).get('writer')

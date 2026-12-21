@@ -383,6 +383,9 @@ class WriterTests(unittest.TestCase):
         self.assertTrue(any('/content?' in url for url,_ in requests))
         self.assertTrue(any(url.endswith('/view') for url,_ in requests))
         self.assertTrue(all(headers.get('X-Vitral-Session-Writer') == '1' for _,headers in requests))
+        # R9-11: the session upload says this collector records a handed writer.
+        session_puts = [h for url, h in requests if '/content?' not in url and not url.endswith('/view')]
+        self.assertEqual([h.get('X-Vitral-Writer-Adopt') for h in session_puts], ['1'])
 
     def test_other_provider_upload_keeps_legacy_path(self):
         peer = Peer(); self.addCleanup(peer.close)
