@@ -125,7 +125,7 @@ class AdoptRemovedWriterTests(AdoptRegistryWriterTests):
     def test_adopts_the_handed_writer_once(self):
         from csl_sync_writer import profile_binding, read_fence, write_headers
         self.released()
-        registry, calls = self.registry(dict(device_id=self.device, generation=4, state='active', snapshot_id='snap'))
+        registry, calls = self.registry(dict(device_id=self.device, generation=4, state='active', snapshot_id='snap', recording_id='ss_x'))
         self.assertTrue(self.adopt_removed(registry))
         self.assertEqual(calls, [('POST', '/sessions/ss_x/writer/adopt',
                                   {'body': {}, 'headers': {'X-Vitral-Writer-Adopt': '1'}})])
@@ -155,7 +155,7 @@ class AdoptRemovedWriterTests(AdoptRegistryWriterTests):
 
     def test_only_this_devices_released_record_asks(self):
         from csl_sync_writer import profile_binding, save_fence
-        registry, calls = self.registry(dict(device_id=self.device, generation=9, state='active', snapshot_id='s'))
+        registry, calls = self.registry(dict(device_id=self.device, generation=9, state='active', snapshot_id='s', recording_id='ss_x'))
         cases = {
             'active': dict(state='active'), 'another device': dict(device_id='other'),
             'another endpoint': dict(endpoint='https://elsewhere.test/registry'),
@@ -165,18 +165,18 @@ class AdoptRemovedWriterTests(AdoptRegistryWriterTests):
             record.update(change)
             self.state.save_session('codex', 'native', {'files': {}, 'view': {}, 'writer': record})
             self.assertFalse(self.adopt_removed(registry), name)
-        # No local record, or another profile's fence.
-        self.state.save_session('codex', 'native', {'files': {}, 'view': {}})
-        self.assertFalse(self.adopt_removed(registry))
+        # Another profile's fence.
         self.released()
         save_fence('codex', 'native', 'released', dict(profile_binding(self.state), profile='/elsewhere'))
         self.assertFalse(self.adopt_removed(registry))
         self.assertEqual(calls, [])
 
     def test_an_answer_not_for_this_device_or_not_newer_is_not_recorded(self):
-        answers = [dict(device_id='other', generation=4, state='active', snapshot_id='s'),
-                   dict(device_id=None, generation=3, state='active', snapshot_id='s'),
-                   dict(device_id=None, generation=4, state='released', snapshot_id='s')]
+        answers = [dict(device_id='other', generation=4, state='active', snapshot_id='s', recording_id='ss_x'),
+                   dict(device_id=None, generation=3, state='active', snapshot_id='s', recording_id='ss_x'),
+                   dict(device_id=None, generation=4, state='released', snapshot_id='s', recording_id='ss_x'),
+                   dict(device_id=None, generation=4, state='active', snapshot_id='s', recording_id='ss_other'),
+                   dict(device_id=None, generation=4, state='active', recording_id='ss_x')]
         for answer in answers:
             if answer['device_id'] is None:
                 answer['device_id'] = self.device
@@ -187,6 +187,36 @@ class AdoptRemovedWriterTests(AdoptRegistryWriterTests):
         # The device is not attested again.
         self.released()
         self.attest_ok = False
-        registry, _ = self.registry(dict(device_id=self.device, generation=4, state='active', snapshot_id='s'))
+        registry, _ = self.registry(dict(device_id=self.device, generation=4, state='active', snapshot_id='s', recording_id='ss_x'))
         self.assertFalse(self.adopt_removed(registry))
         self.assertEqual(self.state.session('codex', 'native')['writer']['state'], 'released')
+
+    def test_a_synced_conversation_without_a_record_asks_by_its_name(self):
+        # cl-verify: the walked R9-11 sessions have no local writer record.
+        from csl_sync_writer import profile_binding, read_fence, save_fence
+        synced = {'files': {'main': {}}, 'view': {}, 'status': 'synced'}
+        registry, calls = self.registry(dict(device_id=self.device, generation=4, state='active',
+                                             snapshot_id='snap', recording_id='ss_new'))
+        # Not yet synced, nothing synced, or this profile's active fence: never asks.
+        for local in ({'files': {'main': {}}, 'view': {}, 'status': 'syncing'}, {'files': {}, 'view': {}, 'status': 'synced'}):
+            self.state.save_session('codex', 'native', local)
+            self.assertFalse(self.adopt_removed(registry))
+        self.state.save_session('codex', 'native', dict(synced))
+        save_fence('codex', 'native', 'active', profile_binding(self.state))
+        self.assertFalse(self.adopt_removed(registry))
+        self.assertEqual(calls, [])
+        # No fence: asks by provider and conversation, records the recording it names.
+        from csl_sync_writer import fence_path
+        fence_path('codex', 'native').unlink()
+        self.assertTrue(self.adopt_removed(registry))
+        self.assertEqual(calls[0][:2], ('POST', '/sessions/codex/native/writer/adopt'))
+        record = self.state.session('codex', 'native')['writer']
+        self.assertEqual((record['registry_id'], record['generation'], record['state']), ('ss_new', 4, 'active'))
+        self.assertEqual(read_fence('codex', 'native')['state'], 'active')
+        # A refusal for another conversation is final.
+        self.state.save_session('codex', 'other', dict(synced))
+        from csl_sync_writer import adopt_removed_writer
+        refusing, refused = self.registry(SyncError('writer_in_use', status=409))
+        self.assertFalse(adopt_removed_writer(self.state, refusing, 'codex', 'other'))
+        self.assertFalse(adopt_removed_writer(self.state, refusing, 'codex', 'other'))
+        self.assertEqual(len(refused), 1)

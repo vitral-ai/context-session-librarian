@@ -181,48 +181,60 @@ def adopt_registry_writer(state, registry, provider, identifier, local, response
 
 
 def adopt_removed_writer(state, registry, provider, identifier):
-    """R9-11b: ask the registry once for the writer of a conversation this
-    installation released, which a removed device then left empty (or still
-    holds). Nothing is uploaded, so an unchanged conversation heals too.
+    """R9-11b: ask the registry once for the writer of a conversation that a
+    removed device left empty (or still holds). Nothing is uploaded, so an
+    unchanged conversation heals too.
 
-    Only for a released local record of this exact device and endpoint, with
-    this profile's released fence, and only once per device (any refusal is
-    final). The writer is recorded only if it names this device at a higher
-    generation and the registry attests the device again. Caller holds
-    native_lock. Returns True when the writer was adopted."""
+    Asked for a synced conversation with no local writer record (fence absent
+    or this profile's released fence), or for a released record of this exact
+    device and endpoint (with this profile's released fence); once per device,
+    any refusal is final. The writer is recorded only if it names this device,
+    is active at a higher generation (than a released record), and the
+    registry attests the device again. Caller holds native_lock. Returns True
+    when the writer was adopted."""
     if provider not in ('codex', 'claude'):
         return False
     local = state.session(provider, identifier)
     previous = local.get('writer')
     device = state.get('device_id')
     endpoint = state.get('settings', {}).get('endpoint')
-    if (not isinstance(previous, dict) or previous.get('state') != 'released' or not device or
-            previous.get('device_id') != device or previous.get('endpoint') != endpoint or
-            not isinstance(previous.get('registry_id'), str) or type(previous.get('generation')) is not int or
-            local.get('writer_adopt_probe') == device):
+    if not device or not endpoint or local.get('writer_adopt_probe') == device:
         return False
     fence = read_fence(provider, identifier)
-    if not fence or fence['state'] != 'released' or fence.get('binding') != profile_binding(state):
+    released_fence = bool(fence) and fence['state'] == 'released' and fence.get('binding') == profile_binding(state)
+    if previous is None:
+        if local.get('status') != 'synced' or not local.get('files') or (fence and not released_fence):
+            return False
+        path = ('/sessions/' + urllib.parse.quote(provider, safe='') + '/' +
+                urllib.parse.quote(native_id(identifier), safe='') + '/writer/adopt')
+        floor = 0
+    elif (isinstance(previous, dict) and previous.get('state') == 'released' and previous.get('device_id') == device and
+            previous.get('endpoint') == endpoint and isinstance(previous.get('registry_id'), str) and
+            re.fullmatch(r'[A-Za-z0-9_-]{1,128}', previous['registry_id']) and
+            type(previous.get('generation')) is int and released_fence):
+        path = '/sessions/' + previous['registry_id'] + '/writer/adopt'
+        floor = previous['generation']
+    else:
         return False
     try:
-        native_id(previous['registry_id'])
-        writer = registry.call('POST', '/sessions/' + previous['registry_id'] + '/writer/adopt', body={},
-                               headers={'X-Vitral-Writer-Adopt': '1'})
+        writer = registry.call('POST', path, body={}, headers={'X-Vitral-Writer-Adopt': '1'})
     except SyncError as error:
         if error.status is not None and 400 <= error.status < 500:
-            local['writer_adopt_probe'] = device  # refused: not a removed device's session
+            local['writer_adopt_probe'] = device  # refused: not a removed device's conversation
             state.save_session(provider, identifier, local)
         return False
+    recording = writer.get('recording_id') if isinstance(writer, dict) else None
     if (not isinstance(writer, dict) or writer.get('device_id') != device or writer.get('state') != 'active' or
-            type(writer.get('generation')) is not int or
-            not previous['generation'] < writer['generation'] < (1 << 53) or
-            not isinstance(writer.get('snapshot_id'), str) or not writer['snapshot_id']):
+            type(writer.get('generation')) is not int or not floor < writer['generation'] < (1 << 53) or
+            not isinstance(writer.get('snapshot_id'), str) or not writer['snapshot_id'] or
+            not isinstance(recording, str) or (previous is not None and recording != previous['registry_id'])):
         return False
     try:
+        native_id(recording)
         account = Writer(state, registry).attest(device)
     except SyncError:
         return False
-    record = dict(endpoint=endpoint, registry_id=previous['registry_id'], snapshot_id=writer['snapshot_id'],
+    record = dict(endpoint=endpoint, registry_id=recording, snapshot_id=writer['snapshot_id'],
                   device_id=device, account_id=account, generation=writer['generation'], state='active')
     local['writer'] = record
     local['writer_adopt_probe'] = device

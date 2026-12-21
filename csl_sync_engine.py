@@ -276,8 +276,8 @@ class Collector:
                 try:
                     local = self.state.session(provider, native_id)
                     writer = local.get('writer') or {}
-                    if (provider in ('codex', 'claude') and writer.get('state') == 'released' and
-                            local.get('writer_adopt_probe') != self.state.get('device_id')):
+                    if (provider in ('codex', 'claude') and local.get('writer_adopt_probe') != self.state.get('device_id') and
+                            (writer.get('state') == 'released' or (not local.get('writer') and local.get('status') == 'synced'))):
                         # R9-11b: a removed device may have left this conversation's
                         # writer empty; the registry hands it back here (once).
                         from csl_sync_writer import adopt_removed_writer

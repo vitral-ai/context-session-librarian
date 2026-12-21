@@ -126,6 +126,8 @@ class CacheTests(unittest.TestCase):
         from csl_sync_writer import profile_binding, read_fence, save_fence
         self.assertEqual(self.run_pass()['synced'], 1)
         local = self.local()
+        local.pop('writer_adopt_probe', None)
+        self.state.set('settings', dict(self.state.get('settings') or {}, endpoint='https://example.test/registry'))
         local['writer'] = dict(state='released', device_id=self.state.get('device_id'), generation=2,
                                endpoint=self.state.get('settings', {}).get('endpoint'), registry_id='ss_fixture',
                                snapshot_id='old', account_id='a' * 24)
@@ -137,7 +139,7 @@ class CacheTests(unittest.TestCase):
         def answer(method, target, **kwargs):
             if target.endswith('/writer/adopt'):
                 adopts.append(kwargs)
-                return dict(device_id=self.state.get('device_id'), generation=3, state='active', snapshot_id='snap')
+                return dict(device_id=self.state.get('device_id'), generation=3, state='active', snapshot_id='snap', recording_id='ss_fixture')
             return call(method, target, **kwargs)
         with patch.object(registry, 'call', side_effect=answer), \
              patch('csl_sync_writer.Writer.attest', return_value='a' * 24):
