@@ -468,6 +468,8 @@ def _command(args, csl):
                 # A removed installation idles here, without the collector lock,
                 # so its new-installation sign-in can run; it never crash-loops.
                 wait_while_removed(state, device_removed)
+                from csl_sync_writer import adopt_previous_installation
+                adopt_previous_installation(state)
                 settings = state.get('settings', {})
                 if not settings.get('enabled') or not Tokens(state.root, settings).status()['signed_in']:
                     raise SyncError('sign_in_required')
@@ -588,8 +590,10 @@ def _command(args, csl):
                 finally:
                     if getattr(args, 'manual_browser', False): authorization_file.unlink(missing_ok=True)
                 if new_installation:
+                    from csl_sync_writer import adopt_previous_installation
                     state.set('device_id', options['device_id'])
                     state.set('removed_device_id', None)
+                    adopt_previous_installation(state)
                 state.reset_checkpoints()
                 settings.update(enabled=True, enabled_at=now())
                 state.set('settings', settings)

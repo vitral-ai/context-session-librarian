@@ -106,6 +106,64 @@ class DeviceRemovedTests(unittest.TestCase):
         self.assertEqual(recovery_action(self.state, self.state.get('settings'), {'state': 'signed_out'})['reason'],
                          'device_removed')
 
+    def test_new_installation_carries_local_writer_state_over(self):
+        import os
+        from unittest.mock import patch as env_patch
+        from csl_sync_writer import profile_binding, read_fence, save_fence
+        homes = Path(self.tmp.name) / 'providers'
+        with env_patch.dict(os.environ, {'CODEX_HOME': str(homes / 'codex'), 'CLAUDE_CONFIG_DIR': str(homes / 'claude')}):
+            old_binding = profile_binding(self.state)
+            other_binding = dict(old_binding, profile='/elsewhere')
+            writer = {'registry_id': 'ss_x', 'account_id': 'a' * 24, 'device_id': self.old, 'generation': 3,
+                      'endpoint': ENDPOINT}
+            cases = {'held': ('active', old_binding), 'moved': ('released', old_binding),
+                     'moving': ('releasing', old_binding), 'other': ('active', other_binding)}
+            for native, (status, binding) in cases.items():
+                save_fence('codex', native, status, binding)
+                self.state.save_session('codex', native, {'files': {}, 'view': {}, 'status': 'synced',
+                                                          'writer': dict(writer, state=status)})
+            self.state.set('host_binding', {'account_id': 'a' * 24, 'device_id': self.old, 'binding': None})
+            self.state.set('removed_device_id', self.old)
+            self.sign_in()
+            new = self.state.get('device_id')
+            new_binding = profile_binding(self.state)
+            self.assertIsNone(self.state.get('host_binding'))
+            self.assertIsNone(read_fence('codex', 'held'))
+            self.assertNotIn('writer', self.state.session('codex', 'held'))
+            self.assertEqual(read_fence('codex', 'moved')['binding'], new_binding)
+            self.assertEqual(self.state.session('codex', 'moved')['writer']['device_id'], new)
+            # Mid-move or another profile's fence: untouched, stays fenced.
+            self.assertEqual(read_fence('codex', 'moving')['binding'], old_binding)
+            self.assertEqual(self.state.session('codex', 'moving')['writer']['device_id'], self.old)
+            self.assertEqual(read_fence('codex', 'other')['binding'], other_binding)
+
+    def test_already_re_enrolled_profile_heals_at_watch_start(self):
+        # A machine re-enrolled by an older CSL kept the old installation's state.
+        import os
+        from unittest.mock import patch as env_patch
+        from csl_sync_writer import adopt_previous_installation, profile_binding, read_fence, save_fence
+        homes = Path(self.tmp.name) / 'providers'
+        with env_patch.dict(os.environ, {'CODEX_HOME': str(homes / 'codex'), 'CLAUDE_CONFIG_DIR': str(homes / 'claude')}):
+            old_binding = profile_binding(self.state)
+            save_fence('codex', 'held', 'active', old_binding)
+            self.state.save_session('codex', 'held', {'files': {}, 'view': {}, 'status': 'error',
+                'writer': {'device_id': self.old, 'endpoint': ENDPOINT, 'state': 'active', 'generation': 2}})
+            self.state.save_session('codex', 'plain', {'files': {}, 'view': {}, 'status': 'synced'})
+            self.state.set('host_binding', {'account_id': 'a' * 24, 'device_id': self.old, 'binding': None})
+            self.state.set('device_id', '33333333-3333-4333-8333-333333333333')
+            with patch('csl_sync_writer.native_lock') as lock:
+                lock.return_value.__enter__.return_value = None
+                lock.return_value.__exit__.return_value = False
+                adopt_previous_installation(self.state)
+                self.assertEqual(lock.call_count, 1)  # only the session that needed it
+            self.assertIsNone(self.state.get('host_binding'))
+            self.assertIsNone(read_fence('codex', 'held'))
+            self.assertNotIn('writer', self.state.session('codex', 'held'))
+            # A current-installation binding is kept.
+            self.state.set('host_binding', {'account_id': 'a' * 24, 'device_id': self.state.get('device_id'), 'binding': None})
+            adopt_previous_installation(self.state)
+            self.assertIsNotNone(self.state.get('host_binding'))
+
     def test_explicit_flag_and_ordinary_sign_in(self):
         self.assertEqual(self.sign_in()['installation_id'], self.old)
         self.assertNotEqual(self.sign_in('--new-installation')['installation_id'], self.old)
