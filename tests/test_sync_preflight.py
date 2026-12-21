@@ -176,6 +176,48 @@ class PreflightTests(unittest.TestCase):
                 self.assertFalse(lock.exists())
                 self.assertEqual({str(p): (p.read_bytes(),p.stat().st_mtime_ns) for p in Path(directory).rglob('*') if p.is_file()}, before)
 
+    def test_probe_names_why_it_is_unverified_and_retries_races(self):
+        """R9-2: an unverified probe names its reason; a race is a busy collector."""
+        from contextlib import closing
+        from csl_sync_state import State, exclusive
+        from csl_sync_watch import watch_owner
+        value = envelope()
+        target = value['intent']['target']
+        self.assertEqual(preflight.observe(Path('/nonexistent-r92'), value | {'expires_at': 0})['reason'], 'expired')
+        with tempfile.TemporaryDirectory() as directory, closing(State(Path(directory)/'profile')) as state:
+            native = Path(directory)/'native'
+            (native/'.csl-writers').mkdir(parents=True, mode=0o700)
+            state.set('device_id', target['device_id'])
+            state.set('settings', dict(enabled=True, endpoint='https://registry.invalid', kind='local'))
+            state.set('host_binding', dict(account_id=value['intent']['owner'], device_id=target['device_id'],
+                binding={k: target[k] for k in ('host_id', 'environment_id')}))
+            with exclusive(state.root), watch_owner(state):
+                def probe(**patches):
+                    attest = patches.get('attest', dict(return_value=value['intent']['owner']))
+                    fresh = patches.get('fresh', dict(return_value=True))
+                    with patch('csl_sync_providers.provider_home', return_value=native), \
+                            patch('csl_sync_writer.Writer.attest', **attest), \
+                            patch.object(preflight, 'fresh_without_lock', **fresh):
+                        return preflight.observe(state.root, value)
+                self.assertEqual(probe()['status'], 'eligible_fresh')
+                self.assertNotIn('reason', probe())
+                answer = probe(fresh=dict(return_value=False))
+                self.assertEqual((answer['status'], answer['reason']), ('unverified', 'fresh_known_here'))
+                answer = probe(attest=dict(return_value='b'*24))
+                self.assertEqual((answer['status'], answer['reason']), ('unverified', 'attestation'))
+                answer = probe(fresh=dict(side_effect=SyncError('observation_unverified', retryable=True)))
+                self.assertEqual((answer['status'], answer['reason']), ('unverified', 'observation_unverified'))
+                answer = probe(fresh=dict(side_effect=PermissionError()))
+                self.assertEqual((answer['status'], answer['reason']), ('unverified', 'os_error'))
+                for race in (dict(fresh=dict(side_effect=FileNotFoundError())),
+                             dict(attest=dict(side_effect=SyncError('registry_unavailable', retryable=True))),
+                             dict(attest=dict(side_effect=SyncError('server_error', status=503, retryable=True))),
+                             dict(fresh=dict(side_effect=[True, False])),
+                             dict(fresh=dict(side_effect=SyncError('collector_busy', retryable=True)))):
+                    with self.assertRaises(SyncError) as busy:
+                        probe(**race)
+                    self.assertEqual((busy.exception.code, busy.exception.retryable), ('collector_busy', True))
+
     def test_retired_exact_checkpoint_is_only_advisory_and_drift_conflicts(self):
         fixture = fixtures.ReturnTests('runTest')
         fixture.setUp()

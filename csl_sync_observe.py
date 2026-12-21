@@ -120,7 +120,9 @@ def consistent_image(path):
         if attempt < OPEN_ATTEMPTS - 1:
             time.sleep(delay)
             delay *= 2
-    raise ValueError()
+    # Every read was whole but the files kept changing: the watcher is in a
+    # pass (R8-6 long pass). Busy, so the caller asks again later.
+    raise SyncError('collector_busy', retryable=True)
 
 
 class ObservedState(State):
@@ -146,8 +148,10 @@ class ObservedState(State):
             self.db.execute('PRAGMA query_only=ON')
             if not self.get('device_id'):
                 raise ValueError()
-        except (ValueError, OSError, sqlite3.Error, SyncError):
+        except (ValueError, OSError, sqlite3.Error, SyncError) as error:
             if self.db is not None: self.db.close()
+            if isinstance(error, SyncError) and error.code == 'collector_busy':
+                raise
             raise SyncError('observation_unverified', retryable=True) from None
 
     def set(self, *args, **kwargs):

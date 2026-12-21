@@ -215,6 +215,29 @@ def observe_source(root, value):
         return answer
 
 
+# R9-2: races a second probe would not meet. The probe answers them as a busy
+# collector (exit 75), which the Host names collector_busy and the backend
+# asks again, instead of a final "unverified".
+TRANSIENT_CODES = ('registry_unavailable', 'account_busy')
+TRANSIENT_HTTP = (408, 429, 500, 502, 503, 504)
+
+
+def transient(error):
+    if isinstance(error, FileNotFoundError):
+        return True  # an entry went away during the scan (a provider rewrite)
+    return isinstance(error, SyncError) and (
+        error.code in TRANSIENT_CODES or getattr(error, 'status', None) in TRANSIENT_HTTP)
+
+
+def failure_reason(error):
+    """A closed, value-free name for why the probe could not verify."""
+    if isinstance(error, SyncError):
+        return error.code if writer.matches(r'[a-z][a-z0-9_]{0,47}', error.code) else 'sync_error'
+    if isinstance(error, OSError):
+        return 'os_error'
+    return 'invalid_local_state'
+
+
 @observational_reads()
 def observe(root, value):
     from csl_sync_observe import ObservedState, ObservedTokens, existing_lock, watcher, current_watcher
@@ -226,21 +249,27 @@ def observe(root, value):
         raise SyncError('invalid_standalone_probe_request')
     answer = {k: q[k] for k in ('schema_version', 'request_sha256', 'nonce', 'expires_at')}
     answer.update(request_id=q['intent']['request_id'], status='unverified')
-    if q['expires_at'] <= time.time(): return answer
+
+    def unverified(reason):
+        # R9-2: the reason is only named for the Host log; older Hosts read
+        # any extra field as unverified, which this answer already is.
+        return answer | dict(reason=reason)
+
+    if q['expires_at'] <= time.time(): return unverified('expired')
     try:
         with closing(ObservedState(root)) as state:
             identity = watcher(state)
             request = flat(q, identity)
             settings = state.get('settings', {})
-            if not settings.get('enabled'): return answer
+            if not settings.get('enabled'): return unverified('collector_disabled')
             # Exact Host transport owns enrollment verification; this local
             # identity-bound overlay must still match its target Host/environment.
             if state.get('host_binding') != dict(account_id=request['account_id'],
                     device_id=request['expected_device_id'], binding={k: request[k] for k in ('host_id', 'environment_id')}):
-                return answer
+                return unverified('host_binding')
             registry = Registry(settings['endpoint'], ObservedTokens(state.root), http=HTTP(timeout=7, attempts=1))
             if Writer(state, registry).attest(request['expected_device_id']) != request['account_id']:
-                return answer
+                return unverified('attestation')
             key = hashlib.sha256(request['native_id'].encode()).hexdigest()
             native = provider_home(request['provider'])
             lock = native / '.csl-writers' / (key + '.lock')
@@ -248,7 +277,7 @@ def observe(root, value):
             with nullcontext() if missing else existing_lock(lock, native_root=native):
                 try:
                     if missing:
-                        if not fresh_without_lock(state, request): return answer
+                        if not fresh_without_lock(state, request): return unverified('fresh_known_here')
                         status, proof = 'eligible_fresh', None
                     else:
                         status, proof = eligibility(state, registry, request)
@@ -260,13 +289,16 @@ def observe(root, value):
                     # An advisory fresh-path observation reserves nothing. It
                     # may not inspect a return without its existing lock, and
                     # any concurrently appearing lock makes this uncertain.
-                    if status != 'eligible_fresh': return answer
+                    if status != 'eligible_fresh': return unverified('fresh_known_here')
                     if not missing_lock(native, lock) or not fresh_without_lock(state, request):
-                        return answer
+                        # A writer appeared during the probe: ask again.
+                        raise SyncError('collector_busy', retryable=True)
                 current_watcher(state.root, identity)
-                if q['expires_at'] <= time.time(): return answer
+                if q['expires_at'] <= time.time(): return unverified('expired')
                 answer['status'] = status
                 if proof is not None: answer['retirement_proof_sha256'] = proof
                 return answer
-    except (SyncError, OSError, KeyError, TypeError, ProviderError):
-        return answer
+    except (SyncError, OSError, KeyError, TypeError, ProviderError) as error:
+        if isinstance(error, SyncError) and error.code == 'collector_busy' or transient(error):
+            raise SyncError('collector_busy', retryable=True) from None
+        return unverified(failure_reason(error))
