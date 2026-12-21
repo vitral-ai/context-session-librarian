@@ -597,7 +597,13 @@ class Collector:
             body['snapshot_id'] = snapshot_id
             local.update(snapshot_id=snapshot_id, status='syncing')
             self.state.save_session(provider, native_id, local)  # Fixed before the first remote write.
-            self.registry.call('PUT', path, body=body, headers=writer_headers, key=digest(body))
+            response = self.registry.call('PUT', path, body=body, headers=writer_headers, key=digest(body))
+            if not writer_headers and provider in ('codex', 'claude'):
+                # R9-11: a takeover from a removed device makes this device the
+                # writer; record it so the rest of this pass and later passes write as it.
+                from csl_sync_writer import adopt_registry_writer
+                writer_headers = adopt_registry_writer(self.state, self.registry, provider, native_id, local,
+                                                       response) or writer_headers
             remote_files, cursor = {}, None
             for _ in range(10000):
                 suffix = '/files?limit=100' + ('&cursor=' + urllib.parse.quote(cursor, safe='') if cursor else '')
