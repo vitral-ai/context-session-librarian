@@ -140,6 +140,34 @@ class WorkspaceSpoolTests(unittest.TestCase):
         self.assertEqual(upload_batch(registry, 'ss_synthetic', spool, 0, headers), 1)
         self.assertEqual(registry.puts, 1)
 
+    def test_a_slow_upload_stops_after_its_slice_but_always_stores_one_object(self):
+        # .54: the collector's one slot is free between slices; a slow link
+        # still makes durable progress, one whole object per call at least.
+        import csl_workspace_upload as upload
+        ids = [c * 64 for c in 'abc']
+        class Spool:
+            publish = {'objects': ids, 'spooled': ids}
+            def object(inner, identifier): return b'x'
+        clock = [0.0]
+        class Registry:
+            def __init__(inner): inner.puts = []; inner.stored = set()
+            def call(inner, method, path, **kwargs):
+                clock[0] += 11  # every call takes longer than a slice on this link
+                if method == 'POST':
+                    return {'missing': [i for i in ids if i not in inner.stored]}
+                identifier = path.rsplit('/', 1)[1]
+                inner.puts.append(identifier); inner.stored.add(identifier)
+                return {'id': identifier, 'stored': True}
+        registry = Registry()
+        with patch.object(upload.time, 'monotonic', lambda: clock[0]):
+            cursors = [upload_batch(registry, 'ss_synthetic', Spool(), 0, {}) for _ in range(3)]
+        self.assertEqual(registry.puts, ids)          # one object per slice, none sent twice
+        self.assertEqual(cursors, [0, 0, 3])          # the last slice finds nothing else missing
+        fast, clock[0] = Registry(), 0.0
+        with patch.object(upload.time, 'monotonic', lambda: 0.0):
+            self.assertEqual(upload_batch(fast, 'ss_synthetic', Spool(), 0, {}), 3)
+        self.assertEqual(fast.puts, ids)              # a fast link sends the whole batch at once
+
     def test_missing_response_cannot_request_uncommitted_pack(self):
         class Registry:
             def call(inner, method, path, **kwargs):
