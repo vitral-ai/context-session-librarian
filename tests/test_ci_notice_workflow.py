@@ -13,7 +13,9 @@ class NoticeWorkflowTests(unittest.TestCase):
         self.assertRegex(workflow, r'ref: [0-9a-f]{40}\n')
         self.assertNotIn('pull_request.head.sha', workflow)
         self.assertIn('persist-credentials: false', workflow)
-        self.assertIn('runs-on: ubuntu-latest', workflow)
+        # The machine follows the repository's visibility; a caller has no way to choose it.
+        self.assertEqual(re.findall(r'^    runs-on: (.*)$', workflow, re.M), [
+            "${{ github.event.repository.private && fromJSON('[\"self-hosted\",\"vitral-lane-deploy\"]') || 'ubuntu-latest' }}"])
         self.assertEqual(re.findall(r'^        run: (.*)$', workflow, re.M), [
             '|',
             'timeout --signal=KILL 90s go version',

@@ -119,6 +119,9 @@ A default-branch `workflow_run` handler calls the pinned reusable
 uses GitHub PR/run metadata and the overall success or failure. It builds the
 publisher from a trusted checkout pinned to a full SHA. The notice identifies
 the workflow, exact PR head and run attempt URL. A rerun has its own notice ID.
+Public repositories run it on GitHub-hosted machines. Private repositories run it on
+the restricted `vitral-lane-deploy` runner group, which must allow the exact pinned
+`pr-completion-notice.yml@<sha>`.
 
 Use `codex/<agent>/<topic>` for agent branches. Use exact branch overrides in
 `CSL_NATS_CI_ROUTES` for established branch names. The notifier skips an unmapped
