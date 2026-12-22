@@ -186,6 +186,34 @@ class MutationTests(unittest.TestCase):
             with broker.queue_lock(directory): pass
         self.assertEqual(busy.exception.code, 'collector_busy')
 
+    def test_a_writer_action_waits_for_the_slot_and_a_push_does_not(self):
+        # .54 (Cold1217): a writer stage waited out another session's upload slice.
+        directory = self.state.root / 'writer-mutation'
+        held, release = threading.Event(), threading.Event()
+        def upload_slice():
+            with exclusive(directory, 'client.lock'):
+                held.set(); release.wait(5)
+        holder = threading.Thread(target=upload_slice); holder.start()
+        try:
+            held.wait(5)
+            push = {'provider': 'codex', 'native_id': 'n', 'request_id': 'r', 'request_sha256': 'x'}
+            with patch.object(broker, 'workspace_request', return_value=True), \
+                    self.assertRaises(SyncError) as busy:
+                with broker.client_slot(directory, push): pass
+            self.assertEqual(busy.exception.code, 'collector_busy')
+            threading.Timer(.3, release.set).start()
+            started = time.monotonic()
+            with patch.object(broker, 'workspace_request', return_value=False), \
+                    broker.client_slot(directory, {'action': 'stage'}):
+                waited = time.monotonic() - started
+            self.assertGreaterEqual(waited, .2)
+        finally:
+            release.set(); holder.join()
+        with exclusive(directory, 'client.lock'), patch.object(broker, 'CLIENT_LOCK_WAIT', .05), \
+                patch.object(broker, 'workspace_request', return_value=False), self.assertRaises(SyncError) as busy:
+            with broker.client_slot(directory, {'action': 'stage'}): pass
+        self.assertEqual(busy.exception.code, 'collector_busy')
+
     def test_real_cli_rendezvous_with_running_watch_lock_and_empty_failure_stdout(self):
         self.state.set('settings', {'enabled':True,'kind':'local','endpoint':'https://fixture.invalid'})
         command = [sys.executable, '-E', str(Path(__file__).resolve().parents[1]/'csl'),

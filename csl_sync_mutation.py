@@ -21,6 +21,20 @@ QUEUE_SECONDS = 60
 WORKER_SECONDS = 120
 MAX_WIRE = 16 * 1024
 QUEUE_LOCK_WAIT = 5
+# .54 (Cold1217): a writer stage, launch or cancel waits this long for the one
+# client slot instead of failing at once as busy while another session's copy
+# uploads; a copy uploads in slices of about UPLOAD_SLICE_SECONDS. Workspace
+# pushes still fail at once: the Host sends them again, so the waiting writer
+# action gets the slot between slices.
+CLIENT_LOCK_WAIT = 20
+
+
+def client_slot(directory, request):
+    """The one client slot: a workspace push fails at once as busy (the Host
+    sends it again); every other writer action waits up to CLIENT_LOCK_WAIT."""
+    if workspace_request(request) and 'manifest_id' not in request:
+        return exclusive(directory, 'client.lock')
+    return exclusive_wait(directory, 'client.lock', CLIENT_LOCK_WAIT)
 
 
 def queue_lock(directory):
@@ -83,7 +97,7 @@ def submit(state, request):
     if not client['birth']: raise SyncError('writer_watch_changed')
     directory = state.root / 'writer-mutation'
     try:
-        with exclusive(directory, 'client.lock'):
+        with client_slot(directory, request):
             invocation = str(uuid.uuid4())
             envelope = dict(invocation=invocation, owner=expected, client=client,
                             deadline=time.monotonic() + QUEUE_SECONDS, request=request)

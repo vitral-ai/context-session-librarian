@@ -1,11 +1,16 @@
 """One bounded workspace object batch; authentication stays in Registry."""
 import re
+import time
 
 from csl_sync_state import SyncError
 from csl_workspace_spool import sha, canonical_uuid
 
 MISSING_BATCH = 4096
 UPLOAD_BATCH = 4
+# .54: one call stops after this long, but always after at least one whole
+# object (at most 8 MiB), so a slow link still makes durable progress; the
+# collector's one client slot is then free between slices.
+UPLOAD_SLICE_SECONDS = 10
 
 
 def workspace_path(session_id):
@@ -57,10 +62,15 @@ def upload_batch(registry, session_id, spool, cursor, headers):
         raise SyncError('invalid_server_response')
     if not set(missing) <= set(spool.publish['spooled']):
         raise SyncError('workspace_objects_missing')
+    started = time.monotonic()
+    sent = 0
     for identifier in missing[:UPLOAD_BATCH]:
+        if sent and time.monotonic() - started >= UPLOAD_SLICE_SECONDS:
+            return cursor  # the next missing-check skips what was stored
         stored = payload(registry.call('PUT', base + '/objects/' + identifier,
                                        binary=spool.object(identifier), headers=headers))
         if (not isinstance(stored, dict) or set(stored) != {'id', 'stored'} or
                 stored['id'] != identifier or type(stored['stored']) is not bool):
             raise SyncError('invalid_server_response')
+        sent += 1
     return cursor + len(batch) if len(missing) <= UPLOAD_BATCH else cursor
