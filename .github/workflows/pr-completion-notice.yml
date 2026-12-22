@@ -11,7 +11,9 @@ jobs:
   notify:
     if: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.status == 'completed' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
     environment: csl-ci-notices
-    runs-on: ubuntu-latest
+    # Private repositories use Vitral's restricted deploy machines: GitHub-hosted jobs are refused there
+    # by the usage cap. Decided from the repository itself, so a caller cannot choose the machine.
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","vitral-lane-deploy"]') || 'ubuntu-latest' }}
     timeout-minutes: 8
     steps:
       - name: Load trusted notice client
