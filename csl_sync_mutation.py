@@ -3,6 +3,7 @@
 The queue is not an operation journal. An unknown worker outcome is recovered
 only through the operation's durable intent and exact Registry readback.
 """
+from csl_sync_fs import NO_WINDOW
 import json
 import math
 import os
@@ -159,7 +160,7 @@ def run_worker(state, fd, envelope):
     with tempfile.TemporaryFile() as output:
         try:
             child = subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=output,
-                                     stderr=subprocess.DEVNULL, **options)
+                                     stderr=subprocess.DEVNULL, **options, creationflags=NO_WINDOW)
         finally:
             if WINDOWS: os.set_handle_inheritable(handle, False)
         try:

@@ -172,3 +172,10 @@ def flush_directory(path):
 def try_lock(fd):
     if not WINDOWS:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+# .54 (Cold1217): a collector or Host without a console starts its children
+# hidden on Windows; otherwise each one opens a Windows Terminal window on the
+# person's desktop and loses its stdin pipe (0x800700E8). 0 elsewhere.
+import subprocess as _subprocess
+NO_WINDOW = getattr(_subprocess, 'CREATE_NO_WINDOW', 0)
