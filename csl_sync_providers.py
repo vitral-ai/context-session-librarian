@@ -1,4 +1,5 @@
 """Local read-only session adapters for collectors and readers (interface v1)."""
+from csl_sync_fs import NO_WINDOW
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -123,7 +124,7 @@ def _repository(cwd):
         return None
     def git(*args):
         try:
-            r = subprocess.run(['git', '-C', cwd, *args], capture_output=True, text=True, timeout=2)
+            r = subprocess.run(['git', '-C', cwd, *args], capture_output=True, text=True, timeout=2, creationflags=NO_WINDOW)
             return r.stdout.strip() if r.returncode == 0 else None
         except (OSError, subprocess.TimeoutExpired):
             return None

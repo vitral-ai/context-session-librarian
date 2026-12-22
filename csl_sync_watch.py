@@ -1,4 +1,5 @@
 """Foreground pass supervisor. Native crashes never run inside the supervisor."""
+from csl_sync_fs import NO_WINDOW
 from contextlib import contextmanager, nullcontext
 import json
 import os
@@ -194,7 +195,7 @@ def run_pass(args, fd, first=False):
     try:
         process = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                   errors='replace', **options)
+                                   errors='replace', **options, creationflags=NO_WINDOW)
     finally:
         if WINDOWS:
             os.set_handle_inheritable(handle, False)
@@ -247,7 +248,7 @@ def send_stop_notice(args, code):
                '--from', args.notice_from, '--to', 'comms-orchestrator', '--text', body]
     try:
         outcome = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL, timeout=20, check=False)
+                                 stderr=subprocess.DEVNULL, timeout=20, check=False, creationflags=NO_WINDOW)
         if outcome.returncode:
             raise OSError('not confirmed')
     except (OSError, subprocess.TimeoutExpired):

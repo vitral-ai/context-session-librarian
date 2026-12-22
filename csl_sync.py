@@ -1,4 +1,5 @@
 """Explicit opt-in sync CLI. No startup side effects, daemon or provider parsing."""
+from csl_sync_fs import NO_WINDOW
 import argparse
 import hashlib
 import json
@@ -387,7 +388,7 @@ def start_windows_collector(home):
     script = base64.b64encode(START_WINDOWS_COLLECTOR.encode('utf-16-le')).decode('ascii')
     try:
         result = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-                                 '-EncodedCommand', script], env=env, capture_output=True, text=True, timeout=60)
+                                 '-EncodedCommand', script], env=env, capture_output=True, text=True, timeout=60, creationflags=NO_WINDOW)
         outcome = result.stdout.strip().splitlines()[-1:] if result.returncode == 0 else []
     except (OSError, subprocess.SubprocessError):
         outcome = []

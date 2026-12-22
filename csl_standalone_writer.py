@@ -1,4 +1,5 @@
 """Fixed standalone writer operations, executed only by the locked watcher worker."""
+from csl_sync_fs import NO_WINDOW
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -179,7 +180,7 @@ def probe(state, q, *, observational=False):
             from csl_sync_mutation import MAX_WIRE
             child = subprocess.Popen([str(binary), 'standalone-keeper-receipt', '--provider', q['provider'],
                                       '--native-id', q['native_id'], '--observe'], env=env, stdin=subprocess.DEVNULL,
-                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
             captured = []
             def consume():
                 raw = child.stdout.read(MAX_WIRE + 1)
@@ -201,7 +202,7 @@ def probe(state, q, *, observational=False):
             with tempfile.TemporaryFile() as output:
                 child = subprocess.run([str(binary), 'standalone-keeper-receipt', '--provider', q['provider'],
                                         '--native-id', q['native_id']], env=env, stdin=subprocess.DEVNULL,
-                                       stdout=output, stderr=subprocess.DEVNULL, timeout=7)
+                                       stdout=output, stderr=subprocess.DEVNULL, timeout=7, creationflags=NO_WINDOW)
                 output.seek(0)
                 value = read_wire(output)
         if (child.returncode or set(value) != {'schema_version', 'host_id', 'environment_id', 'collector', 'provider',

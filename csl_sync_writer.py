@@ -1,4 +1,5 @@
 """Explicit same-native-ID writer handoff; journals never contain credentials."""
+from csl_sync_fs import NO_WINDOW
 from contextlib import contextmanager
 import hashlib
 import json
@@ -460,7 +461,7 @@ def require_stopped(provider, identifier, *, host='vitral-host'):
         with tempfile.TemporaryFile() as output:
             result = subprocess.run([host, 'keeper-receipt', '--provider', provider,
                                      '--native-id', identifier], stdout=output,
-                                    stderr=subprocess.DEVNULL, timeout=10, check=False)
+                                    stderr=subprocess.DEVNULL, timeout=10, check=False, creationflags=NO_WINDOW)
             output.seek(0)
             raw = output.read(16385)
         if result.returncode or len(raw) > 16384:
