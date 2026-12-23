@@ -132,7 +132,12 @@ def inspect_retirement(state, registry, q, target, *, observational=False):
             return {f['relative_path']: (f['bytes'], f['sha256']) for f in items
                     if f['role'] in ('transcript', 'subagent')}
         if records(files) != records(proof['files']):
-            raise SyncError('native_destination_conflict')
+            released, messages = appended_records(files, proof['files'])
+            if messages:
+                # Real turns were written here after the release (cl-verify on
+                # #445). With no notice to the person yet, keep refusing: Fork
+                # stays the way out and nothing disappears from view (R8-4).
+                raise SyncError('native_destination_conflict')
     # The old immutable acquired receipt proves that this release really retired
     # the writer. It does not substitute for the member ancestry checks below.
     receipt = handoff(registry, prior)
@@ -144,7 +149,74 @@ def inspect_retirement(state, registry, q, target, *, observational=False):
                  prior_receipt=receipt, target=str(target), acquired=None, plan=None, conflict=False)
     if diverged:
         value['diverged'] = True
+        if records(files) != records(proof['files']):
+            # v0.4.62: the released prefix the incoming copy must extend, and
+            # whether the set-aside local lines hold messages.
+            value['released'] = released
+            value['local_messages'] = messages
     return value
+
+
+def appended_records(files, released_files):
+    """Accept a transcript that is the released bytes plus complete records.
+
+    v0.4.62 (cl-win T4): an agent opened on a conversation that had moved away
+    writes a few records before Vitral stops it (Codex: settings, task start,
+    turn context). The return must not refuse because of them: the incoming
+    copy, which extends the released bytes, replaces the file, and publish()
+    archives the current local bytes first. Nothing is merged or deleted.
+    Any other change to a record file is still a conflict.
+    """
+    from csl_canonical import strict_json
+    from csl_sync_fs import open_read
+    old = {f['relative_path']: f for f in released_files if f['role'] in ('transcript', 'subagent')}
+    new = {f['relative_path']: f for f in files if f['role'] in ('transcript', 'subagent')}
+    if set(old) != set(new):
+        raise SyncError('native_destination_conflict')
+    released, messages = {}, False
+    for relative, before in old.items():
+        now = new[relative]
+        if (now['bytes'], now['sha256']) == (before['bytes'], before['sha256']):
+            continue
+        if (before['mode'] != 'append' or before['role'] != 'transcript' or now['bytes'] <= before['bytes'] or
+                (now['file_key'], now['role'], now['path']) != (before['file_key'], before['role'], before['path'])):
+            raise SyncError('native_destination_conflict')
+        with os.fdopen(open_read(Path(now['path'])), 'rb') as source:
+            digest = hashlib.sha256(); left = before['bytes']; last = b''
+            while left:
+                data = source.read(min(left, 1024**2))
+                if not data:
+                    raise SyncError('native_destination_conflict')
+                digest.update(data); left -= len(data); last = data[-1:]
+            if digest.hexdigest() != before['sha256'] or before['bytes'] and last != b'\n':
+                raise SyncError('native_destination_conflict')
+            tail, read = b'', before['bytes']
+            while line := source.readline(8 * 1024**2 + 1):
+                read += len(line)
+                try:
+                    if len(line) > 8 * 1024**2 or not line.endswith(b'\n'):
+                        raise ValueError()
+                    record = strict_json(line) if line.strip() else {}
+                    if not isinstance(record, dict):
+                        raise ValueError()
+                except (ValueError, UnicodeError):
+                    raise SyncError('native_destination_conflict') from None
+                messages = messages or conversation_message(record)
+            if read != now['bytes']:
+                raise SyncError('native_destination_conflict')
+        released[relative] = dict(bytes=before['bytes'], sha256=before['sha256'])
+    return released, messages
+
+
+def conversation_message(record):
+    """A user or agent message (Claude, Codex), as opposed to settings or markers."""
+    kind, payload = record.get('type'), record.get('payload')
+    if kind in ('user', 'assistant'):
+        return True
+    if isinstance(payload, dict):
+        return (kind == 'response_item' and payload.get('type') == 'message' or
+                kind == 'event_msg' and payload.get('type') in ('user_message', 'agent_message'))
+    return False
 
 
 def prepare(state, registry, q, target):
@@ -157,7 +229,7 @@ def prepare(state, registry, q, target):
 def load(state, q):
     from csl_standalone_writer import binding
     value = read_private_json(return_path(state, q))
-    if value is not None and (set(value) - {'diverged'} != {'schema_version', 'binding', 'retired', 'prior_receipt',
+    if value is not None and (set(value) - {'diverged', 'released', 'local_messages'} != {'schema_version', 'binding', 'retired', 'prior_receipt',
                                                           'target', 'acquired', 'plan', 'conflict'} or
                               value.get('diverged', True) is not True or
                               value['schema_version'] != 1 or value['binding'] != binding(q)):
@@ -261,6 +333,9 @@ def validate_plan(state, q, value, entry, plans):
         if value.get('diverged'):
             continue  # Replaced wholesale; publish() archives the changed copy.
         if old['mode'] == 'append' and old['role'] in ('transcript', 'subagent'):
+            # The incoming copy extends the released bytes, not lines this
+            # machine added after the release (archived, then replaced).
+            old = old | value.get('released', {}).get(relative, {})
             if item['bytes'] < old['bytes']:
                 conflict(state, q, value)
             with os.fdopen(open_read(new), 'rb') as source:

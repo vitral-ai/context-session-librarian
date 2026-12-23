@@ -209,12 +209,40 @@ class ReturnTests(unittest.TestCase):
         self.assertEqual(self.posts(),[])
         self.assertEqual(read_fence('codex',self.q['native_id'])['state'],'released')
 
-    def test_new_turns_in_a_released_copy_still_refuse_before_acquire(self):
-        # Turns added to the released copy (e.g. a resume outside Vitral) are kept:
-        # the return refuses and Fork stays the way out (cl-verify, R8-4).
+    def test_records_added_to_a_released_copy_are_kept_aside_and_replaced(self):
+        # v0.4.62 (cl-win T4): an agent opened on a moved conversation wrote a
+        # few records before Vitral stopped it. The return no longer refuses:
+        # the newer copy replaces the file and the local bytes are archived.
         self.fixture()
-        self.target.write_bytes(self.old_raw+b'{"changed":true}\n')
-        with self.assertRaisesRegex(SyncError,'native_destination_conflict'): writer.execute(self.state,self.q)
+        local=self.old_raw+b'{"type":"turn_context","payload":{}}\n'
+        self.target.write_bytes(local)
+        value=returns.inspect_retirement(self.state,self,self.q,self.target)
+        self.assertFalse(value['local_messages'])
+        self.assertEqual(writer.execute(self.state,self.q)['state'],'staged')
+        self.assertEqual(self.target.read_bytes(),self.new_raw)
+        archive=returns.return_path(self.state,self.q).parent/'archive'
+        self.assertIn(local,[p.read_bytes() for p in archive.iterdir()])
+
+    def test_messages_added_to_a_released_copy_still_refuse(self):
+        # cl-verify on #445: real turns written here after the release are not
+        # replaced silently; the return refuses and Fork stays the way out.
+        self.fixture()
+        for line in (b'{"type":"event_msg","payload":{"type":"user_message","message":"hi"}}\n',
+                     b'{"type":"response_item","payload":{"type":"message","role":"assistant"}}\n',
+                     b'{"type":"user","message":{}}\n'):
+            self.target.write_bytes(self.old_raw+line)
+            with self.assertRaisesRegex(SyncError,'native_destination_conflict'):
+                returns.inspect_retirement(self.state,self,self.q,self.target)
+        self.assertEqual(self.posts(),[])
+
+    def test_a_rewritten_or_partial_released_transcript_still_refuses(self):
+        self.fixture()
+        from csl_sync_providers import ProviderError
+        for raw in (self.old_raw+b'{"partial":', b'X'+self.old_raw[1:]+b'{}\n', self.old_raw[:-1]):
+            self.target.write_bytes(raw)
+            # Refused either by the return check or the provider's own reader.
+            with self.assertRaises((SyncError, ProviderError)):
+                returns.inspect_retirement(self.state,self,self.q,self.target)
         self.assertEqual(self.posts(),[])
 
     def test_changed_metadata_in_a_released_copy_is_replaced_and_kept_as_backup(self):
