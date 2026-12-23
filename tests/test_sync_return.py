@@ -223,12 +223,27 @@ class ReturnTests(unittest.TestCase):
         archive=returns.return_path(self.state,self.q).parent/'archive'
         self.assertIn(local,[p.read_bytes() for p in archive.iterdir()])
 
+    def test_codex_opening_records_with_a_developer_message_are_replaced(self):
+        # cl-verify (clv42l): a Codex picker refusal appended these 5 records.
+        self.fixture()
+        self.target.write_bytes(self.old_raw+b''.join(json.dumps(r).encode()+b'\n' for r in (
+            {'type': 'event_msg', 'payload': {'type': 'thread_settings_applied'}},
+            {'type': 'event_msg', 'payload': {'type': 'task_started'}},
+            {'type': 'response_item', 'payload': {'type': 'message', 'role': 'developer',
+                                                  'content': [{'type': 'input_text', 'text': '<tools>'}]}},
+            {'type': 'world_state', 'payload': {}},
+            {'type': 'turn_context', 'payload': {}})))
+        value=returns.inspect_retirement(self.state,self,self.q,self.target)
+        self.assertFalse(value['local_messages'])
+
     def test_messages_added_to_a_released_copy_still_refuse(self):
         # cl-verify on #445: real turns written here after the release are not
         # replaced silently; the return refuses and Fork stays the way out.
         self.fixture()
         for line in (b'{"type":"event_msg","payload":{"type":"user_message","message":"hi"}}\n',
                      b'{"type":"response_item","payload":{"type":"message","role":"assistant"}}\n',
+                     b'{"type":"response_item","payload":{"type":"message","role":"user"}}\n',
+                     b'{"type":"response_item","payload":{"type":"message"}}\n',
                      b'{"type":"user","message":{}}\n'):
             self.target.write_bytes(self.old_raw+line)
             with self.assertRaisesRegex(SyncError,'native_destination_conflict'):
