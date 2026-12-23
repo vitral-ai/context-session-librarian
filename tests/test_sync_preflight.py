@@ -233,7 +233,12 @@ class PreflightTests(unittest.TestCase):
         self.assertTrue(stopped.call_args.kwargs['observational'])
         self.assertEqual({str(p.relative_to(fixture.root)):p.read_bytes() for p in fixture.root.rglob('*') if p.is_file()}, before)
         self.assertFalse(any(call[0]=='POST' for call in fixture.calls if call[1].endswith('/acquire')))
+        # v0.4.62: complete records appended after the release (an agent
+        # stopped on a moved conversation) no longer block the return.
         fixture.target.write_bytes(fixture.old_raw+b'{}\n')
+        with patch.object(writer,'probe'):
+            self.assertEqual(preflight.eligibility(fixture.state, fixture, q)[0], 'eligible_return')
+        fixture.target.write_bytes(fixture.old_raw+b'{"partial":')
         with self.assertRaises(SyncError) as error:
             preflight.eligibility(fixture.state, fixture, q)
         self.assertEqual(error.exception.code, 'native_destination_conflict')
