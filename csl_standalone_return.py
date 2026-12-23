@@ -214,7 +214,10 @@ def conversation_message(record):
     if kind in ('user', 'assistant'):
         return True
     if isinstance(payload, dict):
-        return (kind == 'response_item' and payload.get('type') == 'message' or
+        # Codex also writes developer and system messages (tool lists,
+        # instructions) when it opens a conversation: not a turn (cl-verify).
+        return (kind == 'response_item' and payload.get('type') == 'message' and
+                payload.get('role') not in ('developer', 'system') or
                 kind == 'event_msg' and payload.get('type') in ('user_message', 'agent_message'))
     return False
 
