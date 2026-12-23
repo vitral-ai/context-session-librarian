@@ -223,11 +223,17 @@ class ReturnTests(unittest.TestCase):
         archive=returns.return_path(self.state,self.q).parent/'archive'
         self.assertIn(local,[p.read_bytes() for p in archive.iterdir()])
 
-    def test_messages_added_to_a_released_copy_are_flagged(self):
+    def test_messages_added_to_a_released_copy_still_refuse(self):
+        # cl-verify on #445: real turns written here after the release are not
+        # replaced silently; the return refuses and Fork stays the way out.
         self.fixture()
-        self.target.write_bytes(self.old_raw+b'{"type":"event_msg","payload":{"type":"user_message","message":"hi"}}\n')
-        value=returns.inspect_retirement(self.state,self,self.q,self.target)
-        self.assertTrue(value['local_messages'])
+        for line in (b'{"type":"event_msg","payload":{"type":"user_message","message":"hi"}}\n',
+                     b'{"type":"response_item","payload":{"type":"message","role":"assistant"}}\n',
+                     b'{"type":"user","message":{}}\n'):
+            self.target.write_bytes(self.old_raw+line)
+            with self.assertRaisesRegex(SyncError,'native_destination_conflict'):
+                returns.inspect_retirement(self.state,self,self.q,self.target)
+        self.assertEqual(self.posts(),[])
 
     def test_a_rewritten_or_partial_released_transcript_still_refuses(self):
         self.fixture()

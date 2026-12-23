@@ -133,6 +133,11 @@ def inspect_retirement(state, registry, q, target, *, observational=False):
                     if f['role'] in ('transcript', 'subagent')}
         if records(files) != records(proof['files']):
             released, messages = appended_records(files, proof['files'])
+            if messages:
+                # Real turns were written here after the release (cl-verify on
+                # #445). With no notice to the person yet, keep refusing: Fork
+                # stays the way out and nothing disappears from view (R8-4).
+                raise SyncError('native_destination_conflict')
     # The old immutable acquired receipt proves that this release really retired
     # the writer. It does not substitute for the member ancestry checks below.
     receipt = handoff(registry, prior)
