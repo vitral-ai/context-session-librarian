@@ -229,6 +229,11 @@ def probe(state, q, *, observational=False):
             if value[k] != q[k]: fail('field_' + k, got=value[k], want=q[k])
         got = {k: value[k] for k in ('keeper_session_id', 'process', 'end')}
         if got != q['stopped_proof']: fail('stopped_proof', got=got, want=q['stopped_proof'])
+        try:
+            with open(state.root / 'probe-diagnostic.log', 'a', encoding='utf-8') as log:
+                log.write(json.dumps(dict(reason='ok', time=time.time(), observational=observational, action=q.get('action'))) + '\n')
+        except OSError:
+            pass
     except (ValueError, KeyError, OSError, subprocess.TimeoutExpired, SyncError) as error:
         if not isinstance(error, ValueError):
             try:
