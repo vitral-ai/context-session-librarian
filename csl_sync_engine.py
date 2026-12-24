@@ -384,6 +384,8 @@ class Collector:
                         # replace that snapshot with an identical new one.
                         try:
                             current = {f['file_key']: f['sha256'] for f in self.providers.raw_files(provider, native_id)}
+                        except PassYield:
+                            raise  # cl-verify: the file reads can give way now
                         except Exception:
                             current = None
                         if current is not None and current == staged.get('files') and not staged_settled(staged):
