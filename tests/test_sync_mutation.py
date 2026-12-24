@@ -246,6 +246,34 @@ class MutationTests(unittest.TestCase):
         with patch.object(broker, 'workspace_request', return_value=True):
             with broker.client_slot(directory, push): pass  # nobody waits: the publish runs
 
+    def test_a_push_waiting_for_its_turn_steps_aside_for_a_waiting_writer(self):
+        """.63 (Cold1217 R1, observed live): a Resume's adopt got
+        writer_request_busy 4 times while a queued push held the client slot,
+        waiting for a pass that could not give way yet."""
+        from csl_sync_state import private_json
+        directory = self.state.root / 'writer-mutation'
+        directory.mkdir(mode=0o700, exist_ok=True)
+        push = dict(request(), action='workspace_push')
+        outcome = {}
+        with patch.object(broker, 'owner_matches', return_value=True), \
+                patch.object(broker, 'workspace_request', return_value=True):
+            def publish():
+                try:
+                    broker.submit(self.state, push)
+                except SyncError as error:
+                    outcome['code'] = error.code
+            pusher = threading.Thread(target=publish); pusher.start()
+            deadline = time.monotonic() + 5
+            while not (directory / 'request.json').exists() and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertTrue((directory / 'request.json').exists(), 'the push was not queued')
+            (directory / broker.WAITERS).mkdir(mode=0o700, exist_ok=True)
+            private_json(directory / broker.WAITERS / 'resume.json', {'pid': os.getpid(), 'birth': process_birth(os.getpid())})
+            pusher.join(5)
+        self.assertFalse(pusher.is_alive(), 'the push kept the slot')
+        self.assertEqual(outcome.get('code'), 'writer_request_busy')
+        self.assertFalse((directory / 'request.json').exists(), 'the withdrawn push stayed queued')
+
     def test_a_dead_or_reused_waiter_marker_never_holds_back_saving(self):
         from csl_sync_state import private_json
         from csl_sync_watch import process_birth

@@ -98,6 +98,16 @@ def writer_waiting(directory):
     return False
 
 
+def withdraw_request(directory, invocation):
+    """Takes a queued request back while the worker has not claimed it."""
+    with queue_lock(directory):
+        current = read_private_json(directory / 'request.json')
+        if current and current.get('invocation') == invocation:
+            (directory / 'request.json').unlink()
+            return True
+    return False
+
+
 def queue_lock(directory):
     """queue.lock guards only a rename or one small file write. A client that
     finds it held by the watcher's claim (or another cleanup) waits briefly
@@ -170,6 +180,12 @@ def submit(state, request):
             # permission to manufacture another operation UUID.
             deadline = time.monotonic() + QUEUE_SECONDS + WORKER_SECONDS + 10
             while time.monotonic() < deadline:
+                # .63 (Cold1217 R1): a push still waiting for its turn holds
+                # the client slot; a Resume, move or release waiting for that
+                # slot goes first. A push the worker already claimed finishes.
+                if workspace_request(request) and writer_waiting(directory) and \
+                        withdraw_request(directory, invocation):
+                    raise SyncError('collector_busy', retryable=True)
                 result = read_private_json(directory / 'result.json')
                 if result and result.get('invocation') == invocation:
                     if set(result) != {'invocation', 'result'}: raise SyncError('writer_outcome_unknown', retryable=True)
