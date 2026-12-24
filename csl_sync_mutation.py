@@ -4,6 +4,7 @@ The queue is not an operation journal. An unknown worker outcome is recovered
 only through the operation's durable intent and exact Registry readback.
 """
 from csl_sync_fs import NO_WINDOW
+from contextlib import contextmanager
 import json
 import math
 import os
@@ -31,10 +32,67 @@ CLIENT_LOCK_WAIT = 20
 
 def client_slot(directory, request):
     """The one client slot: a workspace push fails at once as busy (the Host
-    sends it again); every other writer action waits up to CLIENT_LOCK_WAIT."""
+    sends it again); every other writer action waits up to CLIENT_LOCK_WAIT.
+    .63 (Cold1217): a waiting writer action goes first by rule. While it
+    waits it leaves a marker naming its live process, and a workspace push
+    that finds one answers busy without taking the slot, so back-to-back
+    publishes can never keep a Resume, move or release waiting."""
     if workspace_request(request) and 'manifest_id' not in request:
+        if writer_waiting(directory):
+            raise SyncError('collector_busy', retryable=True)
         return exclusive(directory, 'client.lock')
-    return exclusive_wait(directory, 'client.lock', CLIENT_LOCK_WAIT)
+    return waiting_writer(directory)
+
+
+WAITERS = 'waiters'
+
+
+@contextmanager
+def waiting_writer(directory):
+    from csl_sync_watch import process_birth
+    marker = None
+    try:
+        birth = process_birth(os.getpid())
+        if birth:
+            waiters = directory / WAITERS
+            waiters.mkdir(mode=0o700, exist_ok=True)
+            marker = waiters / (str(uuid.uuid4()) + '.json')
+            private_json(marker, {'pid': os.getpid(), 'birth': birth})
+    except (OSError, SyncError):
+        marker = None  # no marker: the action still waits as before
+    try:
+        with exclusive_wait(directory, 'client.lock', CLIENT_LOCK_WAIT):
+            remove_marker(marker)
+            marker = None
+            yield
+    finally:
+        remove_marker(marker)
+
+
+def remove_marker(marker):
+    if marker is not None:
+        try: marker.unlink()
+        except OSError: pass
+
+
+def writer_waiting(directory):
+    """A live writer action is waiting for the slot (a dead one's marker is ignored)."""
+    from csl_sync_watch import process_birth
+    try:
+        entries = list((directory / WAITERS).iterdir())
+    except OSError:
+        return False
+    for path in entries[:64]:
+        if not path.name.endswith('.json') or path.is_symlink():
+            continue
+        try:
+            value = read_private_json(path)
+        except (OSError, SyncError, ValueError):
+            continue
+        if (isinstance(value, dict) and type(value.get('pid')) is int and value.get('birth')
+                and process_birth(value['pid']) == value['birth']):
+            return True
+    return False
 
 
 def queue_lock(directory):

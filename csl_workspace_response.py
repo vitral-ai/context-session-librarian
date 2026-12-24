@@ -38,6 +38,10 @@ def failure(request, error):
     """Unclassified failures preserve the exact operation and spool for retry."""
     code = _TERMINAL.get(error.code, 'unresolved')
     retryable = code == 'unresolved' or error.retryable
+    if error.code == 'workspace_pending':
+        # .63: the next upload batch, i.e. progress; a Host sends it again soon.
+        # Anything else unresolved made no progress: the Host backs off.
+        code, retryable = 'pending', True
     if error.code == 'writer_watch_changed':
         code, retryable = 'collector_not_running', True
     answer = identity(request)
@@ -61,7 +65,7 @@ def validate(request, answer):
             raise ValueError()
         if 'error' in answer:
             fields = set(expected) | {'error', 'retryable'}
-            if (answer['error'] not in set(_TERMINAL.values()) | {'unresolved', 'collector_not_running'} or
+            if (answer['error'] not in set(_TERMINAL.values()) | {'unresolved', 'pending', 'collector_not_running'} or
                     type(answer['retryable']) is not bool):
                 raise ValueError()
             if answer['error'] == 'workspace_head_moved':
