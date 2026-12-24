@@ -217,7 +217,7 @@ class YieldTests(unittest.TestCase):
             self.assertLess(passes, 60, 'new conversations kept the big one from saving')
 
 
-    def test_a_queued_writer_action_gets_in_at_once_and_pushes_still_alternate(self):
+    def test_a_queued_writer_action_gets_in_at_once_but_never_twice_without_progress(self):
         """.63 (Cold1217 R1): a Resume waited out minutes of a big first read."""
         from csl_sync_fs import URGENT
         clock = {'t': 0.0}
@@ -228,10 +228,20 @@ class YieldTests(unittest.TestCase):
         clock['t'] = 1.0
         with self.assertRaises(RequestYield):
             gate.check()
-        self.assertFalse(gate.gave_way_early, 'a writer action counted as an early way-giving')
+        self.assertTrue(gate.gave_way_early, 'giving way without progress must count')
         kind['now'] = True  # a workspace push waits for progress or the early window
         clock['t'] = 2.0
         gate.check()
+        # cl-verify: right after such a pass (early None) a writer action waits
+        # for progress, so repeated asks cannot keep the save from finishing.
+        after = YieldGate(lambda: URGENT, clock=lambda: clock['t'], every=0.2, early=None)
+        after.arm()
+        clock['t'] = 3.0
+        after.check()
+        after.progressed = True
+        clock['t'] = 4.0
+        with self.assertRaises(RequestYield):
+            after.check()
 
     def test_the_probe_tells_a_writer_action_from_a_push(self):
         from csl_sync_fs import URGENT
@@ -245,6 +255,26 @@ class YieldTests(unittest.TestCase):
         self.assertIs(queued_kind(directory), True)
         private_json(directory / 'request.json', {'request': {'operation': 'writer_adopt_legacy'}})
         self.assertEqual(queued_kind(directory), URGENT)
+
+
+    def test_a_big_conversation_still_saves_with_a_writer_action_queued_every_pass(self):
+        """cl-verify #450: a Resume asked again and again must not stop forever
+        the save it waits on."""
+        from csl_sync_fs import URGENT
+        sid = str(uuid.uuid4())
+        rows = [{'type': 'session_meta', 'timestamp': '2099-01-01T00:00:00Z', 'payload': {'id': sid}}]
+        rows += [{'type': 'response_item', 'payload': {'type': 'message', 'role': 'user',
+                  'content': [{'type': 'input_text', 'text': f'turn {i} ' + 'x' * 64 * 1024}]}} for i in range(160)]
+        (self.home/'sessions'/f'rollout-{sid}.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        self.ids = [sid]
+        passes = 0
+        while True:
+            passes += 1
+            result = self.collector(lambda: URGENT, chunk_size=1024 * 1024).run(days=None, providers=['codex'])
+            if not result.get('yielded'):
+                break
+            self.assertLess(passes, 80, 'queued writer actions kept the big conversation from saving')
+        self.assertEqual(self.synced(), set(self.ids))
 
 
 if __name__ == '__main__':

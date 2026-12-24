@@ -88,7 +88,11 @@ class YieldGate:
         # way at once: it is rare and asked by a person, and the next pass
         # goes on from the stopped conversation. It never counts as an
         # early way-giving, so pushes still alternate.
-        if waiting == URGENT:
+        if waiting == URGENT and (self.progressed or self.early is not None):
+            # cl-verify: without progress this counts like an early yield, so
+            # the next pass (early None) gives way only after progress and a
+            # Resume asked again and again cannot stop the save it waits on.
+            self.gave_way_early = not self.progressed
             raise RequestYield()
         if not eligible:
             return
