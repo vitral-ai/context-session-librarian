@@ -254,6 +254,7 @@ class MutationTests(unittest.TestCase):
         private_json(directory / broker.WAITERS / 'dead.json', {'pid': 2 ** 22 + 7, 'birth': ['x']})
         private_json(directory / broker.WAITERS / 'reused.json', {'pid': os.getpid(), 'birth': ['not', 'this', 'start']})
         self.assertFalse(broker.writer_waiting(directory))
+        self.assertEqual(list((directory / broker.WAITERS).iterdir()), [])  # a killed waiter's marker is removed
         private_json(directory / broker.WAITERS / 'live.json', {'pid': os.getpid(), 'birth': process_birth(os.getpid())})
         self.assertTrue(broker.writer_waiting(directory))
         push = {'provider': 'codex', 'native_id': 'n', 'request_id': 'r', 'request_sha256': 'x'}
@@ -266,6 +267,8 @@ class MutationTests(unittest.TestCase):
         from csl_workspace_response import failure
         push = {'request_id': 'r', 'request_sha256': 'x'}
         self.assertEqual(failure(push, SyncError('workspace_pending', retryable=True))['error'], 'pending')
+        busy = failure(push, SyncError('writer_request_busy', retryable=True))
+        self.assertEqual((busy['error'], busy['retryable']), ('busy', True))
         answer = failure(push, SyncError('workspace_outcome_unknown', retryable=True))
         self.assertEqual((answer['error'], answer['retryable']), ('unresolved', True))
 

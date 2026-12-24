@@ -82,7 +82,9 @@ def writer_waiting(directory):
         entries = list((directory / WAITERS).iterdir())
     except OSError:
         return False
-    for path in entries[:64]:
+    # Every marker is read (a waiter only marks itself while it waits, so there
+    # are few); one of a killed waiter is removed here.
+    for path in entries:
         if not path.name.endswith('.json') or path.is_symlink():
             continue
         try:
@@ -92,6 +94,7 @@ def writer_waiting(directory):
         if (isinstance(value, dict) and type(value.get('pid')) is int and value.get('birth')
                 and process_birth(value['pid']) == value['birth']):
             return True
+        remove_marker(path)
     return False
 
 
