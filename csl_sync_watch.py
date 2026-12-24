@@ -323,6 +323,7 @@ def watch(args, state, hints):
                     except OSError:
                         code, stdout, stderr, pid = 127, '', '', None
                     first = False
+                    yielded = False
                     detail, terminal = pass_error(stderr)
                     # Child diagnostics are intentionally not echoed: native crashes
                     # may emit paths. Only validated CLI summaries and safe codes pass.
@@ -330,6 +331,7 @@ def watch(args, state, hints):
                         try:
                             value = json.loads(line)
                             if isinstance(value, dict) and 'synced' in value and 'pending' in value:
+                                yielded = yielded or value.get('yielded') is True
                                 print(json.dumps(value, separators=(',', ':')), flush=True)
                         except ValueError: pass
                     if code:
@@ -356,6 +358,12 @@ def watch(args, state, hints):
                     hints.load_hints(args.providers or ('codex', 'claude'))
                     # A whole round finished: a fault that kept escaping has cleared.
                     if state.get('watch_error') is not None: state.set('watch_error', None)
+                    if yielded and serve(state, fd):
+                        # The pass gave way to a queued request and it was
+                        # served: go on with the pass at once, not after the
+                        # interval. A request that could not be served falls
+                        # back to the interval, so the loop never runs hot.
+                        continue
                     deadline = started + args.interval
                     while True:
                         if serve(state, fd):

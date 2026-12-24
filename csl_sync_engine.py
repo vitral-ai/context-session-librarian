@@ -13,7 +13,7 @@ import urllib.parse
 import time
 import uuid
 
-from csl_sync_fs import PassYield, WorkBudget, check_work, work_budget, open_read, open_stream, protect_fd
+from csl_sync_fs import PassYield, RequestYield, WorkBudget, YieldGate, check_work, check_yield, note_progress, yield_gate, work_budget, open_read, open_stream, protect_fd
 from csl_sync_state import SyncError, now, private_directory
 from csl_version import __version__
 
@@ -135,8 +135,9 @@ class Providers:
 
 
 class Collector:
-    def __init__(self, state, registry, providers, *, chunk_size=CHUNK, on_writer_synced=None):
+    def __init__(self, state, registry, providers, *, chunk_size=CHUNK, on_writer_synced=None, yield_probe=None):
         self.state, self.registry, self.providers = state, registry, providers
+        self.yield_probe = yield_probe
         self.chunk_size = min(max(chunk_size, 1), CHUNK)
         self.on_writer_synced = on_writer_synced
         self.spool = private_directory(state.root / 'snapshots')
@@ -170,8 +171,22 @@ class Collector:
     def run(self, *, days=30, providers=PROVIDERS, budget_seconds=30, budget_bytes=256*1024*1024):
         if budget_seconds <= 0 or budget_bytes <= 0:
             raise SyncError('invalid_pass_budget')
-        with work_budget(WorkBudget(budget_seconds, budget_bytes)):
-            return self._run(days=days, providers=providers, budget_seconds=budget_seconds, budget_bytes=budget_bytes)
+        probe = getattr(self, 'yield_probe', None)
+        gate = yield_gate(YieldGate(probe)) if probe is not None else nullcontext()
+        self._yield_at = self._yield_round = None
+        self._yield_carry = {}
+        with work_budget(WorkBudget(budget_seconds, budget_bytes)), gate:
+            try:
+                return self._run(days=days, providers=providers, budget_seconds=budget_seconds, budget_bytes=budget_bytes)
+            except RequestYield:
+                # Given way to a queued move request: the next pass starts at
+                # this conversation (its upload resumes from the stored parts).
+                # No deferral is recorded: this was not the pass budget.
+                self.state.set('yield_resume_at', self._yield_at)
+                self.state.set('yield_round_start', self._yield_round)
+                self.state.set('yield_carry', self._yield_carry)
+                return {'device_id': self.state.get('device_id'), 'sessions': [], 'yielded': True,
+                        'synced': 0, 'deferred': 0, 'errors': 0, 'pending': 0}
 
     def _run(self, *, days, providers, budget_seconds, budget_bytes):
         providers = tuple(providers)
@@ -199,6 +214,8 @@ class Collector:
                 rows = (self.providers.discover_sessions(provider) if cheap else
                         self.providers.list_sessions(provider))
                 candidates.extend((provider, row) for row in rows)
+            except RequestYield:
+                raise
             except PassYield:
                 results.append({'provider': provider, 'status': 'deferred', 'reason': 'pass_budget'})
             except Exception as error:
@@ -216,11 +233,37 @@ class Collector:
                 already_synced(item),
                 item[1].get('byte_count', 0), -item[1].get('mtime', 0),
                 item[0], item[1]['native_id']))
+        # A pass that gave way to a queued request goes on from the
+        # conversation it stopped at, then wraps round: none is skipped.
+        # The round ends where it began, so a round split over several passes
+        # finishes even when requests keep coming.
+        resume_at, round_start = self.state.get('yield_resume_at'), self.state.get('yield_round_start')
+        keys = [digest([p, row['native_id']]) for p, row in candidates]
+        at = keys.index(resume_at) if resume_at in keys else None
+        carry = {}
+        if at is not None and round_start in keys:
+            candidates = candidates[at:] + candidates[:at]
+            # What the earlier passes of this round found (cl-verify #447):
+            # the round's end writes it with the rest, never this part alone.
+            carry = self.state.get('yield_carry') or {}
+        else:
+            round_start = keys[0] if keys else None
+        self._yield_round = round_start
+        active.extend(carry.get('active') or [])
+        selected_sessions.extend(carry.get('selected') or [])
         previous_deferrals = self.state.get('budget_deferrals') or {}
-        deferrals = {}
+        deferrals = dict(carry.get('deferrals') or {})
+        self._yield_carry = {'active': active, 'selected': selected_sessions, 'deferrals': deferrals}
         dedicated_used = False
-        for provider, candidate in candidates:
+        for index, (provider, candidate) in enumerate(candidates):
             native_id = candidate['native_id']
+            key = digest([provider, native_id])
+            if index:
+                if key == round_start:
+                    break  # back where this round began: it is complete
+                note_progress()  # the previous conversation was handled
+            self._yield_at = key
+            check_yield()
             if not candidate.get('_identity_hint') and self.state.selection(provider, native_id) is False:
                 continue
             budget_key = digest([provider, native_id])
@@ -245,6 +288,8 @@ class Collector:
                             continue
                         check_work(available=candidate.get('byte_count', 0))
                         metadata = self.providers.prepare_session(provider, candidate)
+                    except RequestYield:
+                        raise
                     except PassYield:
                         deferrals[budget_key] = {'seconds': max(seconds, (prior or {}).get('seconds', 0)),
                                                  'bytes': max(size, (prior or {}).get('bytes', 0))}
@@ -334,6 +379,8 @@ class Collector:
                                                    list(candidate.get('_identity', ()))]
                         self.state.save_session(provider, native_id, local)
                     results.append({'provider': provider, 'native_id': safe_id(native_id), 'status': 'synced'})
+                except RequestYield:
+                    raise
                 except PassYield:
                     deferrals[budget_key] = {'seconds': max(seconds, (prior or {}).get('seconds', 0)),
                                                  'bytes': max(size, (prior or {}).get('bytes', 0))}
@@ -358,6 +405,12 @@ class Collector:
                     if code in ('credential_revoked', 'session_revoked', 'sign_in_required', 'refresh_outcome_unknown',
                                 'refresh_pending'):
                         raise SyncError(code, retryable=code == 'refresh_pending') from None
+        self.state.set('yield_resume_at', None)
+        self.state.set('yield_round_start', None)
+        self.state.set('yield_carry', None)
+        # A conversation seen in two passes of one round (its order changed) counts once, latest first.
+        active = list({(a['provider'], a['native_id']): a for a in active}.values())
+        selected_sessions = [list(k) for k in dict.fromkeys(tuple(x) for x in selected_sessions)]
         self.registry.call('POST', '/devices/' + segment(self.state.get('device_id')) + '/heartbeat',
                            body={'active_sessions': active}, key=str(uuid.uuid4()))
         self.state.set('budget_deferrals', deferrals)
@@ -705,5 +758,6 @@ class Collector:
                 offset = end; empty = False
                 checkpoint.update(offset=offset, offset_sha256=h.hexdigest())
                 on_progress()
+                note_progress()  # a part is stored: a queued request may go first
                 callback = getattr(self.registry, 'content_acknowledged', None)
                 if callback is not None: callback(path, item['file_key'], checkpoint)

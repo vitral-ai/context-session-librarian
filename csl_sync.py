@@ -522,6 +522,7 @@ def _command(args, csl):
             print(json.dumps(pull(Registry(settings['endpoint'], tokens), args.session_id,
                                   args.out_dir or state.root / 'pulled'), separators=(',', ':')))
             return
+        under_watcher = action == 'run' and LOCK_ENV in os.environ
         watch_startup = (action == 'run' and LOCK_ENV in os.environ
                          and os.environ.pop(FIRST_PASS_ENV, None) == '1')
         with pass_lock(state.root):
@@ -674,7 +675,11 @@ def _command(args, csl):
                 return
             from csl_standalone_writer import publish_writer_location
             providers = Providers(state.root)
-            collector = Collector(state, registry, providers, on_writer_synced=publish_writer_location)
+            # Under the watcher, a pass gives way to a queued move request
+            # (release, readback, stage...) instead of making it wait it out.
+            queued = state.root / 'writer-mutation' / 'request.json'
+            collector = Collector(state, registry, providers, on_writer_synced=publish_writer_location,
+                                  yield_probe=queued.exists if under_watcher else None)
             result = collector.run(days=None if args.all else args.days, providers=args.providers or PROVIDERS,
                                    budget_seconds=args.budget_seconds, budget_bytes=args.budget_bytes)
             print(json.dumps(result, separators=(',', ':')), flush=True)

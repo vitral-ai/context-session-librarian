@@ -7,6 +7,7 @@ from contextvars import ContextVar
 
 _work = ContextVar('collector_work', default=None)
 _observational_reads = ContextVar('collector_observational_reads', default=False)
+_gate = ContextVar('collector_yield_gate', default=None)
 
 
 @contextmanager
@@ -35,7 +36,56 @@ class WorkBudget:
         self.used += size
 
 
+class RequestYield(PassYield):
+    """A move, release or readback is queued for the watcher: the pass gives
+    way between units of work and the next pass goes on where it stopped."""
+
+
+class YieldGate:
+    """Gives way to a queued request, but only once this pass has made
+    progress (a conversation handled or a part uploaded), so repeated requests
+    can delay a pass but never keep it from finishing."""
+
+    def __init__(self, probe, *, clock=time.monotonic, every=0.2):
+        self.probe, self.clock, self.every = probe, clock, every
+        self.progressed, self.next_probe = False, 0.0
+
+    def check(self):
+        if not self.progressed:
+            return
+        now = self.clock()
+        if now < self.next_probe:
+            return
+        self.next_probe = now + self.every
+        try:
+            waiting = self.probe()
+        except OSError:
+            waiting = False
+        if waiting:
+            raise RequestYield()
+
+
+@contextmanager
+def yield_gate(gate):
+    token = _gate.set(gate)
+    try: yield
+    finally: _gate.reset(token)
+
+
+def note_progress():
+    gate = _gate.get()
+    if gate is not None:
+        gate.progressed = True
+
+
+def check_yield():
+    gate = _gate.get()
+    if gate is not None:
+        gate.check()
+
+
 def check_work(size=0, *, available=0):
+    check_yield()
     budget = _work.get()
     if budget is not None:
         if available > budget.remaining: raise PassYield()
