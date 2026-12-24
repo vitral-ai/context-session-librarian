@@ -358,10 +358,11 @@ def watch(args, state, hints):
                     hints.load_hints(args.providers or ('codex', 'claude'))
                     # A whole round finished: a fault that kept escaping has cleared.
                     if state.get('watch_error') is not None: state.set('watch_error', None)
-                    if yielded:
-                        # The pass gave way to a queued request: serve it, then
-                        # go on with the pass at once, not after the interval.
-                        serve(state, fd)
+                    if yielded and serve(state, fd):
+                        # The pass gave way to a queued request and it was
+                        # served: go on with the pass at once, not after the
+                        # interval. A request that could not be served falls
+                        # back to the interval, so the loop never runs hot.
                         continue
                     deadline = started + args.interval
                     while True:

@@ -75,7 +75,7 @@ class WatchTests(unittest.TestCase):
                 raise KeyboardInterrupt()
             return 0, '{"synced":0,"pending":0,"yielded":true}\n', '', 123
         with patch('csl_sync_watch.run_pass', side_effect=worker), \
-                patch('csl_sync_mutation.serve', side_effect=lambda *a: served.append(1) or False), \
+                patch('csl_sync_mutation.serve', side_effect=lambda *a: served.append(1) or True), \
                 self.assertRaises(KeyboardInterrupt):
             watch(self.args, self.state, self.hints)
         self.assertEqual(len(passes), 3)

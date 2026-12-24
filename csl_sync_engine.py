@@ -173,6 +173,7 @@ class Collector:
             raise SyncError('invalid_pass_budget')
         gate = yield_gate(YieldGate(self.yield_probe)) if self.yield_probe is not None else nullcontext()
         self._yield_at = self._yield_round = None
+        self._yield_carry = {}
         with work_budget(WorkBudget(budget_seconds, budget_bytes)), gate:
             try:
                 return self._run(days=days, providers=providers, budget_seconds=budget_seconds, budget_bytes=budget_bytes)
@@ -182,6 +183,7 @@ class Collector:
                 # No deferral is recorded: this was not the pass budget.
                 self.state.set('yield_resume_at', self._yield_at)
                 self.state.set('yield_round_start', self._yield_round)
+                self.state.set('yield_carry', self._yield_carry)
                 return {'device_id': self.state.get('device_id'), 'sessions': [], 'yielded': True,
                         'synced': 0, 'deferred': 0, 'errors': 0, 'pending': 0}
 
@@ -237,13 +239,20 @@ class Collector:
         resume_at, round_start = self.state.get('yield_resume_at'), self.state.get('yield_round_start')
         keys = [digest([p, row['native_id']]) for p, row in candidates]
         at = keys.index(resume_at) if resume_at in keys else None
+        carry = {}
         if at is not None and round_start in keys:
             candidates = candidates[at:] + candidates[:at]
+            # What the earlier passes of this round found (cl-verify #447):
+            # the round's end writes it with the rest, never this part alone.
+            carry = self.state.get('yield_carry') or {}
         else:
             round_start = keys[0] if keys else None
         self._yield_round = round_start
+        active.extend(carry.get('active') or [])
+        selected_sessions.extend(carry.get('selected') or [])
         previous_deferrals = self.state.get('budget_deferrals') or {}
-        deferrals = {}
+        deferrals = dict(carry.get('deferrals') or {})
+        self._yield_carry = {'active': active, 'selected': selected_sessions, 'deferrals': deferrals}
         dedicated_used = False
         for index, (provider, candidate) in enumerate(candidates):
             native_id = candidate['native_id']
@@ -397,6 +406,10 @@ class Collector:
                         raise SyncError(code, retryable=code == 'refresh_pending') from None
         self.state.set('yield_resume_at', None)
         self.state.set('yield_round_start', None)
+        self.state.set('yield_carry', None)
+        # A conversation seen in two passes of one round (its order changed) counts once, latest first.
+        active = list({(a['provider'], a['native_id']): a for a in active}.values())
+        selected_sessions = [list(k) for k in dict.fromkeys(tuple(x) for x in selected_sessions)]
         self.registry.call('POST', '/devices/' + segment(self.state.get('device_id')) + '/heartbeat',
                            body={'active_sessions': active}, key=str(uuid.uuid4()))
         self.state.set('budget_deferrals', deferrals)

@@ -58,6 +58,9 @@ class YieldTests(unittest.TestCase):
         self.assertEqual(self.synced(), set(self.ids))
         self.assertGreater(passes, 2)
         self.assertIsNone(self.state.get('yield_resume_at'))
+        # cl-verify #447: the round's end keeps what its earlier passes found.
+        self.assertEqual({sid for _, sid in self.state.get('selected_sessions')}, set(self.ids))
+        self.assertIsNone(self.state.get('yield_carry'))
         self.assertEqual(self.state.get('budget_deferrals') or {}, {}, 'a yield is not a budget deferral')
 
     def test_without_a_queued_request_a_pass_runs_as_before(self):
