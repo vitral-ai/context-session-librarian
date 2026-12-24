@@ -171,6 +171,7 @@ def probe(state, q, *, observational=False):
     from csl_sync_mutation import read_wire
     home, binary = installed_host(state)
     env = dict(os.environ, VITRAL_TUNNEL_HOME=str(home))
+    started = time.monotonic()
     try:
         if observational:
             # Memory-only bounded capture: never create a temporary file on the
@@ -209,7 +210,7 @@ def probe(state, q, *, observational=False):
             # DIAGNOSTIC (Cold1217 only, never merged): which check failed, and the compared values.
             try:
                 with open(state.root / 'probe-diagnostic.log', 'a', encoding='utf-8') as log:
-                    log.write(json.dumps(dict(reason=reason, time=time.time(), **values), default=str) + '\n')
+                    log.write(json.dumps(dict(reason=reason, time=time.time(), ms=round((time.monotonic() - started) * 1000), **values), default=str) + '\n')
             except OSError:
                 pass
             raise ValueError()
@@ -231,14 +232,14 @@ def probe(state, q, *, observational=False):
         if got != q['stopped_proof']: fail('stopped_proof', got=got, want=q['stopped_proof'])
         try:
             with open(state.root / 'probe-diagnostic.log', 'a', encoding='utf-8') as log:
-                log.write(json.dumps(dict(reason='ok', time=time.time(), observational=observational, action=q.get('action'))) + '\n')
+                log.write(json.dumps(dict(reason='ok', time=time.time(), ms=round((time.monotonic() - started) * 1000), observational=observational, action=q.get('action'))) + '\n')
         except OSError:
             pass
     except (ValueError, KeyError, OSError, subprocess.TimeoutExpired, SyncError) as error:
         if not isinstance(error, ValueError):
             try:
                 with open(state.root / 'probe-diagnostic.log', 'a', encoding='utf-8') as log:
-                    log.write(json.dumps(dict(reason='exception', error=type(error).__name__, code=getattr(error, 'code', None))) + '\n')
+                    log.write(json.dumps(dict(reason='exception', ms=round((time.monotonic() - started) * 1000), error=type(error).__name__, code=getattr(error, 'code', None))) + '\n')
             except OSError:
                 pass
         raise SyncError('resume_stop_proof_required') from None
