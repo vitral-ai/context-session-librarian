@@ -65,6 +65,23 @@ class WatchTests(unittest.TestCase):
         with exclusive(self.state.root):
             self.assertIsNone(self.state.get('watch_owner'))
 
+    def test_a_pass_that_gave_way_serves_the_request_and_goes_on_at_once(self):
+        # T8 (cl-win): a pass gives way to a queued move request; the watcher
+        # serves it and starts the next pass without waiting out the interval.
+        passes, served = [], []
+        def worker(*_):
+            passes.append(time.monotonic())
+            if len(passes) == 3:
+                raise KeyboardInterrupt()
+            return 0, '{"synced":0,"pending":0,"yielded":true}\n', '', 123
+        with patch('csl_sync_watch.run_pass', side_effect=worker), \
+                patch('csl_sync_mutation.serve', side_effect=lambda *a: served.append(1) or False), \
+                self.assertRaises(KeyboardInterrupt):
+            watch(self.args, self.state, self.hints)
+        self.assertEqual(len(passes), 3)
+        self.assertLess(passes[-1] - passes[0], 2, 'waited for the interval after a yield')
+        self.assertGreaterEqual(len(served), 4)
+
     def test_real_signal_crash_restarts_in_fresh_child_and_keeps_installation_lock(self):
         original = subprocess.Popen
         pids = []

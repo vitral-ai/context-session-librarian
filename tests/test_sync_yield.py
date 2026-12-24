@@ -1,0 +1,105 @@
+"""A pass gives way to a queued move request (T8, cl-win: a move waited a whole
+pass over a long history). Synthetic transcripts only."""
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+import uuid
+
+from csl_sync_engine import Collector, Providers
+from csl_sync_fs import RequestYield, YieldGate
+from csl_sync_http import HTTP, Registry
+from csl_sync_state import State
+from sync_support import FakeTokens, Peer
+
+
+class YieldTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(); self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.home = self.root/'codex'; (self.home/'sessions').mkdir(parents=True)
+        env = patch.dict(os.environ, CODEX_HOME=str(self.home), CLAUDE_CONFIG_DIR=str(self.root/'claude'))
+        env.start(); self.addCleanup(env.stop)
+        self.state = State(self.root/'state'); self.addCleanup(self.state.close)
+        self.peer = Peer(); self.addCleanup(self.peer.close)
+        self.waiting = []
+
+    def collector(self, probe=None, **options):
+        return Collector(self.state, Registry(self.peer.url, FakeTokens(), http=HTTP(sleep=lambda _: None)),
+                         Providers(self.state.root), yield_probe=probe, **options)
+
+    def transcript(self, text='prompt', size=0):
+        sid = str(uuid.uuid4())
+        path = self.home/'sessions'/f'rollout-{sid}.jsonl'
+        rows = [{'type': 'session_meta', 'timestamp': '2099-01-01T00:00:00Z', 'payload': {'id': sid}},
+                {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user',
+                 'content': [{'type': 'input_text', 'text': text + 'x' * size}]}}]
+        path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        return sid
+
+    def synced(self):
+        return {sid for sid in self.ids if self.state.session('codex', sid).get('status') == 'synced'}
+
+    def test_a_pass_gives_way_once_it_has_progressed_and_goes_on_where_it_stopped(self):
+        self.ids = [self.transcript(f'conversation {i}') for i in range(12)]
+        handled = []
+        # A request is queued all the time: each pass still handles a conversation
+        # before it gives way, so the round always finishes.
+        always = lambda: handled.append(1) or True
+        passes = 0
+        while True:
+            passes += 1
+            result = self.collector(always).run(days=None, providers=['codex'])
+            if not result.get('yielded'):
+                break
+            self.assertLess(passes, 40, 'repeated requests kept the pass from finishing')
+        self.assertEqual(self.synced(), set(self.ids))
+        self.assertGreater(passes, 2)
+        self.assertIsNone(self.state.get('yield_resume_at'))
+        self.assertEqual(self.state.get('budget_deferrals') or {}, {}, 'a yield is not a budget deferral')
+
+    def test_without_a_queued_request_a_pass_runs_as_before(self):
+        self.ids = [self.transcript(f'conversation {i}') for i in range(5)]
+        result = self.collector(lambda: False).run(days=None, providers=['codex'])
+        self.assertNotIn('yielded', result)
+        self.assertEqual(self.synced(), set(self.ids))
+
+    def test_a_large_upload_gives_way_between_parts_and_resumes_its_stored_parts(self):
+        self.ids = [self.transcript('big', size=5 * 1024 * 1024)]
+        queued = {'now': False}
+        uploads = []
+        original = Registry.call
+
+        def call(registry, method, path, *args, **kwargs):
+            if method == 'PUT' and '/content' in path:
+                uploads.append(path)
+                queued['now'] = True  # a move is asked while the first part goes up
+            return original(registry, method, path, *args, **kwargs)
+        with patch.object(Registry, 'call', call):
+            first = self.collector(lambda: queued['now'], chunk_size=1024 * 1024).run(days=None, providers=['codex'])
+            self.assertTrue(first.get('yielded'))
+            self.assertEqual(len(uploads), 1, 'gave way after one part')
+            queued['now'] = False
+            second = self.collector(lambda: False, chunk_size=1024 * 1024).run(days=None, providers=['codex'])
+        self.assertNotIn('yielded', second)
+        self.assertEqual(self.synced(), set(self.ids))
+        offsets = [p for p in uploads]
+        self.assertLessEqual(len(offsets), 7, 'the stored part was sent again from the start')
+
+    def test_the_gate_waits_for_progress_and_probes_sparingly(self):
+        clock = {'t': 0.0}
+        probes = []
+        gate = YieldGate(lambda: probes.append(1) or True, clock=lambda: clock['t'], every=0.2)
+        gate.check()
+        self.assertEqual(probes, [], 'no progress yet: no yield')
+        gate.progressed = True
+        with self.assertRaises(RequestYield):
+            gate.check()
+        gate.check()  # within 0.2 s: not probed again
+        self.assertEqual(len(probes), 1)
+
+
+if __name__ == '__main__':
+    unittest.main()
