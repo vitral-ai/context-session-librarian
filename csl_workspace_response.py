@@ -37,6 +37,17 @@ def valid_head(head):
 def failure(request, error):
     """Unclassified failures preserve the exact operation and spool for retry."""
     code = _TERMINAL.get(error.code, 'unresolved')
+    try:  # DIAGNOSTIC (Cold1217 only, never merged): the underlying code of a failed push.
+        import json as _json, os as _os, time as _time
+        from pathlib import Path as _Path
+        home = _os.environ.get('CSL_HOME') or ''
+        target = (_Path(home) if home else _Path.home()) / 'workspace-diagnostic.log'
+        with open(target, 'a', encoding='utf-8') as log:
+            log.write(_json.dumps(dict(time=_time.time(), request_id=request.get('request_id'), native_id=request.get('native_id'),
+                                       action=request.get('action'), error=error.code, retryable=error.retryable,
+                                       status=getattr(error, 'status', None), mapped=code)) + '\n')
+    except Exception:
+        pass
     retryable = code == 'unresolved' or error.retryable
     if error.code == 'writer_watch_changed':
         code, retryable = 'collector_not_running', True
