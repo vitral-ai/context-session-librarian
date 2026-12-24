@@ -205,22 +205,37 @@ def probe(state, q, *, observational=False):
                                        stdout=output, stderr=subprocess.DEVNULL, timeout=7, creationflags=NO_WINDOW)
                 output.seek(0)
                 value = read_wire(output)
-        if (child.returncode or set(value) != {'schema_version', 'host_id', 'environment_id', 'collector', 'provider',
-                'native_id', 'keeper_session_id', 'process', 'end'} or
-                type(value['schema_version']) is not int or value['schema_version'] != 1):
+        def fail(reason, **values):
+            # DIAGNOSTIC (Cold1217 only, never merged): which check failed, and the compared values.
+            try:
+                with open(state.root / 'probe-diagnostic.log', 'a', encoding='utf-8') as log:
+                    log.write(json.dumps(dict(reason=reason, time=time.time(), **values), default=str) + '\n')
+            except OSError:
+                pass
             raise ValueError()
-        # A stopped receipt names the collector its keeper started with; a
-        # guided update since then changes only the setup digest.
+        expected_keys = {'schema_version', 'host_id', 'environment_id', 'collector', 'provider',
+                         'native_id', 'keeper_session_id', 'process', 'end'}
+        if child.returncode: fail('exit_code', code=child.returncode)
+        if set(value) != expected_keys: fail('keys', got=sorted(value), want=sorted(expected_keys))
+        if type(value['schema_version']) is not int or value['schema_version'] != 1: fail('schema', got=value['schema_version'])
         collector = value['collector']
         if (not isinstance(collector, dict) or set(collector) != {'account_id', 'device_id', 'setup_sha256'} or
-                not isinstance(collector['setup_sha256'], str) or not matches(r'[0-9a-f]{64}', collector['setup_sha256']) or
-                (collector['account_id'], collector['device_id']) != (q['account_id'], q['expected_device_id'])):
-            raise ValueError()
-        if any(value[k] != q[k] for k in ('host_id', 'environment_id', 'provider', 'native_id')):
-            raise ValueError()
-        if {k: value[k] for k in ('keeper_session_id', 'process', 'end')} != q['stopped_proof']:
-            raise ValueError()
-    except (ValueError, KeyError, OSError, subprocess.TimeoutExpired, SyncError):
+                not isinstance(collector['setup_sha256'], str) or not matches(r'[0-9a-f]{64}', collector['setup_sha256'])):
+            fail('collector_shape', keys=sorted(collector) if isinstance(collector, dict) else type(collector).__name__)
+        if (collector['account_id'], collector['device_id']) != (q['account_id'], q['expected_device_id']):
+            fail('collector_identity', got_device=collector['device_id'], want_device=q['expected_device_id'],
+                 account_equal=collector['account_id'] == q['account_id'])
+        for k in ('host_id', 'environment_id', 'provider', 'native_id'):
+            if value[k] != q[k]: fail('field_' + k, got=value[k], want=q[k])
+        got = {k: value[k] for k in ('keeper_session_id', 'process', 'end')}
+        if got != q['stopped_proof']: fail('stopped_proof', got=got, want=q['stopped_proof'])
+    except (ValueError, KeyError, OSError, subprocess.TimeoutExpired, SyncError) as error:
+        if not isinstance(error, ValueError):
+            try:
+                with open(state.root / 'probe-diagnostic.log', 'a', encoding='utf-8') as log:
+                    log.write(json.dumps(dict(reason='exception', error=type(error).__name__, code=getattr(error, 'code', None))) + '\n')
+            except OSError:
+                pass
         raise SyncError('resume_stop_proof_required') from None
 
 
