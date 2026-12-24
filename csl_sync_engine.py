@@ -171,7 +171,8 @@ class Collector:
     def run(self, *, days=30, providers=PROVIDERS, budget_seconds=30, budget_bytes=256*1024*1024):
         if budget_seconds <= 0 or budget_bytes <= 0:
             raise SyncError('invalid_pass_budget')
-        gate = yield_gate(YieldGate(self.yield_probe)) if self.yield_probe is not None else nullcontext()
+        probe = getattr(self, 'yield_probe', None)
+        gate = yield_gate(YieldGate(probe)) if probe is not None else nullcontext()
         self._yield_at = self._yield_round = None
         self._yield_carry = {}
         with work_budget(WorkBudget(budget_seconds, budget_bytes)), gate:
