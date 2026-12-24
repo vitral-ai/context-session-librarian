@@ -1,5 +1,6 @@
 """Closed advisory probes, with no acquisition or durable intent creation."""
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -217,6 +218,44 @@ class PreflightTests(unittest.TestCase):
                     with self.assertRaises(SyncError) as busy:
                         probe(**race)
                     self.assertEqual((busy.exception.code, busy.exception.retryable), ('collector_busy', True))
+
+    def test_a_conversation_lock_held_now_is_busy_and_any_other_failure_unverified(self):
+        """.63: the target's probe while its own collector holds the conversation's
+        writer lock is busy (asked again), not a final unverified."""
+        from contextlib import closing
+        from csl_sync_fs import WINDOWS
+        from csl_sync_state import State, exclusive
+        from csl_sync_watch import watch_owner
+        if WINDOWS: self.skipTest('flock holder')
+        import fcntl
+        value = envelope()
+        target = value['intent']['target']
+        with tempfile.TemporaryDirectory() as directory, closing(State(Path(directory)/'profile')) as state:
+            native = Path(directory)/'native'
+            locks = native/'.csl-writers'
+            locks.mkdir(parents=True, mode=0o700)
+            lock = locks/(hashlib.sha256(value['intent']['native_id'].encode()).hexdigest()+'.lock')
+            lock.touch(mode=0o600)
+            state.set('device_id', target['device_id'])
+            state.set('settings', dict(enabled=True, endpoint='https://registry.invalid', kind='local'))
+            state.set('host_binding', dict(account_id=value['intent']['owner'], device_id=target['device_id'],
+                binding={k: target[k] for k in ('host_id', 'environment_id')}))
+            with exclusive(state.root), watch_owner(state):
+                def probe(**eligible):
+                    with patch('csl_sync_providers.provider_home', return_value=native), \
+                            patch('csl_sync_writer.Writer.attest', return_value=value['intent']['owner']), \
+                            patch.object(preflight, 'eligibility', **eligible):
+                        return preflight.observe(state.root, value)
+                with open(lock, 'rb') as holder:  # the collector's own writer, live
+                    fcntl.flock(holder, fcntl.LOCK_EX)
+                    with self.assertRaises(SyncError) as busy:
+                        probe(return_value=('eligible_return', 'e'*64))
+                self.assertEqual((busy.exception.code, busy.exception.retryable), ('collector_busy', True))
+                self.assertEqual(probe(return_value=('eligible_return', 'e'*64))['status'], 'eligible_return')
+                answer = probe(side_effect=PermissionError())
+                self.assertEqual((answer['status'], answer['reason']), ('unverified', 'os_error'))
+                answer = probe(side_effect=TimeoutError())
+                self.assertEqual((answer['status'], answer['reason']), ('unverified', 'os_error'))
 
     def test_retired_exact_checkpoint_is_only_advisory_and_drift_conflicts(self):
         fixture = fixtures.ReturnTests('runTest')

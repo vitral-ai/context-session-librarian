@@ -299,6 +299,12 @@ def observe(root, value):
                 if proof is not None: answer['retirement_proof_sha256'] = proof
                 return answer
     except (SyncError, OSError, KeyError, TypeError, ProviderError) as error:
+        # A lock another live process holds right now (the conversation's
+        # writer lock while its copy is checked or saved): busy, so the
+        # backend asks again and the move starts by itself once it is free.
+        # flock and the Windows share mode raise this only for a held lock.
+        if isinstance(error, BlockingIOError):
+            raise SyncError('collector_busy', retryable=True) from None
         if isinstance(error, SyncError) and error.code == 'collector_busy' or transient(error):
             raise SyncError('collector_busy', retryable=True) from None
         return unverified(failure_reason(error))
