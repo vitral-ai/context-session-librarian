@@ -156,7 +156,8 @@ class WatchStartupTests(unittest.TestCase):
         for cancel in (False, True):
             with self.subTest(cancel=cancel), exclusive(self.state.root), \
                     patch.object(locks, 'time') as clock, patch.object(supervisor, 'run_pass') as run:
-                clock.monotonic.side_effect = [0, 29.875, 30]
+                wait = supervisor.WATCH_LOCK_WAIT_SECONDS  # .63: was 30 s
+                clock.monotonic.side_effect = [0, wait - 0.125, wait]
                 if cancel:
                     clock.sleep.side_effect = KeyboardInterrupt
                 with self.assertRaises(KeyboardInterrupt if cancel else SyncError) as stopped:

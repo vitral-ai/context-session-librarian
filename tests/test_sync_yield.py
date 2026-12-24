@@ -104,5 +104,118 @@ class YieldTests(unittest.TestCase):
         self.assertEqual(len(probes), 1)
 
 
+    def test_a_pass_without_progress_gives_way_after_the_early_window(self):
+        """.63 (Cold1217): reading a 690 MB conversation kept a Resume out for minutes."""
+        clock = {'t': 0.0}
+        gate = YieldGate(lambda: True, clock=lambda: clock['t'], every=0.2, early=10)
+        clock['t'] = 20.0
+        gate.check()  # not yet at a conversation: goes on
+        gate.arm()
+        clock['t'] = 25.0
+        gate.check()  # no progress, inside the window: goes on
+        clock['t'] = 30.5
+        with self.assertRaises(RequestYield):
+            gate.check()
+        self.assertTrue(gate.gave_way_early)
+
+    def test_a_big_first_conversation_gives_way_before_its_first_part(self):
+        import csl_sync_engine
+        self.ids = [self.transcript('big', size=5 * 1024 * 1024)]
+        uploads = []
+        original = Registry.call
+
+        def call(registry, method, path, *args, **kwargs):
+            if method == 'PUT' and '/content' in path:
+                uploads.append(path)
+            return original(registry, method, path, *args, **kwargs)
+        with patch.object(Registry, 'call', call), patch.object(csl_sync_engine, 'EARLY_YIELD_SECONDS', 0):
+            first = self.collector(lambda: True, chunk_size=1024 * 1024).run(days=None, providers=['codex'])
+            self.assertTrue(first.get('yielded'))
+            self.assertEqual(uploads, [], 'gave way before reading through to the first part')
+            self.assertTrue(self.state.get('yield_early'))
+            # The next pass may not give way early again: it stores a part first.
+            second = self.collector(lambda: True, chunk_size=1024 * 1024).run(days=None, providers=['codex'])
+            self.assertTrue(second.get('yielded'))
+            self.assertEqual(len(uploads), 1)
+            self.assertFalse(self.state.get('yield_early'))
+
+    def test_early_way_giving_cannot_keep_a_round_from_finishing(self):
+        import csl_sync_engine
+        self.ids = [self.transcript(f'conversation {i}') for i in range(12)]
+        passes = 0
+        with patch.object(csl_sync_engine, 'EARLY_YIELD_SECONDS', 0):
+            while True:
+                passes += 1
+                result = self.collector(lambda: True).run(days=None, providers=['codex'])
+                if not result.get('yielded'):
+                    break
+                self.assertLess(passes, 60, 'requests kept the pass from finishing')
+        self.assertEqual(self.synced(), set(self.ids))
+
+
+    def test_a_big_conversation_still_saves_with_a_request_in_every_pass(self):
+        """Coordinator: an early yield must never make the big read start over
+        forever. The pass after an early yield cannot yield early, so it reads
+        through and stores parts; stored parts are kept."""
+        import csl_sync_engine
+        sid = str(uuid.uuid4())
+        rows = [{'type': 'session_meta', 'timestamp': '2099-01-01T00:00:00Z', 'payload': {'id': sid}}]
+        rows += [{'type': 'response_item', 'payload': {'type': 'message', 'role': 'user',
+                  'content': [{'type': 'input_text', 'text': f'turn {i} ' + 'x' * 64 * 1024}]}} for i in range(320)]
+        (self.home/'sessions'/f'rollout-{sid}.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        self.ids = [sid]  # about 20 MB in normal-sized records
+        passes = 0
+        with patch.object(csl_sync_engine, 'EARLY_YIELD_SECONDS', 0):
+            while True:
+                passes += 1
+                result = self.collector(lambda: True, chunk_size=1024 * 1024).run(days=None, providers=['codex'])
+                if not result.get('yielded'):
+                    break
+                self.assertLess(passes, 80, 'the big conversation never saved')
+        self.assertEqual(self.synced(), set(self.ids))
+
+
+    def test_a_new_small_conversation_goes_first_when_a_split_round_resumes(self):
+        """.63 (Cold1217): a conversation closed during a big upload's split
+        round got its row only minutes later."""
+        big = self.transcript('big', size=5 * 1024 * 1024)
+        queued = {'now': False}
+        original = Registry.call
+
+        puts = []
+
+        def call(registry, method, path, *args, **kwargs):
+            result = original(registry, method, path, *args, **kwargs)
+            if method == 'PUT' and '/content' in path:
+                puts.append(path)
+                queued['now'] = True
+            return result
+        with patch.object(Registry, 'call', call):
+            first = self.collector(lambda: queued['now'], chunk_size=1024 * 1024).run(days=None, providers=['codex'])
+            self.assertTrue(first.get('yielded'))
+            big_paths = set(puts)
+            small = self.transcript('closed while the big one was saving')
+            queued['now'], puts[:] = False, []
+            self.collector(lambda: False, chunk_size=1024 * 1024).run(days=None, providers=['codex'])
+        self.assertTrue(puts, 'nothing was uploaded')
+        self.assertNotIn(puts[0], big_paths, 'the resumed big conversation went before the new small one')
+        self.ids = [big, small]
+        self.assertEqual(self.synced(), {big, small})
+
+    def test_a_steady_flow_of_new_small_conversations_cannot_starve_a_big_one(self):
+        big = self.transcript('big', size=5 * 1024 * 1024)
+        passes = 0
+        smalls = []
+        while True:
+            passes += 1
+            for _ in range(3):  # new conversations keep appearing
+                smalls.append(self.transcript(f'new {len(smalls)}'))
+            result = self.collector(lambda: True, chunk_size=1024 * 1024).run(days=None, providers=['codex'])
+            self.ids = [big]
+            if self.synced() == {big}:
+                break
+            self.assertLess(passes, 60, 'new conversations kept the big one from saving')
+
+
 if __name__ == '__main__':
     unittest.main()

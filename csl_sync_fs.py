@@ -46,12 +46,25 @@ class YieldGate:
     progress (a conversation handled or a part uploaded), so repeated requests
     can delay a pass but never keep it from finishing."""
 
-    def __init__(self, probe, *, clock=time.monotonic, every=0.2):
+    def __init__(self, probe, *, clock=time.monotonic, every=0.2, early=None):
         self.probe, self.clock, self.every = probe, clock, every
         self.progressed, self.next_probe = False, 0.0
+        # .63 (Cold1217): reading a 690 MB conversation before its first part
+        # kept a waiting Resume out for minutes. With `early` seconds set, a
+        # pass that has made no progress for that long also gives way; the
+        # engine allows that only when the previous pass did not give way
+        # early, so requests still cannot keep a pass from finishing.
+        self.early, self.started, self.gave_way_early = early, None, False
+
+    def arm(self):
+        """The early window starts with the pass's first conversation, so an
+        early yield always has a conversation to go on from."""
+        if self.started is None:
+            self.started = self.clock()
 
     def check(self):
-        if not self.progressed:
+        if not self.progressed and (self.early is None or self.started is None or
+                                    self.clock() - self.started < self.early):
             return
         now = self.clock()
         if now < self.next_probe:
@@ -62,6 +75,7 @@ class YieldGate:
         except OSError:
             waiting = False
         if waiting:
+            self.gave_way_early = not self.progressed
             raise RequestYield()
 
 
@@ -70,6 +84,12 @@ def yield_gate(gate):
     token = _gate.set(gate)
     try: yield
     finally: _gate.reset(token)
+
+
+def arm_early_yield():
+    gate = _gate.get()
+    if gate is not None and hasattr(gate, 'arm'):
+        gate.arm()
 
 
 def note_progress():

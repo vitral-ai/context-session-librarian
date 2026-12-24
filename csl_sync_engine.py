@@ -13,7 +13,7 @@ import urllib.parse
 import time
 import uuid
 
-from csl_sync_fs import PassYield, RequestYield, WorkBudget, YieldGate, check_work, check_yield, note_progress, yield_gate, work_budget, open_read, open_stream, protect_fd
+from csl_sync_fs import PassYield, RequestYield, WorkBudget, YieldGate, arm_early_yield, check_work, check_yield, note_progress, yield_gate, work_budget, open_read, open_stream, protect_fd
 from csl_sync_state import SyncError, now, private_directory
 from csl_version import __version__
 
@@ -61,6 +61,12 @@ def staged_settled(staged):
         window = STAGED_SETTLE_SECONDS
     at = staged.get('at')
     return isinstance(at, (int, float)) and time.time() - at >= max(window, 0)
+
+
+# .63: seconds without progress after which a pass may give way once.
+EARLY_YIELD_SECONDS = 10
+# .63: new small conversations that go first in a resumed round, per pass.
+NEW_FIRST_BYTES, NEW_FIRST_COUNT = 4 * 1024 * 1024, 8
 
 
 class NativeLockBusy(SyncError):
@@ -172,13 +178,26 @@ class Collector:
         if budget_seconds <= 0 or budget_bytes <= 0:
             raise SyncError('invalid_pass_budget')
         probe = getattr(self, 'yield_probe', None)
-        gate = yield_gate(YieldGate(probe)) if probe is not None else nullcontext()
+        # An early way-giving pass (no progress yet) is never followed by
+        # another: the next pass gives way only after it made progress.
+        keeper = None
+        if probe is not None:
+            early = None if self.state.get('yield_early') else EARLY_YIELD_SECONDS
+            keeper = YieldGate(probe, early=early)
+        gate = yield_gate(keeper) if keeper is not None else nullcontext()
         self._yield_at = self._yield_round = None
-        self._yield_carry = {}
+        self._yield_carry, self._yield_lead = {}, 0
         with work_budget(WorkBudget(budget_seconds, budget_bytes)), gate:
             try:
-                return self._run(days=days, providers=providers, budget_seconds=budget_seconds, budget_bytes=budget_bytes)
+                result = self._run(days=days, providers=providers, budget_seconds=budget_seconds, budget_bytes=budget_bytes)
+                if self.state.get('yield_early'):
+                    self.state.set('yield_early', False)
+                if self.state.get('yield_lead'):
+                    self.state.set('yield_lead', False)
+                return result
             except RequestYield:
+                self.state.set('yield_early', bool(keeper and keeper.gave_way_early))
+                self.state.set('yield_lead', bool(self._yield_lead))
                 # Given way to a queued move request: the next pass starts at
                 # this conversation (its upload resumes from the stored parts).
                 # No deferral is recorded: this was not the pass budget.
@@ -240,15 +259,30 @@ class Collector:
         resume_at, round_start = self.state.get('yield_resume_at'), self.state.get('yield_round_start')
         keys = [digest([p, row['native_id']]) for p, row in candidates]
         at = keys.index(resume_at) if resume_at in keys else None
-        carry = {}
+        carry, lead = {}, 0
         if at is not None and round_start in keys:
             candidates = candidates[at:] + candidates[:at]
+            # .63 (Cold1217): a conversation closed while a big upload's round
+            # was split waited for the rest of that round. Small ones that
+            # appeared since (never seen here) go first, a few per pass; the
+            # stopped conversation then goes on, so it still finishes.
+            # The resume point stays where it was, so the round is unchanged.
+            # A pass that led with new ones and then gave way is followed by
+            # one that does not, so they cannot starve the stopped one.
+            fresh = [] if self.state.get('yield_lead') else [
+                i for i in range(1, len(candidates))
+                if candidates[i][1].get('byte_count', 0) <= NEW_FIRST_BYTES and
+                not self.state.has_session(candidates[i][0], candidates[i][1]['native_id'])][:NEW_FIRST_COUNT]
+            lead = len(fresh)
+            candidates = [candidates[i] for i in fresh] + [c for i, c in enumerate(candidates) if i not in fresh]
             # What the earlier passes of this round found (cl-verify #447):
             # the round's end writes it with the rest, never this part alone.
             carry = self.state.get('yield_carry') or {}
         else:
             round_start = keys[0] if keys else None
         self._yield_round = round_start
+        self._yield_at = resume_at if lead else None
+        self._yield_lead = lead
         active.extend(carry.get('active') or [])
         selected_sessions.extend(carry.get('selected') or [])
         previous_deferrals = self.state.get('budget_deferrals') or {}
@@ -259,10 +293,12 @@ class Collector:
             native_id = candidate['native_id']
             key = digest([provider, native_id])
             if index:
-                if key == round_start:
+                if index > lead and key == round_start:
                     break  # back where this round began: it is complete
                 note_progress()  # the previous conversation was handled
-            self._yield_at = key
+            if index >= lead:
+                self._yield_at = key
+            arm_early_yield()
             check_yield()
             if not candidate.get('_identity_hint') and self.state.selection(provider, native_id) is False:
                 continue

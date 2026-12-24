@@ -21,6 +21,13 @@ AUTH_ERRORS = {'sign_in_required', 'credential_revoked', 'session_revoked', 'ref
 REMOVED_POLL_SECONDS = 30
 
 
+
+# .63 Cold1217 (observed live): a watcher started while the stopped
+# watcher's pass still held collector.lock waited 30 s, exited (code 2), and
+# nothing saved until the next start. It now waits as long as such a pass
+# can take; another watcher still makes it stop at once.
+WATCH_LOCK_WAIT_SECONDS = 600
+
 def darwin_process_birth(pid):
     """Read the public libproc ABI, retaining the kernel's full start timeval."""
     import ctypes
@@ -310,7 +317,8 @@ def watch(args, state, hints):
         notifications = DirectoryChanges(roots, lambda root, filename:
                                          any(history_notification(p, filename) for p in roots[root]))
     try:
-        with startup_lock(state.root, 'collector.lock', 30, stop=lambda: watch_identity(state) is not None) as fd, \
+        with startup_lock(state.root, 'collector.lock', WATCH_LOCK_WAIT_SECONDS,
+                          stop=lambda: watch_identity(state) is not None) as fd, \
                 watch_owner(state), notifications as changes:
             state.set('lock_action', 'watch')
             first = True
