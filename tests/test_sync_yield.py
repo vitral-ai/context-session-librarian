@@ -217,5 +217,35 @@ class YieldTests(unittest.TestCase):
             self.assertLess(passes, 60, 'new conversations kept the big one from saving')
 
 
+    def test_a_queued_writer_action_gets_in_at_once_and_pushes_still_alternate(self):
+        """.63 (Cold1217 R1): a Resume waited out minutes of a big first read."""
+        from csl_sync_fs import URGENT
+        clock = {'t': 0.0}
+        kind = {'now': URGENT}
+        gate = YieldGate(lambda: kind['now'], clock=lambda: clock['t'], every=0.2, early=10)
+        gate.check()  # not yet at a conversation
+        gate.arm()
+        clock['t'] = 1.0
+        with self.assertRaises(RequestYield):
+            gate.check()
+        self.assertFalse(gate.gave_way_early, 'a writer action counted as an early way-giving')
+        kind['now'] = True  # a workspace push waits for progress or the early window
+        clock['t'] = 2.0
+        gate.check()
+
+    def test_the_probe_tells_a_writer_action_from_a_push(self):
+        from csl_sync_fs import URGENT
+        from csl_sync_mutation import queued_kind
+        from csl_sync_state import private_json
+        from csl_workspace import PUSH_FIELDS
+        directory = self.root / 'writer-mutation'
+        directory.mkdir(mode=0o700)
+        self.assertFalse(queued_kind(directory))
+        private_json(directory / 'request.json', {'request': {name: 'x' for name in PUSH_FIELDS}})
+        self.assertIs(queued_kind(directory), True)
+        private_json(directory / 'request.json', {'request': {'operation': 'writer_adopt_legacy'}})
+        self.assertEqual(queued_kind(directory), URGENT)
+
+
 if __name__ == '__main__':
     unittest.main()

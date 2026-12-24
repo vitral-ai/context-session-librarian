@@ -677,9 +677,10 @@ def _command(args, csl):
             providers = Providers(state.root)
             # Under the watcher, a pass gives way to a queued move request
             # (release, readback, stage...) instead of making it wait it out.
-            queued = state.root / 'writer-mutation' / 'request.json'
+            from csl_sync_mutation import queued_kind
+            directory = state.root / 'writer-mutation'
             collector = Collector(state, registry, providers, on_writer_synced=publish_writer_location,
-                                  yield_probe=queued.exists if under_watcher else None)
+                                  yield_probe=(lambda: queued_kind(directory)) if under_watcher else None)
             result = collector.run(days=None if args.all else args.days, providers=args.providers or PROVIDERS,
                                    budget_seconds=args.budget_seconds, budget_bytes=args.budget_bytes)
             print(json.dumps(result, separators=(',', ':')), flush=True)

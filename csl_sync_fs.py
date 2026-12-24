@@ -41,6 +41,10 @@ class RequestYield(PassYield):
     way between units of work and the next pass goes on where it stopped."""
 
 
+# A probe answers URGENT for a queued writer action (not a workspace push).
+URGENT = 'urgent'
+
+
 class YieldGate:
     """Gives way to a queued request, but only once this pass has made
     progress (a conversation handled or a part uploaded), so repeated requests
@@ -55,6 +59,7 @@ class YieldGate:
         # engine allows that only when the previous pass did not give way
         # early, so requests still cannot keep a pass from finishing.
         self.early, self.started, self.gave_way_early = early, None, False
+        self.was_eligible = False
 
     def arm(self):
         """The early window starts with the pass's first conversation, so an
@@ -63,10 +68,13 @@ class YieldGate:
             self.started = self.clock()
 
     def check(self):
-        if not self.progressed and (self.early is None or self.started is None or
-                                    self.clock() - self.started < self.early):
-            return
         now = self.clock()
+        if self.started is None and not self.progressed:
+            return  # not yet at a conversation: nothing to go on from
+        eligible = self.progressed or (self.early is not None and now - self.started >= self.early)
+        if eligible and not self.was_eligible:
+            self.next_probe = 0.0  # it may give way now: ask at once
+        self.was_eligible = eligible
         if now < self.next_probe:
             return
         self.next_probe = now + self.every
@@ -74,9 +82,18 @@ class YieldGate:
             waiting = self.probe()
         except OSError:
             waiting = False
-        if waiting:
-            self.gave_way_early = not self.progressed
+        if not waiting:
+            return
+        # .63 (Cold1217 R1): a writer action (Resume, move, release) gives
+        # way at once: it is rare and asked by a person, and the next pass
+        # goes on from the stopped conversation. It never counts as an
+        # early way-giving, so pushes still alternate.
+        if waiting == URGENT:
             raise RequestYield()
+        if not eligible:
+            return
+        self.gave_way_early = not self.progressed
+        raise RequestYield()
 
 
 @contextmanager
