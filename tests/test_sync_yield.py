@@ -277,5 +277,26 @@ class YieldTests(unittest.TestCase):
         self.assertEqual(self.synced(), set(self.ids))
 
 
+    def test_whole_file_reads_give_way_to_a_queued_resume(self):
+        """.63 (Cold1217 B2, observed live): with a 2 GB conversation a Resume
+        got no answer for 190 s: validating and hashing the whole file had no
+        point where the pass could give way."""
+        import csl_sync_providers, csl_sync_cache, csl_sync_engine
+        from csl_sync_fs import URGENT, yield_gate
+        path = self.root / 'big.jsonl'
+        path.write_bytes(b'{"a":1}\n' * 300000)
+        calls = [
+            lambda: csl_sync_providers._descriptor(path, self.root, 'big.jsonl', 'transcript'),
+            lambda: csl_sync_cache.hash_prefix(path, path.stat().st_size),
+            lambda: csl_sync_engine.prefix(path, path.stat().st_size),
+            lambda: list(csl_sync_providers._lines(path)),
+        ]
+        for call in calls:
+            gate = YieldGate(lambda: URGENT, every=0.0, early=10)
+            gate.arm()
+            with self.subTest(call=call), yield_gate(gate), self.assertRaises(RequestYield):
+                call()
+
+
 if __name__ == '__main__':
     unittest.main()

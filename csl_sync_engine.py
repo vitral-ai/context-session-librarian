@@ -36,6 +36,7 @@ def prefix(path, length):
     h = hashlib.sha256()
     with open_stream(path) as source:
         while length:
+            check_yield()
             data = source.read(min(1024 * 1024, length))
             if not data:
                 raise SyncError('source_changed')
