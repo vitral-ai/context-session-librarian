@@ -16,6 +16,10 @@ WATCHER_ENV = 'CSL_SYNC_PASS_WATCHER'
 NO_PROGRESS_SECONDS = 600
 WATCHER_GONE_GRACE = 30
 POLL_SECONDS = 1.0
+# cl-verify: process_birth answers None for a failed check as well as for a
+# gone process; only a different birth, or None this many ticks in a row,
+# counts as gone.
+GONE_UNKNOWN_TICKS = 5
 STALL_FILE = 'last-pass-stop.json'
 
 
@@ -33,15 +37,22 @@ class Watchdog:
         self.root, self.activity, self.watcher = Path(root), activity, watcher
         self.birth, self.clock, self.exit = birth, clock, exit
         self.err = err if err is not None else sys.stderr
-        self.gone_at = None
+        self.gone_at, self.unknown = None, 0
 
     def watcher_alive(self):
         if self.watcher is None:
             return True
         try:
-            return self.birth(self.watcher['pid']) == self.watcher['birth']
+            birth = self.birth(self.watcher['pid'])
         except Exception:
-            return True  # never stop a pass on a failed check
+            birth = None
+        if birth == self.watcher['birth']:
+            self.unknown = 0
+            return True
+        if birth is not None:
+            return False  # another process holds the pid: the watcher is gone
+        self.unknown += 1
+        return self.unknown < GONE_UNKNOWN_TICKS
 
     def tick(self):
         now = self.clock()

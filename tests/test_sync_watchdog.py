@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import csl_sync_fs
 from csl_sync_fs import PassActivity, RequestYield, WatcherGone, check_work, pass_activity
-from csl_sync_watchdog import NO_PROGRESS_SECONDS, STALL_FILE, WATCHER_GONE_GRACE, Watchdog
+from csl_sync_watchdog import GONE_UNKNOWN_TICKS, NO_PROGRESS_SECONDS, STALL_FILE, WATCHER_GONE_GRACE, Watchdog
 
 
 class Clock:
@@ -39,7 +39,8 @@ class WatchdogTest(unittest.TestCase):
     def test_a_dead_watcher_stops_the_pass_at_its_next_safe_point(self):
         self.assertFalse(self.dog.tick())
         self.alive = False
-        self.assertFalse(self.dog.tick())
+        for _ in range(GONE_UNKNOWN_TICKS):
+            self.assertFalse(self.dog.tick())
         self.assertTrue(self.activity.stop)
         with self.assertRaises(WatcherGone) as caught:
             check_work(1024)
@@ -49,7 +50,8 @@ class WatchdogTest(unittest.TestCase):
 
     def test_a_dead_watcher_ends_a_pass_that_reaches_no_safe_point(self):
         self.alive = False
-        self.dog.tick()
+        for _ in range(GONE_UNKNOWN_TICKS):
+            self.dog.tick()
         self.clock.now += WATCHER_GONE_GRACE - 1
         self.assertFalse(self.dog.tick())
         self.clock.now += 1
@@ -87,6 +89,17 @@ class WatchdogTest(unittest.TestCase):
         self.dog.birth = broken
         self.dog.tick()
         self.assertFalse(self.activity.stop)
+        # cl-verify: process_birth answers None for a failed check too.
+        answers = iter([['x', 1]] + [None] * (GONE_UNKNOWN_TICKS - 1) + [['x', 1]] + [None] * (GONE_UNKNOWN_TICKS - 1))
+        self.dog.birth = lambda pid: next(answers)
+        for _ in range(2 * GONE_UNKNOWN_TICKS):
+            self.dog.tick()
+        self.assertFalse(self.activity.stop)
+
+    def test_a_new_process_on_the_watchers_pid_means_it_is_gone(self):
+        self.dog.birth = lambda pid: ['x', 2]
+        self.dog.tick()
+        self.assertTrue(self.activity.stop)
 
 
 if __name__ == '__main__':
