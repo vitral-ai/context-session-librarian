@@ -12,7 +12,7 @@ import shutil
 import sqlite3
 import time
 
-from csl_sync_fs import (PassYield, WorkBudget, work_budget, change_time, check_work, check_yield,
+from csl_sync_fs import (PassYield, WorkBudget, work_budget, change_time, check_work, check_read,
                          open_read, open_stream, protect_fd, protect_path, reparse)
 from csl_sync_state import SyncError, private_directory, private_json, read_private_json
 
@@ -27,7 +27,7 @@ def hash_prefix(path, length):
     h = hashlib.sha256()
     with open_stream(path) as stream:
         while length:
-            check_yield()  # .63: re-reading a 2 GB conversation can give way
+            check_read()  # .63: re-reading a 2 GB conversation can give way
             chunk = stream.read(min(length, 1024 * 1024))
             if not chunk: raise SyncError('source_changed')
             h.update(chunk); length -= len(chunk)

@@ -523,6 +523,9 @@ def _command(args, csl):
                                   args.out_dir or state.root / 'pulled'), separators=(',', ':')))
             return
         under_watcher = action == 'run' and LOCK_ENV in os.environ
+        if under_watcher:
+            from csl_sync_watchdog import start as start_watchdog
+            start_watchdog(state.root)
         watch_startup = (action == 'run' and LOCK_ENV in os.environ
                          and os.environ.pop(FIRST_PASS_ENV, None) == '1')
         with pass_lock(state.root):

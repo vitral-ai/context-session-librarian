@@ -188,6 +188,10 @@ def run_pass(args, fd, first=False):
     for provider in args.providers or []: command.extend(['--provider', provider])
     env = dict(os.environ)
     env[FIRST_PASS_ENV] = '1' if first else '0'
+    from csl_sync_watchdog import WATCHER_ENV, watcher_identity
+    identity = watcher_identity()
+    if identity is not None:
+        env[WATCHER_ENV] = identity
     options = {}
     if WINDOWS:
         import msvcrt

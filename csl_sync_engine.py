@@ -13,7 +13,7 @@ import urllib.parse
 import time
 import uuid
 
-from csl_sync_fs import PassYield, RequestYield, WorkBudget, YieldGate, arm_early_yield, check_work, check_yield, note_progress, yield_gate, work_budget, open_read, open_stream, protect_fd
+from csl_sync_fs import PassYield, RequestYield, WorkBudget, YieldGate, arm_early_yield, check_read, check_work, check_yield, note_progress, yield_gate, work_budget, open_read, open_stream, protect_fd
 from csl_sync_state import SyncError, now, private_directory
 from csl_version import __version__
 
@@ -36,7 +36,7 @@ def prefix(path, length):
     h = hashlib.sha256()
     with open_stream(path) as source:
         while length:
-            check_yield()
+            check_read()
             data = source.read(min(1024 * 1024, length))
             if not data:
                 raise SyncError('source_changed')
@@ -296,7 +296,7 @@ class Collector:
             if index:
                 if index > lead and key == round_start:
                     break  # back where this round began: it is complete
-                note_progress()  # the previous conversation was handled
+                note_progress('conversation finished')  # the previous conversation was handled
             if index >= lead:
                 self._yield_at = key
             arm_early_yield()

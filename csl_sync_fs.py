@@ -41,6 +41,37 @@ class RequestYield(PassYield):
     way between units of work and the next pass goes on where it stopped."""
 
 
+class WatcherGone(RequestYield):
+    """.63 watchdog: the watcher that started this pass is gone. The pass
+    stops at its next safe point; the next pass goes on where it stopped."""
+
+
+class PassActivity:
+    """.63 watchdog (coordinator): when the pass last made progress (a byte
+    read or sent, a part stored, a conversation finished) and which step."""
+
+    def __init__(self, clock=time.monotonic):
+        self.clock, self.last, self.step, self.stop = clock, clock(), 'start', False
+
+    def mark(self, step):
+        self.last, self.step = self.clock(), step
+
+
+# One per pass process; read by the watchdog thread (not a context variable).
+_activity = None
+
+
+def pass_activity(activity):
+    global _activity
+    _activity = activity
+
+
+def mark_activity(step):
+    activity = _activity
+    if activity is not None:
+        activity.mark(step)
+
+
 # A probe answers URGENT for a queued writer action (not a workspace push).
 URGENT = 'urgent'
 
@@ -113,19 +144,31 @@ def arm_early_yield():
         gate.arm()
 
 
-def note_progress():
+def note_progress(step='part stored'):
+    mark_activity(step)
     gate = _gate.get()
     if gate is not None:
         gate.progressed = True
 
 
 def check_yield():
+    activity = _activity
+    if activity is not None and activity.stop:
+        raise WatcherGone()
     gate = _gate.get()
     if gate is not None:
         gate.check()
 
 
+def check_read():
+    """For whole-file reads: a byte read is progress for the watchdog."""
+    mark_activity('read')
+    check_yield()
+
+
 def check_work(size=0, *, available=0):
+    if size:
+        mark_activity('read')
     check_yield()
     budget = _work.get()
     if budget is not None:

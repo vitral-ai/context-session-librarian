@@ -16,7 +16,7 @@ import subprocess
 import uuid
 
 from csl_canonical import strict_json
-from csl_sync_fs import check_yield, open_stream, reparse
+from csl_sync_fs import check_read, open_stream, reparse
 
 MAX_DEPTH = 32
 MAX_FILE = 2 * 1024**3
@@ -185,7 +185,7 @@ def _hash(path,length):
     result=hashlib.sha256()
     with open_stream(path) as stream:
         while length:
-            check_yield()
+            check_read()
             data=stream.read(min(length,1024*1024))
             if not data:raise HistoryError('history_base_source_changing')
             result.update(data);length-=len(data)

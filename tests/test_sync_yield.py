@@ -63,6 +63,51 @@ class YieldTests(unittest.TestCase):
         self.assertIsNone(self.state.get('yield_carry'))
         self.assertEqual(self.state.get('budget_deferrals') or {}, {}, 'a yield is not a budget deferral')
 
+    def test_a_pass_whose_watcher_died_stops_and_the_next_pass_carries_on(self):
+        """.63 watchdog: the dead-watcher stop leaves the state as a yield, so
+        the next pass finishes the round with nothing lost."""
+        from csl_sync_fs import PassActivity, pass_activity
+
+        class StopAfterOne(PassActivity):
+            def mark(self, step):
+                super().mark(step)
+                if step == 'conversation finished':
+                    self.stop = True
+
+        self.ids = [self.transcript(f'conversation {i}') for i in range(6)]
+        pass_activity(StopAfterOne())
+        try:
+            first = self.collector(lambda: False).run(days=None, providers=['codex'])
+        finally:
+            pass_activity(None)
+        self.assertTrue(first.get('yielded'))
+        self.assertLess(len(self.synced()), len(self.ids))
+        result = self.collector(lambda: False).run(days=None, providers=['codex'])
+        self.assertNotIn('yielded', result)
+        self.assertEqual(self.synced(), set(self.ids))
+        self.assertEqual(self.state.get('budget_deferrals') or {}, {})
+
+    def test_an_upload_marks_progress_slice_by_slice(self):
+        import csl_sync_http
+        from csl_sync_fs import PassActivity, pass_activity
+        steps = []
+
+        class Activity(PassActivity):
+            def mark(self, step): steps.append(step)
+
+        class Base:
+            def send(self, data): pass
+
+        class Connection(csl_sync_http._BeforeRequest, Base):
+            sock, auto_open = object(), False
+
+        pass_activity(Activity())
+        try:
+            Connection().send(b'x' * (csl_sync_http.SEND_SLICE * 3 + 1))
+        finally:
+            pass_activity(None)
+        self.assertEqual(steps, ['upload'] * 4)
+
     def test_without_a_queued_request_a_pass_runs_as_before(self):
         self.ids = [self.transcript(f'conversation {i}') for i in range(5)]
         result = self.collector(lambda: False).run(days=None, providers=['codex'])

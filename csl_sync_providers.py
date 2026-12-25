@@ -11,7 +11,7 @@ import subprocess
 from urllib.parse import urlsplit, urlunsplit
 
 from csl_canonical import strict_json
-from csl_sync_fs import check_yield, extended_path, open_stream, reparse
+from csl_sync_fs import check_read, extended_path, open_stream, reparse
 import csl_antigravity
 import csl_codex_history
 
@@ -58,7 +58,7 @@ def _lines(path, max_bytes=None, start_offset=0):
             if not 0 <= start_offset <= left:raise ProviderError('invalid_view_position')
             source.seek(start_offset);left-=start_offset
             while left:
-                check_yield()  # .63: a long conversation's read can give way
+                check_read()  # .63: a long conversation's read can give way
                 offset = source.tell()
                 line = source.readline(min(left, 8*1024*1024 + 1))
                 if len(line) > 8*1024*1024:
@@ -288,7 +288,7 @@ def _descriptor(path, root, relative, role):
             for _ in _lines(path):
                 pass
             while stream.tell() < size:
-                check_yield()
+                check_read()
                 line = stream.readline(min(size-stream.tell(), 8*1024*1024 + 1))
                 if len(line) > 8*1024*1024:
                     raise ProviderError('record_size_limit')
@@ -297,14 +297,14 @@ def _descriptor(path, root, relative, role):
                 digest.update(line); complete += len(line)
         else:
             while complete < size:
-                check_yield()
+                check_read()
                 chunk = stream.read(min(1024*1024, size-complete))
                 if not chunk:
                     raise ProviderError('source_changing')
                 digest.update(chunk); complete += len(chunk)
         stream.seek(0);check=hashlib.sha256();left=complete
         while left:
-            check_yield()
+            check_read()
             chunk=stream.read(min(left,1024*1024))
             if not chunk:raise ProviderError('source_changing')
             check.update(chunk);left-=len(chunk)
