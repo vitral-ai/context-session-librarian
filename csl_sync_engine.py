@@ -736,6 +736,12 @@ class Collector:
                 self.state.save_session(provider, native_id, local)
                 callback = getattr(self.registry, 'view_acknowledged', None)
                 if callback is not None: callback(path, local['view'])
+                # .63 (Cold1217, DEV registry log): a 500 MB conversation's view
+                # took ~2.5 s a page for over an hour, and no page counted as
+                # progress, so queued saves and Resumes waited out passes of
+                # 16+ min. A stored page is progress, like a stored part: the
+                # next pass goes on from its saved position.
+                note_progress('view page stored')
             local.update(status='synced', last_synced_at=now(), last_error=None)
             local.pop('staged', None)
             local['verified_cache'] = getattr(self.providers, 'verified_cache', lambda *a: None)(provider, native_id)

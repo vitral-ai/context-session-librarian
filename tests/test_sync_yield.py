@@ -136,6 +136,43 @@ class YieldTests(unittest.TestCase):
         offsets = [p for p in uploads]
         self.assertLessEqual(len(offsets), 7, 'the stored part was sent again from the start')
 
+    def test_a_long_view_gives_way_between_pages_and_goes_on_from_its_position(self):
+        """.63 (Cold1217, DEV registry log): a 500 MB conversation's view went
+        up at ~2.5 s a page for over an hour while queued saves and Resumes
+        waited; a stored page is progress, like a stored part."""
+        sid = str(uuid.uuid4())
+        path = self.home/'sessions'/f'rollout-{sid}.jsonl'
+        rows = [{'type': 'session_meta', 'timestamp': '2099-01-01T00:00:00Z', 'payload': {'id': sid}}]
+        rows += [{'type': 'response_item', 'payload': {'type': 'message', 'role': 'user',
+                  'content': [{'type': 'input_text', 'text': f'message {i} ' + 'y' * 2000}]}} for i in range(3000)]
+        path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        self.ids = [sid]
+        queued = {'now': False}
+        views = []
+        original = Registry.call
+
+        def call(registry, method, path, *args, **kwargs):
+            if method == 'PUT' and path.endswith('/view'):
+                views.append(kwargs.get('body', {}).get('first_seq'))
+                if not queued['now']:
+                    # As on Cold1217: every part was stored by earlier passes,
+                    # so this pass has made no progress before its view.
+                    import csl_sync_fs
+                    csl_sync_fs._gate.get().progressed = False
+                    csl_sync_fs._gate.get().early = None
+                queued['now'] = True  # a Resume is asked while the view goes up
+            return original(registry, method, path, *args, **kwargs)
+        with patch.object(Registry, 'call', call):
+            first = self.collector(lambda: queued['now']).run(days=None, providers=['codex'])
+            self.assertTrue(first.get('yielded'), 'the pass waited out the whole view')
+            before = len(views)  # the gate probes every 0.2 s; here pages take ms
+            queued['now'] = False
+            second = self.collector(lambda: False).run(days=None, providers=['codex'])
+        self.assertNotIn('yielded', second)
+        self.assertEqual(self.synced(), set(self.ids))
+        self.assertGreater(len(views), before, 'the view was not left unfinished by the first pass')
+        self.assertEqual(len(views), len(set(views)), 'a stored page was sent again')
+
     def test_the_gate_waits_for_progress_and_probes_sparingly(self):
         clock = {'t': 0.0}
         probes = []
