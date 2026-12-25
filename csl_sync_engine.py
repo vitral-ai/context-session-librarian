@@ -13,7 +13,7 @@ import urllib.parse
 import time
 import uuid
 
-from csl_sync_fs import PassYield, RequestYield, WorkBudget, YieldGate, arm_early_yield, check_read, check_work, check_yield, note_progress, yield_gate, work_budget, open_read, open_stream, protect_fd
+from csl_sync_fs import PassYield, RequestYield, WorkBudget, YieldGate, arm_early_yield, check_read, check_work, check_yield, mark_activity, note_progress, yield_gate, work_budget, open_read, open_stream, protect_fd
 from csl_sync_state import SyncError, now, private_directory
 from csl_version import __version__
 
@@ -66,6 +66,9 @@ def staged_settled(staged):
 
 # .63: seconds without progress after which a pass may give way once.
 EARLY_YIELD_SECONDS = 10
+# cl-verify: view pages count as progress per batch, not per page.
+VIEW_PROGRESS_PAGES = 50
+VIEW_PROGRESS_SECONDS = 30
 # .63: new small conversations that go first in a resumed round, per pass.
 NEW_FIRST_BYTES, NEW_FIRST_COUNT = 4 * 1024 * 1024, 8
 
@@ -727,6 +730,7 @@ class Collector:
                 self.upload(path, item, checkpoint, remote_files.get((item['file_key'], checkpoint['revision'])),
                             on_progress=lambda: self.state.save_session(provider, native_id, local), writer_headers=writer_headers)
                 self.state.save_session(provider, native_id, local)
+            view_batch = [time.monotonic(), 0]
             for page_path in pages:
                 page = json.loads(Path(page_path).read_text())
                 payload = {'generation': local['view']['generation'], 'first_seq': page['records'][0]['seq'], 'records': page['records']}
@@ -739,9 +743,16 @@ class Collector:
                 # .63 (Cold1217, DEV registry log): a 500 MB conversation's view
                 # took ~2.5 s a page for over an hour, and no page counted as
                 # progress, so queued saves and Resumes waited out passes of
-                # 16+ min. A stored page is progress, like a stored part: the
-                # next pass goes on from its saved position.
-                note_progress('view page stored')
+                # 16+ min. Stored pages count as progress per batch (30 s or
+                # VIEW_PROGRESS_PAGES): requests get in, yet a pass resuming a
+                # view (which first re-reads the whole file) still sends many
+                # pages (cl-verify). The next pass goes on from the position.
+                view_batch[1] += 1
+                if view_batch[1] >= VIEW_PROGRESS_PAGES or time.monotonic() - view_batch[0] >= VIEW_PROGRESS_SECONDS:
+                    note_progress('view page stored')
+                    view_batch[:] = [time.monotonic(), 0]
+                else:
+                    mark_activity('view page stored')
             local.update(status='synced', last_synced_at=now(), last_error=None)
             local.pop('staged', None)
             local['verified_cache'] = getattr(self.providers, 'verified_cache', lambda *a: None)(provider, native_id)

@@ -144,7 +144,7 @@ class YieldTests(unittest.TestCase):
         path = self.home/'sessions'/f'rollout-{sid}.jsonl'
         rows = [{'type': 'session_meta', 'timestamp': '2099-01-01T00:00:00Z', 'payload': {'id': sid}}]
         rows += [{'type': 'response_item', 'payload': {'type': 'message', 'role': 'user',
-                  'content': [{'type': 'input_text', 'text': f'message {i} ' + 'y' * 2000}]}} for i in range(3000)]
+                  'content': [{'type': 'input_text', 'text': f'message {i} ' + 'y' * 2000}]}} for i in range(8000)]
         path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
         self.ids = [sid]
         queued = {'now': False}
@@ -165,7 +165,10 @@ class YieldTests(unittest.TestCase):
         with patch.object(Registry, 'call', call):
             first = self.collector(lambda: queued['now']).run(days=None, providers=['codex'])
             self.assertTrue(first.get('yielded'), 'the pass waited out the whole view')
-            before = len(views)  # the gate probes every 0.2 s; here pages take ms
+            before = len(views)
+            # cl-verify: progress per batch, so a resumed view still sends a batch.
+            import csl_sync_engine
+            self.assertGreaterEqual(before, csl_sync_engine.VIEW_PROGRESS_PAGES)
             queued['now'] = False
             second = self.collector(lambda: False).run(days=None, providers=['codex'])
         self.assertNotIn('yielded', second)
