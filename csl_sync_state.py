@@ -192,6 +192,10 @@ class State:
                               (provider, native_id)).fetchone()
         return json.loads(row[0]) if row else {'files': {}, 'view': {}, 'status': 'pending'}
 
+    def has_session(self, provider, native_id):
+        return self.db.execute('SELECT 1 FROM sessions WHERE provider=? AND native_id=?',
+                               (provider, native_id)).fetchone() is not None
+
     def save_session(self, provider, native_id, value):
         with self.db:
             self.db.execute('INSERT INTO sessions VALUES(?,?,?) ON CONFLICT(provider,native_id) DO UPDATE SET data=excluded.data',

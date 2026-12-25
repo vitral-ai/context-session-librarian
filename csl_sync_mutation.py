@@ -108,6 +108,21 @@ def withdraw_request(directory, invocation):
     return False
 
 
+def queued_kind(directory):
+    """What waits in the queue for the pass to give way: URGENT for a writer
+    action, True for a workspace push, False for nothing."""
+    from csl_sync_fs import URGENT
+    path = directory / 'request.json'
+    if not path.exists():
+        return False
+    try:
+        value = read_private_json(path)
+    except (OSError, SyncError, ValueError):
+        return True
+    request = value.get('request') if isinstance(value, dict) else None
+    return True if workspace_request(request) else URGENT
+
+
 def queue_lock(directory):
     """queue.lock guards only a rename or one small file write. A client that
     finds it held by the watcher's claim (or another cleanup) waits briefly
