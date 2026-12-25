@@ -4,6 +4,7 @@ The queue is not an operation journal. An unknown worker outcome is recovered
 only through the operation's durable intent and exact Registry readback.
 """
 from csl_sync_fs import NO_WINDOW
+from contextlib import contextmanager
 import json
 import math
 import os
@@ -31,10 +32,80 @@ CLIENT_LOCK_WAIT = 20
 
 def client_slot(directory, request):
     """The one client slot: a workspace push fails at once as busy (the Host
-    sends it again); every other writer action waits up to CLIENT_LOCK_WAIT."""
+    sends it again); every other writer action waits up to CLIENT_LOCK_WAIT.
+    .63 (Cold1217): a waiting writer action goes first by rule. While it
+    waits it leaves a marker naming its live process, and a workspace push
+    that finds one answers busy without taking the slot, so back-to-back
+    publishes can never keep a Resume, move or release waiting."""
     if workspace_request(request) and 'manifest_id' not in request:
+        if writer_waiting(directory):
+            raise SyncError('collector_busy', retryable=True)
         return exclusive(directory, 'client.lock')
-    return exclusive_wait(directory, 'client.lock', CLIENT_LOCK_WAIT)
+    return waiting_writer(directory)
+
+
+WAITERS = 'waiters'
+
+
+@contextmanager
+def waiting_writer(directory):
+    from csl_sync_watch import process_birth
+    marker = None
+    try:
+        birth = process_birth(os.getpid())
+        if birth:
+            waiters = directory / WAITERS
+            waiters.mkdir(mode=0o700, exist_ok=True)
+            marker = waiters / (str(uuid.uuid4()) + '.json')
+            private_json(marker, {'pid': os.getpid(), 'birth': birth})
+    except (OSError, SyncError):
+        marker = None  # no marker: the action still waits as before
+    try:
+        with exclusive_wait(directory, 'client.lock', CLIENT_LOCK_WAIT):
+            remove_marker(marker)
+            marker = None
+            yield
+    finally:
+        remove_marker(marker)
+
+
+def remove_marker(marker):
+    if marker is not None:
+        try: marker.unlink()
+        except OSError: pass
+
+
+def writer_waiting(directory):
+    """A live writer action is waiting for the slot (a dead one's marker is ignored)."""
+    from csl_sync_watch import process_birth
+    try:
+        entries = list((directory / WAITERS).iterdir())
+    except OSError:
+        return False
+    # Every marker is read (a waiter only marks itself while it waits, so there
+    # are few); one of a killed waiter is removed here.
+    for path in entries:
+        if not path.name.endswith('.json') or path.is_symlink():
+            continue
+        try:
+            value = read_private_json(path)
+        except (OSError, SyncError, ValueError):
+            continue
+        if (isinstance(value, dict) and type(value.get('pid')) is int and value.get('birth')
+                and process_birth(value['pid']) == value['birth']):
+            return True
+        remove_marker(path)
+    return False
+
+
+def withdraw_request(directory, invocation):
+    """Takes a queued request back while the worker has not claimed it."""
+    with queue_lock(directory):
+        current = read_private_json(directory / 'request.json')
+        if current and current.get('invocation') == invocation:
+            (directory / 'request.json').unlink()
+            return True
+    return False
 
 
 def queue_lock(directory):
@@ -109,6 +180,12 @@ def submit(state, request):
             # permission to manufacture another operation UUID.
             deadline = time.monotonic() + QUEUE_SECONDS + WORKER_SECONDS + 10
             while time.monotonic() < deadline:
+                # .63 (Cold1217 R1): a push still waiting for its turn holds
+                # the client slot; a Resume, move or release waiting for that
+                # slot goes first. A push the worker already claimed finishes.
+                if workspace_request(request) and writer_waiting(directory) and \
+                        withdraw_request(directory, invocation):
+                    raise SyncError('collector_busy', retryable=True)
                 result = read_private_json(directory / 'result.json')
                 if result and result.get('invocation') == invocation:
                     if set(result) != {'invocation', 'result'}: raise SyncError('writer_outcome_unknown', retryable=True)

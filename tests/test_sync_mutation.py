@@ -214,6 +214,92 @@ class MutationTests(unittest.TestCase):
             with broker.client_slot(directory, {'action': 'stage'}): pass
         self.assertEqual(busy.exception.code, 'collector_busy')
 
+    def test_a_waiting_writer_action_goes_before_the_next_publish(self):
+        """.63 (Cold1217): back-to-back publishes kept a Resume's adopt waiting.
+        A writer action waiting for the slot marks itself; a publish that finds
+        a live marker answers busy without taking the slot."""
+        directory = self.state.root / 'writer-mutation'
+        directory.mkdir(mode=0o700, exist_ok=True)
+        push = {'provider': 'codex', 'native_id': 'n', 'request_id': 'r', 'request_sha256': 'x'}
+        held, release, waiting = threading.Event(), threading.Event(), threading.Event()
+        def upload_slice():  # the publish now running
+            with exclusive(directory, 'client.lock'):
+                held.set(); release.wait(5)
+        def adopt():
+            with patch.object(broker, 'workspace_request', return_value=False), \
+                    broker.client_slot(directory, {'action': 'adopt_legacy'}):
+                waiting.set()
+        holder = threading.Thread(target=upload_slice); holder.start()
+        held.wait(5)
+        waiter = threading.Thread(target=adopt); waiter.start()
+        try:
+            deadline = time.monotonic() + 5
+            while not broker.writer_waiting(directory) and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertTrue(broker.writer_waiting(directory))
+            release.set(); holder.join()
+        finally:
+            release.set(); holder.join(); waiter.join(5)
+        self.assertTrue(waiting.is_set())
+        self.assertFalse(broker.writer_waiting(directory))  # its marker is gone once it ran
+        self.assertEqual(list((directory / broker.WAITERS).iterdir()), [])
+        with patch.object(broker, 'workspace_request', return_value=True):
+            with broker.client_slot(directory, push): pass  # nobody waits: the publish runs
+
+    def test_a_push_waiting_for_its_turn_steps_aside_for_a_waiting_writer(self):
+        """.63 (Cold1217 R1, observed live): a Resume's adopt got
+        writer_request_busy 4 times while a queued push held the client slot,
+        waiting for a pass that could not give way yet."""
+        from csl_sync_state import private_json
+        directory = self.state.root / 'writer-mutation'
+        directory.mkdir(mode=0o700, exist_ok=True)
+        push = dict(request(), action='workspace_push')
+        outcome = {}
+        with patch.object(broker, 'owner_matches', return_value=True), \
+                patch.object(broker, 'workspace_request', return_value=True):
+            def publish():
+                try:
+                    broker.submit(self.state, push)
+                except SyncError as error:
+                    outcome['code'] = error.code
+            pusher = threading.Thread(target=publish); pusher.start()
+            deadline = time.monotonic() + 5
+            while not (directory / 'request.json').exists() and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertTrue((directory / 'request.json').exists(), 'the push was not queued')
+            (directory / broker.WAITERS).mkdir(mode=0o700, exist_ok=True)
+            private_json(directory / broker.WAITERS / 'resume.json', {'pid': os.getpid(), 'birth': process_birth(os.getpid())})
+            pusher.join(5)
+        self.assertFalse(pusher.is_alive(), 'the push kept the slot')
+        self.assertEqual(outcome.get('code'), 'writer_request_busy')
+        self.assertFalse((directory / 'request.json').exists(), 'the withdrawn push stayed queued')
+
+    def test_a_dead_or_reused_waiter_marker_never_holds_back_saving(self):
+        from csl_sync_state import private_json
+        from csl_sync_watch import process_birth
+        directory = self.state.root / 'writer-mutation'
+        (directory / broker.WAITERS).mkdir(parents=True, mode=0o700, exist_ok=True)
+        private_json(directory / broker.WAITERS / 'dead.json', {'pid': 2 ** 22 + 7, 'birth': ['x']})
+        private_json(directory / broker.WAITERS / 'reused.json', {'pid': os.getpid(), 'birth': ['not', 'this', 'start']})
+        self.assertFalse(broker.writer_waiting(directory))
+        self.assertEqual(list((directory / broker.WAITERS).iterdir()), [])  # a killed waiter's marker is removed
+        private_json(directory / broker.WAITERS / 'live.json', {'pid': os.getpid(), 'birth': process_birth(os.getpid())})
+        self.assertTrue(broker.writer_waiting(directory))
+        push = {'provider': 'codex', 'native_id': 'n', 'request_id': 'r', 'request_sha256': 'x'}
+        # The slot is free, yet the publish steps aside for the live waiter.
+        with patch.object(broker, 'workspace_request', return_value=True), self.assertRaises(SyncError) as busy:
+            with broker.client_slot(directory, push): pass
+        self.assertEqual((busy.exception.code, busy.exception.retryable), ('collector_busy', True))
+
+    def test_the_next_upload_batch_is_progress_not_unresolved(self):
+        from csl_workspace_response import failure
+        push = {'request_id': 'r', 'request_sha256': 'x'}
+        self.assertEqual(failure(push, SyncError('workspace_pending', retryable=True))['error'], 'pending')
+        busy = failure(push, SyncError('writer_request_busy', retryable=True))
+        self.assertEqual((busy['error'], busy['retryable']), ('busy', True))
+        answer = failure(push, SyncError('workspace_outcome_unknown', retryable=True))
+        self.assertEqual((answer['error'], answer['retryable']), ('unresolved', True))
+
     def test_real_cli_rendezvous_with_running_watch_lock_and_empty_failure_stdout(self):
         self.state.set('settings', {'enabled':True,'kind':'local','endpoint':'https://fixture.invalid'})
         command = [sys.executable, '-E', str(Path(__file__).resolve().parents[1]/'csl'),
