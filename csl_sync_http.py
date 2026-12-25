@@ -12,6 +12,7 @@ import random
 import re
 from email.utils import parsedate_to_datetime
 
+from csl_sync_fs import mark_activity
 from csl_sync_state import SyncError
 from csl_version import __version__ as VERSION
 
@@ -83,6 +84,9 @@ class _ConnectFailed(OSError):
     pass
 
 
+SEND_SLICE = 256 * 1024
+
+
 class _BeforeRequest:
     _request_started = False
 
@@ -99,7 +103,16 @@ class _BeforeRequest:
             self.connect()
         # Mark BEFORE sendall: an exception there cannot prove zero bytes.
         self._request_started = True
-        return super().send(data)
+        if isinstance(data, (bytes, bytearray, memoryview)) and len(data) > SEND_SLICE:
+            # .63 watchdog: a slow but moving upload is progress, slice by slice.
+            view = memoryview(data)
+            for start in range(0, len(view), SEND_SLICE):
+                super().send(view[start:start + SEND_SLICE])
+                mark_activity('upload')
+            return None
+        result = super().send(data)
+        mark_activity('upload')
+        return result
 
 
 class _HTTPConnection(_BeforeRequest, http.client.HTTPConnection):

@@ -41,19 +41,71 @@ class RequestYield(PassYield):
     way between units of work and the next pass goes on where it stopped."""
 
 
+class WatcherGone(RequestYield):
+    """.63 watchdog: the watcher that started this pass is gone. The pass
+    stops at its next safe point; the next pass goes on where it stopped."""
+
+
+class PassActivity:
+    """.63 watchdog (coordinator): when the pass last made progress (a byte
+    read or sent, a part stored, a conversation finished) and which step."""
+
+    def __init__(self, clock=time.monotonic):
+        self.clock, self.last, self.step, self.stop = clock, clock(), 'start', False
+
+    def mark(self, step):
+        self.last, self.step = self.clock(), step
+
+
+# One per pass process; read by the watchdog thread (not a context variable).
+_activity = None
+
+
+def pass_activity(activity):
+    global _activity
+    _activity = activity
+
+
+def mark_activity(step):
+    activity = _activity
+    if activity is not None:
+        activity.mark(step)
+
+
+# A probe answers URGENT for a queued writer action (not a workspace push).
+URGENT = 'urgent'
+
+
 class YieldGate:
     """Gives way to a queued request, but only once this pass has made
     progress (a conversation handled or a part uploaded), so repeated requests
     can delay a pass but never keep it from finishing."""
 
-    def __init__(self, probe, *, clock=time.monotonic, every=0.2):
+    def __init__(self, probe, *, clock=time.monotonic, every=0.2, early=None):
         self.probe, self.clock, self.every = probe, clock, every
         self.progressed, self.next_probe = False, 0.0
+        # .63 (Cold1217): reading a 690 MB conversation before its first part
+        # kept a waiting Resume out for minutes. With `early` seconds set, a
+        # pass that has made no progress for that long also gives way; the
+        # engine allows that only when the previous pass did not give way
+        # early, so requests still cannot keep a pass from finishing.
+        self.early, self.started, self.gave_way_early = early, None, False
+        self.was_eligible = False
+
+    def arm(self):
+        """The early window starts with the pass's first conversation, so an
+        early yield always has a conversation to go on from."""
+        if self.started is None:
+            self.started = self.clock()
 
     def check(self):
-        if not self.progressed:
-            return
         now = self.clock()
+        if self.started is None and not self.progressed:
+            return  # not yet at a conversation: nothing to go on from
+        eligible = self.progressed or (self.early is not None and now - self.started >= self.early)
+        if eligible and not self.was_eligible:
+            self.next_probe = 0.0  # it may give way now: ask at once
+        self.was_eligible = eligible
         if now < self.next_probe:
             return
         self.next_probe = now + self.every
@@ -61,8 +113,22 @@ class YieldGate:
             waiting = self.probe()
         except OSError:
             waiting = False
-        if waiting:
+        if not waiting:
+            return
+        # .63 (Cold1217 R1): a writer action (Resume, move, release) gives
+        # way at once: it is rare and asked by a person, and the next pass
+        # goes on from the stopped conversation. It never counts as an
+        # early way-giving, so pushes still alternate.
+        if waiting == URGENT and (self.progressed or self.early is not None):
+            # cl-verify: without progress this counts like an early yield, so
+            # the next pass (early None) gives way only after progress and a
+            # Resume asked again and again cannot stop the save it waits on.
+            self.gave_way_early = not self.progressed
             raise RequestYield()
+        if not eligible:
+            return
+        self.gave_way_early = not self.progressed
+        raise RequestYield()
 
 
 @contextmanager
@@ -72,19 +138,37 @@ def yield_gate(gate):
     finally: _gate.reset(token)
 
 
-def note_progress():
+def arm_early_yield():
+    gate = _gate.get()
+    if gate is not None and hasattr(gate, 'arm'):
+        gate.arm()
+
+
+def note_progress(step='part stored'):
+    mark_activity(step)
     gate = _gate.get()
     if gate is not None:
         gate.progressed = True
 
 
 def check_yield():
+    activity = _activity
+    if activity is not None and activity.stop:
+        raise WatcherGone()
     gate = _gate.get()
     if gate is not None:
         gate.check()
 
 
+def check_read():
+    """For whole-file reads: a byte read is progress for the watchdog."""
+    mark_activity('read')
+    check_yield()
+
+
 def check_work(size=0, *, available=0):
+    if size:
+        mark_activity('read')
     check_yield()
     budget = _work.get()
     if budget is not None:
